@@ -1094,22 +1094,26 @@ func groupRelatedPackages(changes []dependencyInfo) []packageGroup {
 
 	result := []packageGroup{}
 
-	// Add grouped packages
-	for prefix, packageList := range groups {
-		if len(packageList) > 1 {
+	// Add grouped packages, in the order of commonPrefixes so the output is
+	// the same on every run
+	for _, prefix := range commonPrefixes {
+		packageList := groups[prefix]
+		switch {
+		case len(packageList) > 1:
 			// Multiple packages in group - show as a group
 			result = append(result, packageGroup{
 				Name:    prefix,
 				Updates: packageList,
 				IsGroup: true,
 			})
-		} else {
+		case len(packageList) == 1:
 			// Single package - show ungrouped
 			ungrouped = append(ungrouped, packageList...)
 		}
 	}
 
-	// Add ungrouped packages
+	// Add ungrouped packages, sorted by path
+	slices.SortFunc(ungrouped, compareDependencyPaths)
 	for _, pkg := range ungrouped {
 		result = append(result, packageGroup{
 			Name:    pkg.Path,
@@ -1119,6 +1123,11 @@ func groupRelatedPackages(changes []dependencyInfo) []packageGroup {
 	}
 
 	return result
+}
+
+// compareDependencyPaths orders dependencies by module path.
+func compareDependencyPaths(a, b dependencyInfo) int {
+	return strings.Compare(a.Path, b.Path)
 }
 
 // showUpdateSummary displays a comprehensive summary of all dependency changes
@@ -1137,6 +1146,9 @@ func showUpdateSummary(initial, final map[string]dependencyInfo, directUpdates, 
 		}
 	}
 
+	// final is a map, so sort the changes to print them in the same order
+	// on every run
+	slices.SortFunc(changes, compareDependencyPaths)
 	totalChanges := len(changes)
 
 	if totalChanges == 0 {

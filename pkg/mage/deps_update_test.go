@@ -77,9 +77,20 @@ func scriptDependencies(env *testutil.TestEnvironment, readonly bool, deps ...fa
 	}
 }
 
-// scriptCapture scripts the real run's capture of every module's version.
+// captureQuery is the query a real run captures every module's version with.
+const captureQuery = "{{.Path}} {{.Version}}"
+
+// scriptCapture scripts the real run's captures of every module's version.
 func scriptCapture(env *testutil.TestEnvironment, output string) {
-	env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-f", "{{.Path}} {{.Version}}", "all"}).Return(output, nil)
+	env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-f", captureQuery, "all"}).Return(output, nil)
+}
+
+// scriptCaptures scripts the real run's capture before the update and the one
+// after it.
+func scriptCaptures(env *testutil.TestEnvironment, initial, final string) {
+	args := []string{"list", "-m", "-f", captureQuery, "all"}
+	env.Runner.On("RunCmdOutput", "go", args).Return(initial, nil).Once()
+	env.Runner.On("RunCmdOutput", "go", args).Return(final, nil).Once()
 }
 
 // runCmdCalls returns each RunCmd call as a command line, in order.
@@ -833,5 +844,77 @@ func TestDepsUpdateHoldsBackMajorUpdates(t *testing.T) {
 		assertNoWrites(t, env)
 		assert.Contains(t, output, "Would update example.com/zero: v0.1.0 → v1.0.0 (major version update)")
 		assert.Contains(t, output, "  go get -u ./...\n")
+	})
+}
+
+// summaryLines returns the package lines of an update summary in output, in
+// order, without the log prefix.
+func summaryLines(output string) []string {
+	var lines []string
+	for _, line := range strings.Split(output, "\n") {
+		for _, bullet := range []string{"  • ", "    - "} {
+			if i := strings.Index(line, bullet); i >= 0 {
+				lines = append(lines, line[i:])
+				break
+			}
+		}
+	}
+	return lines
+}
+
+// Module versions before and after an update, listed out of order.
+const (
+	summaryInitialDeps = "example.com/zeta v1.0.0\ngolang.org/x/text v0.1.0\nexample.com/alpha v1.0.0\n" +
+		"github.com/aws/smithy-go v1.0.0\ngolang.org/x/sys v0.1.0\nexample.com/mid v1.0.0\nexample.com/same v1.0.0"
+	summaryFinalDeps = "golang.org/x/sys v0.2.0\nexample.com/mid v1.1.0\nexample.com/same v1.0.0\nexample.com/zeta v1.1.0\n" +
+		"github.com/aws/smithy-go v1.1.0\nexample.com/alpha v1.1.0\ngolang.org/x/text v0.2.0"
+)
+
+func TestDepsUpdateSummaryIsSorted(t *testing.T) {
+	compact := []string{
+		"  • golang.org/x (2 packages)",
+		"    - sys: v0.1.0 → v0.2.0",
+		"    - text: v0.1.0 → v0.2.0",
+		"  • example.com/alpha: v1.0.0 → v1.1.0",
+		"  • example.com/mid: v1.0.0 → v1.1.0",
+		"  • example.com/zeta: v1.0.0 → v1.1.0",
+		"  • github.com/aws/smithy-go: v1.0.0 → v1.1.0",
+	}
+	verbose := []string{
+		"  • example.com/alpha: v1.0.0 → v1.1.0",
+		"  • example.com/mid: v1.0.0 → v1.1.0",
+		"  • example.com/zeta: v1.0.0 → v1.1.0",
+		"  • github.com/aws/smithy-go: v1.0.0 → v1.1.0",
+		"  • golang.org/x/sys: v0.1.0 → v0.2.0",
+		"  • golang.org/x/text: v0.1.0 → v0.2.0",
+	}
+
+	t.Run("real run", func(t *testing.T) {
+		env := newDepsUpdateEnv(t)
+		scriptCaptures(env, summaryInitialDeps, summaryFinalDeps)
+		scriptDependencies(env, false)
+
+		output, err := runDepsUpdate(t)
+		require.NoError(t, err)
+		assert.Contains(t, output, "Updated packages:")
+		assert.Equal(t, compact, summaryLines(output))
+	})
+
+	// Map iteration order changes from run to run, so check several runs.
+	t.Run("every run", func(t *testing.T) {
+		env := newDepsUpdateEnv(t)
+		scriptCaptures(env, summaryInitialDeps, summaryFinalDeps)
+		initial, err := captureAllDependencies()
+		require.NoError(t, err)
+		final, err := captureAllDependencies()
+		require.NoError(t, err)
+
+		for range 20 {
+			output := captureCLILog(t, func() { showUpdateSummary(initial, final, 0, 0, false) })
+			require.Equal(t, compact, summaryLines(output))
+
+			output = captureCLILog(t, func() { showUpdateSummary(initial, final, 0, 0, true) })
+			require.Equal(t, verbose, summaryLines(output))
+		}
 	})
 }
