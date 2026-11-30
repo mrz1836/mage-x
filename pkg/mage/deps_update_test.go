@@ -1,9 +1,13 @@
 package mage
 
 import (
+	"archive/zip"
+	"bytes"
 	"errors"
+	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -916,5 +920,174 @@ func TestDepsUpdateSummaryIsSorted(t *testing.T) {
 			output = captureCLILog(t, func() { showUpdateSummary(initial, final, 0, 0, true) })
 			require.Equal(t, verbose, summaryLines(output))
 		}
+	})
+}
+
+// proxyModule is a module that writeModuleProxy publishes.
+type proxyModule struct {
+	path     string
+	versions []string
+}
+
+// writeModuleProxy writes a module proxy to dir in the layout GOPROXY reads
+// from a file URL, and returns that URL. Each version of each module has a
+// go.mod and one package, named after the last element of the module path,
+// that declares a Version constant.
+func writeModuleProxy(t *testing.T, dir string, modules ...proxyModule) string {
+	t.Helper()
+	for _, module := range modules {
+		versionDir := filepath.Join(dir, filepath.FromSlash(module.path), "@v")
+		writeDepsFile(t, filepath.Join(versionDir, "list"), strings.Join(module.versions, "\n")+"\n")
+
+		goMod := "module " + module.path + "\n\ngo 1.21\n"
+		pkg := path.Base(module.path)
+		for _, version := range module.versions {
+			writeDepsFile(t, filepath.Join(versionDir, version+".info"), `{"Version":"`+version+`","Time":"2024-01-01T00:00:00Z"}`)
+			writeDepsFile(t, filepath.Join(versionDir, version+".mod"), goMod)
+
+			// Every file in a module zip is under module@version/.
+			var buf bytes.Buffer
+			archive := zip.NewWriter(&buf)
+			prefix := module.path + "@" + version + "/"
+			files := []struct{ name, content string }{
+				{"go.mod", goMod},
+				{pkg + ".go", "package " + pkg + "\n\n// Version is this module's version.\nconst Version = \"" + version + "\"\n"},
+			}
+			for _, file := range files {
+				entry, err := archive.Create(prefix + file.name)
+				require.NoError(t, err)
+				_, err = entry.Write([]byte(file.content))
+				require.NoError(t, err)
+			}
+			require.NoError(t, archive.Close())
+			require.NoError(t, os.WriteFile(filepath.Join(versionDir, version+".zip"), buf.Bytes(), 0o600))
+		}
+	}
+
+	slashed := filepath.ToSlash(dir)
+	if !strings.HasPrefix(slashed, "/") {
+		slashed = "/" + slashed // a Windows drive path
+	}
+	return (&url.URL{Scheme: "file", Path: slashed}).String()
+}
+
+// useLocalModuleProxy makes go read modules only from a new local proxy, into
+// a new module cache, for the rest of the test, and installs the real command
+// runner. The proxy has example.com/dep (v1.0.0, v1.1.0, v1.2.0-rc.1) and
+// example.com/zero (v0.1.0, v0.2.0, v1.0.0).
+func useLocalModuleProxy(t *testing.T) {
+	t.Helper()
+	requireGoCommand(t)
+
+	root := t.TempDir()
+	proxyURL := writeModuleProxy(t, filepath.Join(root, "proxy"),
+		proxyModule{"example.com/dep", []string{"v1.0.0", "v1.1.0", "v1.2.0-rc.1"}},
+		proxyModule{"example.com/zero", []string{"v0.1.0", "v0.2.0", "v1.0.0"}},
+	)
+
+	t.Setenv("GOPROXY", proxyURL)
+	t.Setenv("GOSUMDB", "off")
+	t.Setenv("GOENV", "off")
+	t.Setenv("GOMODCACHE", filepath.Join(root, "modcache"))
+	t.Setenv("GOFLAGS", "-modcacherw") // lets t.TempDir remove the module cache
+	t.Setenv("GOWORK", "off")
+	t.Setenv("GOTOOLCHAIN", "local")
+	for _, key := range []string{"GOPRIVATE", "GONOPROXY", "GONOSUMDB", "GOINSECURE"} {
+		t.Setenv(key, "")
+	}
+
+	original := GetRunner()
+	require.NoError(t, SetRunner(NewSecureCommandRunner()))
+	t.Cleanup(func() { require.NoError(t, SetRunner(original)) })
+}
+
+// newProxyApp writes a module that requires example.com/dep v1.0.0 and
+// example.com/zero v0.1.0 and imports both, tidies it, and changes into it.
+func newProxyApp(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	writeDepsFile(t, filepath.Join(dir, "go.mod"),
+		"module example.com/app\n\ngo 1.21\n\nrequire (\n\texample.com/dep v1.0.0\n\texample.com/zero v0.1.0\n)\n")
+	writeDepsFile(t, filepath.Join(dir, "main.go"),
+		"package main\n\nimport (\n\t\"fmt\"\n\n\t\"example.com/dep\"\n\t\"example.com/zero\"\n)\n\n"+
+			"func main() { fmt.Println(dep.Version, zero.Version) }\n")
+
+	cmd := exec.CommandContext(t.Context(), "go", "mod", "tidy")
+	cmd.Dir = dir
+	output, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(output))
+
+	t.Chdir(dir)
+	return dir
+}
+
+// readDepsFile returns the contents of path.
+func readDepsFile(t *testing.T, path string) string {
+	t.Helper()
+	content, err := os.ReadFile(filepath.Clean(path))
+	require.NoError(t, err)
+	return string(content)
+}
+
+func TestDepsUpdateWithGo(t *testing.T) {
+	useLocalModuleProxy(t)
+
+	t.Run("dry run changes nothing", func(t *testing.T) {
+		dir := newProxyApp(t)
+		goMod := readDepsFile(t, filepath.Join(dir, "go.mod"))
+		goSum := readDepsFile(t, filepath.Join(dir, "go.sum"))
+
+		output, err := runDepsUpdate(t, "dry-run")
+		require.NoError(t, err)
+
+		assert.Equal(t, goMod, readDepsFile(t, filepath.Join(dir, "go.mod")))
+		assert.Equal(t, goSum, readDepsFile(t, filepath.Join(dir, "go.sum")))
+		assert.Contains(t, output, "Would update example.com/dep: v1.0.0 → v1.1.0\n")
+		assert.Contains(t, output, "Skipping major version update: example.com/zero v0.1.0 → v1.0.0")
+		assert.Contains(t, output, "Would update example.com/zero: v0.1.0 → v0.2.0\n")
+		assert.Contains(t, output, "Checked 2 dependencies, 2 would be updated")
+		assert.Contains(t, output, "  go get -u ./... example.com/zero@v0.2.0\n")
+		assert.NotContains(t, output, "v1.2.0-rc.1")
+	})
+
+	t.Run("dry run fails rather than write go.sum", func(t *testing.T) {
+		dir := newProxyApp(t)
+		goMod := readDepsFile(t, filepath.Join(dir, "go.mod"))
+		require.NoError(t, os.Remove(filepath.Join(dir, "go.sum")))
+		// -mod=mod would let go list write go.mod and go.sum.
+		t.Setenv("GOFLAGS", "-modcacherw -mod=mod")
+
+		_, err := runDepsUpdate(t, "dry-run")
+		require.ErrorContains(t, err, "run 'magex deps:tidy' first")
+
+		assert.NoFileExists(t, filepath.Join(dir, "go.sum"))
+		assert.Equal(t, goMod, readDepsFile(t, filepath.Join(dir, "go.mod")))
+	})
+
+	t.Run("real run stays within major versions", func(t *testing.T) {
+		dir := newProxyApp(t)
+
+		output, err := runDepsUpdate(t)
+		require.NoError(t, err)
+
+		goMod := readDepsFile(t, filepath.Join(dir, "go.mod"))
+		assert.Contains(t, goMod, "example.com/dep v1.1.0\n")
+		assert.Contains(t, goMod, "example.com/zero v0.2.0\n")
+		assert.NotContains(t, readDepsFile(t, filepath.Join(dir, "go.sum")), "example.com/zero v1.0.0")
+		assert.Contains(t, output, "Updated example.com/dep: v1.0.0 → v1.1.0")
+		assert.Contains(t, output, "Updated example.com/zero: v0.1.0 → v0.2.0")
+		assert.Contains(t, output, "Checked 2 dependencies, updated 2\n")
+		assert.Contains(t, output, "  - example.com/zero v0.2.0 → v1.0.0")
+	})
+
+	t.Run("allow-major applies the major update", func(t *testing.T) {
+		dir := newProxyApp(t)
+
+		_, err := runDepsUpdate(t, "allow-major")
+		require.NoError(t, err)
+
+		goMod := readDepsFile(t, filepath.Join(dir, "go.mod"))
+		assert.Contains(t, goMod, "example.com/dep v1.1.0\n")
+		assert.Contains(t, goMod, "example.com/zero v1.0.0\n")
 	})
 }
