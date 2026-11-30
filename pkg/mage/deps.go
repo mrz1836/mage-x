@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -18,12 +20,14 @@ import (
 
 // Static errors for dependency management
 var (
-	errDependencyNameRequired = errors.New("dependency name required: mage deps:why github.com/pkg/errors")
-	errModuleNameRequired     = errors.New("module name required: mage deps:init github.com/user/project")
-	errGoModAlreadyExists     = errors.New("go.mod already exists")
-	errNoGoModFound           = errors.New("no go.mod file found - govulncheck requires a Go module. Run 'go mod init <module-name>' to initialize a module, or navigate to a directory with a go.mod file")
-	errNoGoModFoundSimple     = errors.New("no go.mod file found - govulncheck requires a Go module. Run 'go mod init <module-name>' to initialize a module")
-	errVulnerabilitiesFound   = errors.New("vulnerabilities found after exclusions")
+	errDependencyNameRequired  = errors.New("dependency name required: mage deps:why github.com/pkg/errors")
+	errModuleNameRequired      = errors.New("module name required: mage deps:init github.com/user/project")
+	errGoModAlreadyExists      = errors.New("go.mod already exists")
+	errNoGoModFound            = errors.New("no go.mod file found - govulncheck requires a Go module. Run 'go mod init <module-name>' to initialize a module, or navigate to a directory with a go.mod file")
+	errNoGoModFoundSimple      = errors.New("no go.mod file found - govulncheck requires a Go module. Run 'go mod init <module-name>' to initialize a module")
+	errVulnerabilitiesFound    = errors.New("vulnerabilities found after exclusions")
+	errUnknownUpdateParam      = errors.New("unknown deps:update parameter")
+	errInvalidUpdateParamValue = errors.New("invalid deps:update parameter value")
 )
 
 // Deps namespace for dependency management tasks
@@ -69,14 +73,24 @@ func (Deps) Update() error {
 // UpdateWithArgs updates all dependencies with optional parameters
 // Supports:
 //   - all-modules: Update dependencies in all Go modules found in subdirectories (default: false)
-//   - dry-run: Preview which modules would be updated without executing (default: false)
+//   - dry-run: Preview the updates without changing go.mod or go.sum (default: false).
+//     It only runs read-only `go list` queries and reports, for each direct dependency,
+//     the version a real run would move it to and any major update it would skip.
+//     Combine it with any other parameter, e.g. "allow-major dry-run" or "all-modules dry-run".
 //   - fail-fast: Stop on first module error instead of continuing (default: false, continues all)
 //   - allow-major: Allow major version updates (default: false)
 //   - stable-only: Force downgrade from pre-release to stable versions (default: false)
 //   - verbose: Show detailed output for all package updates (default: false)
+//
+// Parameters are bare names or name=value pairs, with no leading dashes
+// ("dry-run", not "--dry-run"). Any other parameter, or a value that is not
+// true or false, is an error and nothing runs.
 func (Deps) UpdateWithArgs(argsList ...string) error {
 	// Parse command-line parameters
 	params := utils.ParseParams(argsList)
+	if err := validateUpdateParams(params); err != nil {
+		return err
+	}
 	allModules := utils.IsParamTrue(params, "all-modules")
 	dryRun := utils.IsParamTrue(params, "dry-run")
 	failFast := utils.IsParamTrue(params, "fail-fast")
@@ -85,12 +99,47 @@ func (Deps) UpdateWithArgs(argsList ...string) error {
 		return updateAllModules(params, dryRun, failFast)
 	}
 
-	return updateSingleModule(params)
+	return updateSingleModule(params, dryRun)
 }
 
-// updateAllModules updates dependencies in all Go modules found in the workspace
+// validateUpdateParams rejects a parameter deps:update does not know, so a
+// mistyped one fails instead of being ignored. "--dry-run" used to be ignored,
+// and a real update ran.
+func validateUpdateParams(params map[string]string) error {
+	known := []string{"all-modules", "allow-major", "dry-run", "fail-fast", "stable-only", "verbose"}
+
+	for _, key := range slices.Sorted(maps.Keys(params)) {
+		if !slices.Contains(known, key) {
+			name := strings.TrimLeft(key, "-")
+			switch {
+			case name != key && slices.Contains(known, name):
+				return fmt.Errorf("%w %q: parameters take no leading dashes, use %q", errUnknownUpdateParam, key, name)
+			case name != key:
+				return fmt.Errorf("%w %q: parameters take no leading dashes; valid parameters are %s",
+					errUnknownUpdateParam, key, strings.Join(known, ", "))
+			default:
+				return fmt.Errorf("%w %q; valid parameters are %s", errUnknownUpdateParam, key, strings.Join(known, ", "))
+			}
+		}
+
+		if !utils.IsParamTrue(params, key) && !utils.IsParamFalse(params, key) {
+			return fmt.Errorf("%w: %s=%q (use true or false)", errInvalidUpdateParamValue, key, params[key])
+		}
+	}
+
+	return nil
+}
+
+// updateAllModules updates dependencies in all Go modules found in the workspace.
+// In a dry run it previews each module's updates instead.
 func updateAllModules(params map[string]string, dryRun, failFast bool) error {
-	utils.Header("Updating Dependencies (All Modules)")
+	operation := "Updating dependencies in"
+	if dryRun {
+		utils.Header("Previewing Dependency Updates (All Modules)")
+		operation = "Previewing dependency updates in"
+	} else {
+		utils.Header("Updating Dependencies (All Modules)")
+	}
 
 	// Find all modules
 	modules, err := findAllModules()
@@ -130,19 +179,13 @@ func updateAllModules(params map[string]string, dryRun, failFast bool) error {
 	// Display summary
 	displayModuleSummary(sortedModules, moduleDeps)
 
-	// If dry-run, stop here
-	if dryRun {
-		utils.Info("Dry-run mode: No updates will be performed")
-		return nil
-	}
-
 	// Process each module
 	var moduleErrors []moduleError
 	for _, module := range sortedModules {
 		if err := runtimectx.CheckCanceled(); err != nil {
 			return fmt.Errorf("deps update canceled: %w", err)
 		}
-		displayModuleHeader(module, "Updating dependencies in")
+		displayModuleHeader(module, operation)
 
 		// Save current directory
 		originalDir, dirErr := os.Getwd()
@@ -165,8 +208,8 @@ func updateAllModules(params map[string]string, dryRun, failFast bool) error {
 			continue
 		}
 
-		// Update the module
-		updateErr := updateSingleModule(params)
+		// Update (or preview) the module
+		updateErr := updateSingleModule(params, dryRun)
 
 		// Change back to original directory
 		if chErr := os.Chdir(originalDir); chErr != nil {
@@ -186,12 +229,60 @@ func updateAllModules(params map[string]string, dryRun, failFast bool) error {
 		return formatModuleErrors(moduleErrors)
 	}
 
+	if dryRun {
+		utils.Success("\nDry run complete: previewed dependency updates in %d module(s); go.mod and go.sum were not changed",
+			len(sortedModules))
+		return nil
+	}
+
 	utils.Success("\nSuccessfully updated dependencies in %d module(s)", len(sortedModules))
 	return nil
 }
 
-// updateSingleModule updates dependencies in the current module
-func updateSingleModule(params map[string]string) error {
+// directDependencyTemplate makes `go list -m -f` print the path of each
+// direct dependency, and an empty line for every other module. The main
+// module (each one, in workspace mode) is not a dependency, so it is skipped.
+const directDependencyTemplate = "{{if not (or .Main .Indirect)}}{{.Path}}{{end}}"
+
+// updateOptions holds the deps:update parameters that shape each module's run.
+type updateOptions struct {
+	allowMajor bool
+	stableOnly bool
+	verbose    bool
+}
+
+// directDependency is a direct dependency of the current module, read by
+// listDirectDependencies.
+type directDependency struct {
+	path     string
+	current  string   // required version; empty if go list printed none
+	versions []string // published versions, oldest first
+	warning  string   // why current or versions could not be read
+}
+
+// dependencyPlan is what deps:update does with one direct dependency.
+type dependencyPlan struct {
+	target       string // version to move to; empty means the dependency stays
+	latest       string // newest version deps:update considered
+	skippedMajor bool   // latest is a major update and allow-major is off
+	major        bool   // target is a major update (allow-major is on)
+	downgrade    bool   // target is older than current (stable-only)
+	keptNewer    bool   // current is newer than latest and is kept
+}
+
+// updateSingleModule updates dependencies in the current module. In a dry run
+// it previews the updates instead and changes nothing.
+func updateSingleModule(params map[string]string, dryRun bool) error {
+	opts := updateOptions{
+		allowMajor: utils.IsParamTrue(params, "allow-major"),
+		stableOnly: utils.IsParamTrue(params, "stable-only"),
+		verbose:    utils.IsParamTrue(params, "verbose"),
+	}
+
+	if dryRun {
+		return previewSingleModule(opts)
+	}
+
 	utils.Header("Updating Dependencies")
 
 	// Ensure module is in a consistent state before capturing dependencies
@@ -201,21 +292,7 @@ func updateSingleModule(params map[string]string) error {
 		// Continue anyway - captureAllDependencies may still work
 	}
 
-	allowMajor := utils.IsParamTrue(params, "allow-major")
-	stableOnly := utils.IsParamTrue(params, "stable-only")
-	verbose := utils.IsParamTrue(params, "verbose")
-
-	if allowMajor {
-		utils.Info("Major version updates are ENABLED")
-	} else {
-		utils.Info("Major version updates are DISABLED (use 'allow-major' to enable)")
-	}
-
-	if stableOnly {
-		utils.Info("Stable-only mode ENABLED - will downgrade pre-release versions to stable")
-	} else {
-		utils.Info("Pre-release versions will be preserved (use 'stable-only' to force downgrade to stable)")
-	}
+	showUpdateModes(opts)
 
 	// Capture initial state of all dependencies
 	initialDeps, err := captureAllDependencies()
@@ -223,94 +300,63 @@ func updateSingleModule(params map[string]string) error {
 		return fmt.Errorf("failed to capture initial dependencies: %w", err)
 	}
 
-	// Get list of direct dependencies
-	output, err := GetRunner().RunCmdOutput("go", "list", "-m", "-f", "{{if not .Indirect}}{{.Path}}{{end}}", "all")
+	deps, err := listDirectDependencies(false)
 	if err != nil {
-		return fmt.Errorf("failed to list dependencies: %w", err)
+		return err
 	}
+	pins := heldBackPins(deps, opts)
 
-	deps := strings.Split(strings.TrimSpace(output), "\n")
 	updatedCount := 0
-	checkedCount := 0
-	skippedMajorCount := 0
 	var skippedMajorUpdates []string
 
 	for _, dep := range deps {
-		dep = strings.TrimSpace(dep)
-		if dep == "" || strings.Contains(dep, "=>") {
+		utils.Info("Checking %s...", dep.path)
+		if dep.warning != "" {
+			utils.Warn("%s", dep.warning)
+			continue
+		}
+		if dep.current == "" || len(dep.versions) == 0 {
 			continue
 		}
 
-		utils.Info("Checking %s...", dep)
-		checkedCount++
-
-		// Get current version
-		currentOutput, currentErr := GetRunner().RunCmdOutput("go", "list", "-m", dep)
+		// Re-read the current version: updating an earlier dependency may have
+		// moved this one.
+		currentVersion, currentErr := readCurrentVersion(dep.path, false)
 		if currentErr != nil {
-			utils.Warn("Failed to get current version for %s: %v", dep, currentErr)
+			utils.Warn("Failed to get current version for %s: %v", dep.path, currentErr)
+			continue
+		}
+		if currentVersion == "" {
 			continue
 		}
 
-		currentParts := strings.Fields(currentOutput)
-		if len(currentParts) < 2 {
-			continue
-		}
-		currentVersion := currentParts[1]
-
-		// Get latest version
-		latestOutput, latestErr := GetRunner().RunCmdOutput("go", "list", "-m", "-versions", dep)
-		if latestErr != nil {
-			utils.Warn("Failed to check %s: %v", dep, latestErr)
-			continue
+		plan := planDependencyUpdate(currentVersion, dep.versions, opts.allowMajor, opts.stableOnly)
+		logDependencyPlan(dep.path, currentVersion, plan, false)
+		if plan.skippedMajor {
+			skippedMajorUpdates = append(skippedMajorUpdates, fmt.Sprintf("%s %s → %s", dep.path, currentVersion, plan.latest))
 		}
 
-		parts := strings.Fields(latestOutput)
-		if len(parts) < 2 {
-			continue
-		}
-
-		latestVersion := parts[len(parts)-1]
-
-		// Check if this would be a major version update
-		isMajorUpdate := isMajorVersionUpdate(currentVersion, latestVersion)
-
-		if isMajorUpdate && !allowMajor {
-			// Skip major version update but notify user
-			utils.Warn("Skipping major version update: %s %s → %s (use 'allow-major' to update)", dep, currentVersion, latestVersion)
-			skippedMajorCount++
-			skippedMajorUpdates = append(skippedMajorUpdates, fmt.Sprintf("%s %s → %s", dep, currentVersion, latestVersion))
-			continue
-		}
-
-		// Check if current version is already newer than the "latest" stable version
-		// This handles pre-release versions that are newer than stable versions
-		if !stableOnly && isVersionNewer(currentVersion, latestVersion) {
-			utils.Info("Skipping %s: current version %s is newer than latest stable %s", dep, currentVersion, latestVersion)
-			continue
-		} else if stableOnly && isVersionNewer(currentVersion, latestVersion) {
-			utils.Warn("Downgrading %s: %s → %s (stable-only mode)", dep, currentVersion, latestVersion)
-		}
-
-		// Update to latest (or within major version if allow-major is false)
-		targetVersion := latestVersion
-		if !allowMajor && isMajorUpdate {
-			// This shouldn't happen due to the check above, but be safe
-			continue
-		}
-
-		if updateErr := GetRunner().RunCmd("go", "get", "-u", dep+"@"+targetVersion); updateErr != nil {
-			utils.Warn("Failed to update %s: %v", dep, updateErr)
-		} else {
-			if currentVersion != targetVersion {
-				utils.Info("Updated %s: %s → %s", dep, currentVersion, targetVersion)
-				updatedCount++
+		if plan.target != "" {
+			getArgs := append([]string{"get", "-u", dep.path + "@" + plan.target}, pinsExcept(pins, dep.path)...)
+			if updateErr := GetRunner().RunCmd("go", getArgs...); updateErr != nil {
+				utils.Warn("Failed to update %s: %v", dep.path, updateErr)
+			} else {
+				currentVersion = plan.target
 			}
+		}
+
+		// Report the change from the version the run started with, so a
+		// dependency moved while updating an earlier one (a pinned major, or
+		// one that -u upgraded) counts as updated, as the dry run counts it.
+		if currentVersion != dep.current {
+			utils.Info("Updated %s: %s → %s", dep.path, dep.current, currentVersion)
+			updatedCount++
 		}
 	}
 
-	// Update indirect dependencies
+	// Update indirect dependencies, keeping held-back majors where they are
 	utils.Info("Updating indirect dependencies...")
-	if err = GetRunner().RunCmd("go", "get", "-u", "./..."); err != nil {
+	if err = GetRunner().RunCmd("go", append([]string{"get", "-u", "./..."}, pins...)...); err != nil {
 		utils.Warn("Failed to update indirect dependencies: %v", err)
 	}
 
@@ -320,31 +366,383 @@ func updateSingleModule(params map[string]string) error {
 	}
 
 	// Capture final state and show comprehensive summary
+	checkedCount := len(deps)
 	finalDeps, err := captureAllDependencies()
 	if err != nil {
 		utils.Warn("Failed to capture final dependencies for detailed summary: %v", err)
 		// Fall back to simple summary
-		if updatedCount == 0 && skippedMajorCount == 0 {
+		if updatedCount == 0 && len(skippedMajorUpdates) == 0 {
 			utils.Success("Checked %d dependencies - all are up to date", checkedCount)
-		} else {
-			if updatedCount > 0 {
-				utils.Success("Checked %d dependencies, updated %d", checkedCount, updatedCount)
-			}
+		} else if updatedCount > 0 {
+			utils.Success("Checked %d dependencies, updated %d", checkedCount, updatedCount)
 		}
 	} else {
 		// Show detailed summary with all changes
-		showUpdateSummary(initialDeps, finalDeps, updatedCount, checkedCount, verbose)
+		showUpdateSummary(initialDeps, finalDeps, updatedCount, checkedCount, opts.verbose)
 	}
 
-	if skippedMajorCount > 0 {
-		utils.Info("\n Skipped %d major version updates:", skippedMajorCount)
-		for _, update := range skippedMajorUpdates {
-			utils.Info("  - %s", update)
-		}
-		utils.Info("\nTo allow major version updates, run: magex deps:update allow-major")
-	}
+	showSkippedMajorUpdates(skippedMajorUpdates, false)
 
 	return nil
+}
+
+// previewSingleModule reports what updateSingleModule would change in the
+// current module. It runs only read-only `go list` queries, so go.mod and
+// go.sum are never written. It skips the real run's initial `go mod tidy`.
+func previewSingleModule(opts updateOptions) error {
+	utils.Header("Previewing Dependency Updates")
+	utils.Info("Dry-run mode: go.mod and go.sum will not be modified")
+	showUpdateModes(opts)
+
+	deps, err := listDirectDependencies(true)
+	if err != nil {
+		return err
+	}
+
+	var plannedUpdates, skippedMajorUpdates []string
+	for _, dep := range deps {
+		utils.Info("Checking %s...", dep.path)
+		if dep.warning != "" {
+			utils.Warn("%s", dep.warning)
+			continue
+		}
+		if dep.current == "" || len(dep.versions) == 0 {
+			continue
+		}
+
+		plan := planDependencyUpdate(dep.current, dep.versions, opts.allowMajor, opts.stableOnly)
+		logDependencyPlan(dep.path, dep.current, plan, true)
+		if plan.skippedMajor {
+			skippedMajorUpdates = append(skippedMajorUpdates, fmt.Sprintf("%s %s → %s", dep.path, dep.current, plan.latest))
+		}
+		if plan.target != "" && plan.target != dep.current {
+			plannedUpdates = append(plannedUpdates, fmt.Sprintf("%s: %s → %s", dep.path, dep.current, plan.target))
+		}
+	}
+
+	showDryRunSummary(plannedUpdates, len(deps), len(skippedMajorUpdates), heldBackPins(deps, opts))
+	showSkippedMajorUpdates(skippedMajorUpdates, true)
+
+	return nil
+}
+
+// showUpdateModes prints whether major updates and pre-releases are allowed.
+func showUpdateModes(opts updateOptions) {
+	if opts.allowMajor {
+		utils.Info("Major version updates are ENABLED")
+	} else {
+		utils.Info("Major version updates are DISABLED (use 'allow-major' to enable)")
+	}
+
+	if opts.stableOnly {
+		utils.Info("Stable-only mode ENABLED - will downgrade pre-release versions to stable")
+	} else {
+		utils.Info("Pre-release versions will be preserved (use 'stable-only' to force downgrade to stable)")
+	}
+}
+
+// goListArgs returns the arguments for a `go list` query. A dry run adds
+// -mod=readonly, so go fails rather than write go.mod or go.sum. The flag on
+// the command line overrides GOFLAGS=-mod=mod. "list" stays first so the
+// runner still applies its `go list` timeout.
+func goListArgs(dryRun bool, args ...string) []string {
+	if dryRun {
+		return append([]string{"list", "-mod=readonly"}, args...)
+	}
+	return append([]string{"list"}, args...)
+}
+
+// listDirectDependencies reads each direct dependency's current version and
+// published versions. It runs only `go list`. A dependency whose versions
+// can't be read keeps the reason in its warning, for the caller to print.
+func listDirectDependencies(dryRun bool) ([]directDependency, error) {
+	output, err := GetRunner().RunCmdOutput("go", goListArgs(dryRun, "-m", "-f", directDependencyTemplate, "all")...)
+	if err != nil {
+		if dryRun {
+			// Without the real run's initial tidy, a go.mod or go.sum that is
+			// out of sync makes a read-only go list fail.
+			return nil, fmt.Errorf("failed to list dependencies (if go.mod or go.sum is out of sync, run 'magex deps:tidy' first): %w", err)
+		}
+		return nil, fmt.Errorf("failed to list dependencies: %w", err)
+	}
+
+	paths := parseDirectDependencyPaths(output)
+	deps := make([]directDependency, 0, len(paths))
+	for _, path := range paths {
+		dep := directDependency{path: path}
+
+		current, currentErr := readCurrentVersion(path, dryRun)
+		if currentErr != nil {
+			dep.warning = fmt.Sprintf("Failed to get current version for %s: %v", path, currentErr)
+			deps = append(deps, dep)
+			continue
+		}
+		dep.current = current
+		if current == "" {
+			deps = append(deps, dep)
+			continue
+		}
+
+		versions, versionsErr := readPublishedVersions(path, dryRun)
+		if versionsErr != nil {
+			dep.warning = fmt.Sprintf("Failed to check %s: %v", path, versionsErr)
+		}
+		dep.versions = versions
+		deps = append(deps, dep)
+	}
+
+	return deps, nil
+}
+
+// parseDirectDependencyPaths returns the module paths in the output of
+// `go list -m -f directDependencyTemplate all`. The runner returns stderr
+// with stdout, so the output can include notices such as
+// "go: downloading go1.x (darwin/arm64)". A module path has no spaces, so only
+// lines that are a single word are paths.
+func parseDirectDependencyPaths(output string) []string {
+	var paths []string
+	for _, line := range strings.Split(output, "\n") {
+		if fields := strings.Fields(line); len(fields) == 1 {
+			paths = append(paths, fields[0])
+		}
+	}
+	return paths
+}
+
+// moduleFields returns the fields of the line in `go list -m` output that
+// describes the module at path, skipping go's notices on stderr. It returns
+// nil if there is no such line.
+func moduleFields(output, path string) []string {
+	for _, line := range strings.Split(output, "\n") {
+		if fields := strings.Fields(line); len(fields) > 0 && fields[0] == path {
+			return fields
+		}
+	}
+	return nil
+}
+
+// readCurrentVersion returns the version of path that the module requires, or
+// an empty string when `go list -m` prints no version.
+func readCurrentVersion(path string, dryRun bool) (string, error) {
+	output, err := GetRunner().RunCmdOutput("go", goListArgs(dryRun, "-m", path)...)
+	if err != nil {
+		return "", err
+	}
+
+	fields := moduleFields(output, path)
+	if len(fields) < 2 {
+		return "", nil
+	}
+	return fields[1], nil
+}
+
+// readPublishedVersions returns the versions published for path, oldest first.
+func readPublishedVersions(path string, dryRun bool) ([]string, error) {
+	output, err := GetRunner().RunCmdOutput("go", goListArgs(dryRun, "-m", "-versions", path)...)
+	if err != nil {
+		return nil, err
+	}
+
+	fields := moduleFields(output, path)
+	if len(fields) < 2 {
+		return nil, nil
+	}
+	return fields[1:], nil
+}
+
+// planDependencyUpdate decides what deps:update does with a direct dependency
+// at version current, given its published versions (oldest first). The real
+// run and the dry run both use it, so they make the same decisions.
+func planDependencyUpdate(current string, versions []string, allowMajor, stableOnly bool) dependencyPlan {
+	candidates := updateCandidates(versions, current, stableOnly)
+	if len(candidates) == 0 {
+		return dependencyPlan{}
+	}
+
+	plan := dependencyPlan{latest: candidates[len(candidates)-1]}
+
+	if isMajorVersionUpdate(current, plan.latest) {
+		if !allowMajor {
+			// Hold the major update back, but still move to the newest
+			// version in the current major.
+			plan.skippedMajor = true
+			if newest := newestInMajor(candidates, current); newest != "" && isVersionNewer(newest, current) {
+				plan.target = newest
+			}
+			return plan
+		}
+		plan.major = true
+	}
+
+	// Keep a pre-release that is newer than the latest version, unless
+	// stable-only asks for a downgrade.
+	if isVersionNewer(current, plan.latest) {
+		if !stableOnly {
+			plan.keptNewer = true
+			return plan
+		}
+		plan.downgrade = true
+	}
+
+	plan.target = plan.latest
+	return plan
+}
+
+// updateCandidates returns the versions deps:update may move a dependency to,
+// oldest first, as `go get dep@latest` would choose them. `go list -m
+// -versions` already sorts the versions and leaves out pseudo-versions and
+// retracted ones. Of those, the candidates are the releases, or the
+// pre-releases if there is no release (never in stable-only mode). A
+// +incompatible version is a candidate only if current is +incompatible too.
+func updateCandidates(versions []string, current string, stableOnly bool) []string {
+	allowIncompatible := isIncompatibleVersion(current)
+
+	var releases, prereleases []string
+	for _, version := range versions {
+		switch {
+		case isIncompatibleVersion(version) && !allowIncompatible:
+			continue
+		case isPrereleaseVersion(version):
+			prereleases = append(prereleases, version)
+		default:
+			releases = append(releases, version)
+		}
+	}
+
+	if len(releases) > 0 || stableOnly {
+		return releases
+	}
+	return prereleases
+}
+
+// newestInMajor returns the newest of candidates (oldest first) in the same
+// major version as current, or an empty string if there is none.
+func newestInMajor(candidates []string, current string) string {
+	major := extractMajorVersion(strings.TrimPrefix(current, "v"))
+	for i := len(candidates) - 1; i >= 0; i-- {
+		if extractMajorVersion(strings.TrimPrefix(candidates[i], "v")) == major {
+			return candidates[i]
+		}
+	}
+	return ""
+}
+
+// heldBackPins returns a path@version query for each dependency whose major
+// update is held back, at the version its plan leaves it on. `go get -u` has
+// no major-version limit for a v0 module moving to v1, or for a +incompatible
+// module moving to a later major, so a real run passes these queries to every
+// `go get -u`: go applies an explicit query for a module instead of -u.
+func heldBackPins(deps []directDependency, opts updateOptions) []string {
+	var pins []string
+	for _, dep := range deps {
+		if dep.warning != "" || dep.current == "" || len(dep.versions) == 0 {
+			continue
+		}
+
+		plan := planDependencyUpdate(dep.current, dep.versions, opts.allowMajor, opts.stableOnly)
+		if !plan.skippedMajor {
+			continue
+		}
+
+		version := plan.target
+		if version == "" {
+			version = dep.current
+		}
+		pins = append(pins, dep.path+"@"+version)
+	}
+	return pins
+}
+
+// pinsExcept returns pins without the query for the module at path.
+func pinsExcept(pins []string, path string) []string {
+	others := make([]string, 0, len(pins))
+	for _, pin := range pins {
+		if !strings.HasPrefix(pin, path+"@") {
+			others = append(others, pin)
+		}
+	}
+	return others
+}
+
+// isIncompatibleVersion reports whether version is a +incompatible version: a
+// v2 or later tag of a repository with no go.mod file at that tag, which go
+// can use only without a /vN suffix on the module path.
+func isIncompatibleVersion(version string) bool {
+	return strings.HasSuffix(version, "+incompatible")
+}
+
+// isPrereleaseVersion reports whether version is a pre-release, ignoring any
+// build metadata such as +incompatible.
+func isPrereleaseVersion(version string) bool {
+	version, _, _ = strings.Cut(version, "+")
+	return strings.Contains(version, "-")
+}
+
+// logDependencyPlan prints the decisions in plan for the dependency at path.
+// A real run reports the update itself once `go get` succeeds; a dry run
+// reports it here.
+func logDependencyPlan(path, current string, plan dependencyPlan, dryRun bool) {
+	if plan.skippedMajor {
+		utils.Warn("Skipping major version update: %s %s → %s (use 'allow-major' to update)", path, current, plan.latest)
+	}
+	if plan.keptNewer {
+		utils.Info("Skipping %s: current version %s is newer than latest stable %s", path, current, plan.latest)
+	}
+
+	switch {
+	case plan.downgrade && dryRun:
+		utils.Warn("Would downgrade %s: %s → %s (stable-only mode)", path, current, plan.target)
+	case plan.downgrade:
+		utils.Warn("Downgrading %s: %s → %s (stable-only mode)", path, current, plan.target)
+	case dryRun && plan.target != "" && plan.target != current:
+		suffix := ""
+		if plan.major {
+			suffix = " (major version update)"
+		}
+		utils.Info("Would update %s: %s → %s%s", path, current, plan.target, suffix)
+	}
+}
+
+// showDryRunSummary reports the updates a real run would make and the
+// commands it would run after them. pins are the held-back majors a real run
+// passes to `go get -u ./...`.
+func showDryRunSummary(plannedUpdates []string, checkedCount, skippedMajorCount int, pins []string) {
+	if len(plannedUpdates) == 0 && skippedMajorCount == 0 {
+		utils.Success("Checked %d dependencies - all are up to date", checkedCount)
+	} else {
+		utils.Success("Checked %d dependencies, %d would be updated", checkedCount, len(plannedUpdates))
+	}
+
+	if len(plannedUpdates) > 0 {
+		utils.Info("\nPlanned updates:")
+		for _, update := range plannedUpdates {
+			utils.Info("  • %s", update)
+		}
+	}
+
+	utils.Info("\nA real run would also run (these can update indirect dependencies too):")
+	utils.Info("  %s", strings.Join(append([]string{"go", "get", "-u", "./..."}, pins...), " "))
+	utils.Info("  go mod tidy")
+	utils.Success("Dry run complete: go.mod and go.sum were not changed")
+}
+
+// showSkippedMajorUpdates lists the major updates that were skipped because
+// allow-major is off, and how to include them.
+func showSkippedMajorUpdates(skipped []string, dryRun bool) {
+	if len(skipped) == 0 {
+		return
+	}
+
+	utils.Info("\nSkipped %d major version updates:", len(skipped))
+	for _, update := range skipped {
+		utils.Info("  - %s", update)
+	}
+
+	if dryRun {
+		utils.Info("\nTo preview major version updates, run: magex deps:update allow-major dry-run")
+		return
+	}
+	utils.Info("\nTo allow major version updates, run: magex deps:update allow-major")
 }
 
 // Clean cleans the module cache
@@ -583,12 +981,9 @@ func compareVersions(v1, v2 string) int {
 		return -1 // v1.2.3-alpha < v1.2.3
 	}
 	if parts1.prerelease != "" && parts2.prerelease != "" {
-		// Both have pre-release, compare lexicographically
-		if parts1.prerelease > parts2.prerelease {
-			return 1
-		} else if parts1.prerelease < parts2.prerelease {
-			return -1
-		}
+		// Both have pre-release: compare each dot-separated identifier, numbers
+		// numerically (so rc.10 > rc.9)
+		return comparePrerelease(parts1.prerelease, parts2.prerelease)
 	}
 
 	return 0
@@ -597,12 +992,15 @@ func compareVersions(v1, v2 string) int {
 // versionParts represents parsed version components
 type versionParts struct {
 	numbers    [3]int // major, minor, patch
-	prerelease string // everything after the first dash
+	prerelease string // everything after the first dash, without build metadata
 }
 
 // parseVersion parses a version string into components
 func parseVersion(version string) versionParts {
 	var parts versionParts
+
+	// Build metadata such as +incompatible does not affect precedence
+	version, _, _ = strings.Cut(version, "+")
 
 	// Split at first dash to separate version from pre-release
 	mainPart := version
@@ -644,13 +1042,11 @@ func captureAllDependencies() (map[string]dependencyInfo, error) {
 	lines := strings.Split(strings.TrimSpace(output), "\n")
 
 	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-
+		// Each module prints "path version"; the main module prints only its
+		// path. A line with any other number of fields is a notice from go on
+		// stderr, such as "go: downloading example.com/mod v1.2.3".
 		parts := strings.Fields(line)
-		if len(parts) >= 2 {
+		if len(parts) == 2 {
 			deps[parts[0]] = dependencyInfo{
 				Path:    parts[0],
 				Version: parts[1],
@@ -698,22 +1094,26 @@ func groupRelatedPackages(changes []dependencyInfo) []packageGroup {
 
 	result := []packageGroup{}
 
-	// Add grouped packages
-	for prefix, packageList := range groups {
-		if len(packageList) > 1 {
+	// Add grouped packages, in the order of commonPrefixes so the output is
+	// the same on every run
+	for _, prefix := range commonPrefixes {
+		packageList := groups[prefix]
+		switch {
+		case len(packageList) > 1:
 			// Multiple packages in group - show as a group
 			result = append(result, packageGroup{
 				Name:    prefix,
 				Updates: packageList,
 				IsGroup: true,
 			})
-		} else {
+		case len(packageList) == 1:
 			// Single package - show ungrouped
 			ungrouped = append(ungrouped, packageList...)
 		}
 	}
 
-	// Add ungrouped packages
+	// Add ungrouped packages, sorted by path
+	slices.SortFunc(ungrouped, compareDependencyPaths)
 	for _, pkg := range ungrouped {
 		result = append(result, packageGroup{
 			Name:    pkg.Path,
@@ -723,6 +1123,11 @@ func groupRelatedPackages(changes []dependencyInfo) []packageGroup {
 	}
 
 	return result
+}
+
+// compareDependencyPaths orders dependencies by module path.
+func compareDependencyPaths(a, b dependencyInfo) int {
+	return strings.Compare(a.Path, b.Path)
 }
 
 // showUpdateSummary displays a comprehensive summary of all dependency changes
@@ -741,6 +1146,9 @@ func showUpdateSummary(initial, final map[string]dependencyInfo, directUpdates, 
 		}
 	}
 
+	// final is a map, so sort the changes to print them in the same order
+	// on every run
+	slices.SortFunc(changes, compareDependencyPaths)
 	totalChanges := len(changes)
 
 	if totalChanges == 0 {

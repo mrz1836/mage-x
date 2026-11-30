@@ -364,6 +364,48 @@ func TestCompareVersions(t *testing.T) {
 			v2:       "2.0.0",
 			expected: -1,
 		},
+		{
+			name:     "numeric pre-release identifiers compare as numbers",
+			v1:       "v1.0.0-rc.10",
+			v2:       "v1.0.0-rc.9",
+			expected: 1,
+		},
+		{
+			name:     "numeric pre-release identifiers compare as numbers (reversed)",
+			v1:       "v1.0.0-rc.9",
+			v2:       "v1.0.0-rc.10",
+			expected: -1,
+		},
+		{
+			name:     "pre-release with fewer identifiers is older",
+			v1:       "v1.0.0-alpha",
+			v2:       "v1.0.0-alpha.1",
+			expected: -1,
+		},
+		{
+			name:     "numeric pre-release is older than alphanumeric",
+			v1:       "v1.0.0-1",
+			v2:       "v1.0.0-alpha",
+			expected: -1,
+		},
+		{
+			name:     "+incompatible does not change the version",
+			v1:       "v4.1.3+incompatible",
+			v2:       "v4.1.3",
+			expected: 0,
+		},
+		{
+			name:     "+incompatible patch versions",
+			v1:       "v4.1.3+incompatible",
+			v2:       "v4.1.2+incompatible",
+			expected: 1,
+		},
+		{
+			name:     "+incompatible release is newer than its pseudo-version",
+			v1:       "v4.1.3+incompatible",
+			v2:       "v4.1.3-0.20200101000000-abcdef123456+incompatible",
+			expected: 1,
+		},
 	}
 
 	for _, tt := range tests {
@@ -376,11 +418,12 @@ func TestCompareVersions(t *testing.T) {
 
 func TestParseVersion(t *testing.T) {
 	tests := []struct {
-		name      string
-		version   string
-		wantMajor int
-		wantMinor int
-		wantPatch int
+		name           string
+		version        string
+		wantMajor      int
+		wantMinor      int
+		wantPatch      int
+		wantPrerelease string
 	}{
 		{
 			name:      "standard version",
@@ -404,11 +447,12 @@ func TestParseVersion(t *testing.T) {
 			wantPatch: 0,
 		},
 		{
-			name:      "pre-release",
-			version:   "1.0.0-alpha",
-			wantMajor: 1,
-			wantMinor: 0,
-			wantPatch: 0,
+			name:           "pre-release",
+			version:        "1.0.0-alpha",
+			wantMajor:      1,
+			wantMinor:      0,
+			wantPatch:      0,
+			wantPrerelease: "alpha",
 		},
 		{
 			name:      "empty string",
@@ -416,6 +460,21 @@ func TestParseVersion(t *testing.T) {
 			wantMajor: 0,
 			wantMinor: 0,
 			wantPatch: 0,
+		},
+		{
+			name:      "+incompatible",
+			version:   "4.1.3+incompatible",
+			wantMajor: 4,
+			wantMinor: 1,
+			wantPatch: 3,
+		},
+		{
+			name:           "+incompatible pseudo-version",
+			version:        "4.1.3-0.20200101000000-abcdef123456+incompatible",
+			wantMajor:      4,
+			wantMinor:      1,
+			wantPatch:      3,
+			wantPrerelease: "0.20200101000000-abcdef123456",
 		},
 	}
 
@@ -425,6 +484,7 @@ func TestParseVersion(t *testing.T) {
 			assert.Equal(t, tt.wantMajor, parts.numbers[0], "major")
 			assert.Equal(t, tt.wantMinor, parts.numbers[1], "minor")
 			assert.Equal(t, tt.wantPatch, parts.numbers[2], "patch")
+			assert.Equal(t, tt.wantPrerelease, parts.prerelease, "prerelease")
 		})
 	}
 }
@@ -465,6 +525,24 @@ func TestIsVersionNewer(t *testing.T) {
 			name:     "v1 is not newer than v2",
 			v1:       "v1.0.0",
 			v2:       "v2.0.0",
+			expected: false,
+		},
+		{
+			name:     "rc.10 is newer than rc.9",
+			v1:       "v1.0.0-rc.10",
+			v2:       "v1.0.0-rc.9",
+			expected: true,
+		},
+		{
+			name:     "+incompatible patch is newer",
+			v1:       "v4.1.3+incompatible",
+			v2:       "v4.1.2+incompatible",
+			expected: true,
+		},
+		{
+			name:     "+incompatible does not make a version newer",
+			v1:       "v4.1.3+incompatible",
+			v2:       "v4.1.3",
 			expected: false,
 		},
 	}

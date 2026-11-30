@@ -158,7 +158,7 @@ func (ts *DepsTestSuite) TestDeps_Update() {
 	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-f", "{{.Path}} {{.Version}}", "all"}).Return("github.com/stretchr/testify v1.8.0\ngithub.com/pkg/errors v0.9.0", nil)
 
 	// Set up expectations for the Update function
-	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-f", "{{if not .Indirect}}{{.Path}}{{end}}", "all"}).Return("github.com/stretchr/testify\ngithub.com/pkg/errors", nil)
+	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-f", "{{if not (or .Main .Indirect)}}{{.Path}}{{end}}", "all"}).Return("github.com/stretchr/testify\ngithub.com/pkg/errors", nil)
 
 	// Mock current version queries (new requirement)
 	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "github.com/stretchr/testify"}).Return("github.com/stretchr/testify v1.8.0", nil)
@@ -193,7 +193,7 @@ func (ts *DepsTestSuite) TestDeps_Update_ListError() {
 	// listing is the call that fails.
 	ts.env.Runner.On("RunCmd", "go", []string{"mod", "tidy"}).Return(nil)
 	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-f", "{{.Path}} {{.Version}}", "all"}).Return("github.com/stretchr/testify v1.8.0", nil)
-	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-f", "{{if not .Indirect}}{{.Path}}{{end}}", "all"}).Return("", errListFailed)
+	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-f", "{{if not (or .Main .Indirect)}}{{.Path}}{{end}}", "all"}).Return("", errListFailed)
 
 	err := ts.env.WithMockRunner(
 		func(r any) error {
@@ -220,7 +220,7 @@ func (ts *DepsTestSuite) TestDeps_Update_TidyError() {
 	// Dependency capture (initial and final) succeeds.
 	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-f", "{{.Path}} {{.Version}}", "all"}).Return("github.com/stretchr/testify v1.8.0", nil)
 
-	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-f", "{{if not .Indirect}}{{.Path}}{{end}}", "all"}).Return("github.com/stretchr/testify", nil)
+	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-f", "{{if not (or .Main .Indirect)}}{{.Path}}{{end}}", "all"}).Return("github.com/stretchr/testify", nil)
 
 	// Mock current version query (new requirement)
 	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "github.com/stretchr/testify"}).Return("github.com/stretchr/testify v1.8.0", nil)
@@ -252,7 +252,7 @@ func (ts *DepsTestSuite) TestDeps_UpdateWithArgs_AllowMajor() {
 	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-f", "{{.Path}} {{.Version}}", "all"}).Return("github.com/pkg/errors v0.8.1\ngithub.com/stretchr/testify v1.8.4", nil)
 
 	// Mock the list of direct dependencies command
-	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-f", "{{if not .Indirect}}{{.Path}}{{end}}", "all"}).Return("github.com/pkg/errors\ngithub.com/stretchr/testify", nil)
+	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-f", "{{if not (or .Main .Indirect)}}{{.Path}}{{end}}", "all"}).Return("github.com/pkg/errors\ngithub.com/stretchr/testify", nil)
 
 	// Mock current version queries
 	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "github.com/pkg/errors"}).Return("github.com/pkg/errors v0.8.1", nil)
@@ -289,7 +289,7 @@ func (ts *DepsTestSuite) TestDeps_UpdateWithArgs_NoMajor() {
 	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-f", "{{.Path}} {{.Version}}", "all"}).Return("github.com/pkg/errors v0.8.1\ngithub.com/stretchr/testify v1.8.4", nil)
 
 	// Mock the list of direct dependencies command
-	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-f", "{{if not .Indirect}}{{.Path}}{{end}}", "all"}).Return("github.com/pkg/errors\ngithub.com/stretchr/testify", nil)
+	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-f", "{{if not (or .Main .Indirect)}}{{.Path}}{{end}}", "all"}).Return("github.com/pkg/errors\ngithub.com/stretchr/testify", nil)
 
 	// Mock current version queries
 	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "github.com/pkg/errors"}).Return("github.com/pkg/errors v0.8.1", nil)
@@ -299,11 +299,14 @@ func (ts *DepsTestSuite) TestDeps_UpdateWithArgs_NoMajor() {
 	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-versions", "github.com/pkg/errors"}).Return("github.com/pkg/errors v0.8.0 v0.8.1 v0.9.0 v0.9.1 v2.0.0", nil)
 	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-versions", "github.com/stretchr/testify"}).Return("github.com/stretchr/testify v1.8.0 v1.8.4 v1.9.0", nil)
 
-	// Mock update commands - should skip major version update, only update minor
-	ts.env.Runner.On("RunCmd", "go", []string{"get", "-u", "github.com/stretchr/testify@v1.9.0"}).Return(nil)
+	// Mock update commands - should skip the major version update, and update
+	// github.com/pkg/errors to the newest v0 version instead. Every go get -u
+	// pins github.com/pkg/errors there, so -u cannot move it to v2.0.0.
+	ts.env.Runner.On("RunCmd", "go", []string{"get", "-u", "github.com/pkg/errors@v0.9.1"}).Return(nil)
+	ts.env.Runner.On("RunCmd", "go", []string{"get", "-u", "github.com/stretchr/testify@v1.9.0", "github.com/pkg/errors@v0.9.1"}).Return(nil)
 
 	// Indirect dependency update.
-	ts.env.Runner.On("RunCmd", "go", []string{"get", "-u", "./..."}).Return(nil)
+	ts.env.Runner.On("RunCmd", "go", []string{"get", "-u", "./...", "github.com/pkg/errors@v0.9.1"}).Return(nil)
 
 	err := ts.env.WithMockRunner(
 		func(r any) error {
@@ -325,7 +328,7 @@ func (ts *DepsTestSuite) TestDeps_UpdateWithArgs_AllowMajorFalse() {
 	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-f", "{{.Path}} {{.Version}}", "all"}).Return("github.com/pkg/errors v0.8.1", nil)
 
 	// Mock the list of direct dependencies command
-	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-f", "{{if not .Indirect}}{{.Path}}{{end}}", "all"}).Return("github.com/pkg/errors", nil)
+	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-f", "{{if not (or .Main .Indirect)}}{{.Path}}{{end}}", "all"}).Return("github.com/pkg/errors", nil)
 
 	// Mock current version queries
 	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "github.com/pkg/errors"}).Return("github.com/pkg/errors v0.8.1", nil)
@@ -333,8 +336,10 @@ func (ts *DepsTestSuite) TestDeps_UpdateWithArgs_AllowMajorFalse() {
 	// Mock versions command to return newer major versions
 	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-versions", "github.com/pkg/errors"}).Return("github.com/pkg/errors v0.8.0 v0.8.1 v0.9.0 v0.9.1 v2.0.0", nil)
 
-	// Indirect dependency update still runs even when no direct updates happen.
-	ts.env.Runner.On("RunCmd", "go", []string{"get", "-u", "./..."}).Return(nil)
+	// The major version update is skipped; github.com/pkg/errors moves to the
+	// newest v0 version instead and stays pinned there for go get -u ./...
+	ts.env.Runner.On("RunCmd", "go", []string{"get", "-u", "github.com/pkg/errors@v0.9.1"}).Return(nil)
+	ts.env.Runner.On("RunCmd", "go", []string{"get", "-u", "./...", "github.com/pkg/errors@v0.9.1"}).Return(nil)
 
 	err := ts.env.WithMockRunner(
 		func(r any) error {
@@ -839,12 +844,13 @@ func (ts *DepsTestSuite) TestDeps_UpdateWithArgs_PreReleaseProtection() {
 	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-f", "{{.Path}} {{.Version}}", "all"}).Return("github.com/uber/athenadriver v1.1.16-0.20250601040535-ed473510065e", nil)
 
 	// Mock the list of direct dependencies command
-	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-f", "{{if not .Indirect}}{{.Path}}{{end}}", "all"}).Return("github.com/uber/athenadriver", nil)
+	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-f", "{{if not (or .Main .Indirect)}}{{.Path}}{{end}}", "all"}).Return("github.com/uber/athenadriver", nil)
 
 	// Mock current version query - returns a pre-release version
 	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "github.com/uber/athenadriver"}).Return("github.com/uber/athenadriver v1.1.16-0.20250601040535-ed473510065e", nil)
 
-	// Mock versions command to return stable versions only (as would happen in real life)
+	// Mock versions command to return stable versions only. (go list -m -versions
+	// lists pre-releases too, but never pseudo-versions such as the current one.)
 	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-versions", "github.com/uber/athenadriver"}).Return("github.com/uber/athenadriver v1.1.13 v1.1.14 v1.1.15", nil)
 
 	// Indirect dependency update runs, but NO direct update happens because the
@@ -874,7 +880,7 @@ func (ts *DepsTestSuite) TestDeps_UpdateWithArgs_StableOnly() {
 	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-f", "{{.Path}} {{.Version}}", "all"}).Return("github.com/uber/athenadriver v1.1.16-0.20250601040535-ed473510065e", nil)
 
 	// Mock the list of direct dependencies command
-	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-f", "{{if not .Indirect}}{{.Path}}{{end}}", "all"}).Return("github.com/uber/athenadriver", nil)
+	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-f", "{{if not (or .Main .Indirect)}}{{.Path}}{{end}}", "all"}).Return("github.com/uber/athenadriver", nil)
 
 	// Mock current version query - returns a pre-release version
 	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "github.com/uber/athenadriver"}).Return("github.com/uber/athenadriver v1.1.16-0.20250601040535-ed473510065e", nil)
@@ -908,7 +914,7 @@ func (ts *DepsTestSuite) TestDeps_UpdateWithArgs_PreReleaseToNewer() {
 	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-f", "{{.Path}} {{.Version}}", "all"}).Return("github.com/example/lib v1.1.16-0.20250601040535-ed473510065e", nil)
 
 	// Mock the list of direct dependencies command
-	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-f", "{{if not .Indirect}}{{.Path}}{{end}}", "all"}).Return("github.com/example/lib", nil)
+	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-f", "{{if not (or .Main .Indirect)}}{{.Path}}{{end}}", "all"}).Return("github.com/example/lib", nil)
 
 	// Mock current version query - returns a pre-release version
 	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "github.com/example/lib"}).Return("github.com/example/lib v1.1.16-0.20250601040535-ed473510065e", nil)
@@ -1021,7 +1027,7 @@ func (ts *DepsTestSuite) TestDeps_UpdateWithArgs_AllModulesParameterParsing() {
 	// listing, the indirect update, and the final tidy.
 	ts.env.Runner.On("RunCmd", "go", []string{"mod", "tidy"}).Return(nil)
 	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-f", "{{.Path}} {{.Version}}", "all"}).Return("", nil)
-	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-f", "{{if not .Indirect}}{{.Path}}{{end}}", "all"}).Return("", nil)
+	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-f", "{{if not (or .Main .Indirect)}}{{.Path}}{{end}}", "all"}).Return("", nil)
 	ts.env.Runner.On("RunCmd", "go", []string{"get", "-u", "./..."}).Return(nil)
 
 	err := ts.env.WithMockRunner(
@@ -1043,7 +1049,7 @@ func (ts *DepsTestSuite) TestDeps_UpdateWithArgs_FailFastParameter() {
 	// Test that fail-fast parameter is correctly parsed (single module mode).
 	ts.env.Runner.On("RunCmd", "go", []string{"mod", "tidy"}).Return(nil)
 	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-f", "{{.Path}} {{.Version}}", "all"}).Return("", nil)
-	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-f", "{{if not .Indirect}}{{.Path}}{{end}}", "all"}).Return("", nil)
+	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-f", "{{if not (or .Main .Indirect)}}{{.Path}}{{end}}", "all"}).Return("", nil)
 	ts.env.Runner.On("RunCmd", "go", []string{"get", "-u", "./..."}).Return(nil)
 
 	err := ts.env.WithMockRunner(
@@ -1060,14 +1066,14 @@ func (ts *DepsTestSuite) TestDeps_UpdateWithArgs_FailFastParameter() {
 	ts.Require().NoError(err)
 }
 
-// TestDeps_UpdateWithArgs_DryRunParameter tests dry-run parameter handling
+// TestDeps_UpdateWithArgs_DryRunParameter tests that dry-run without
+// all-modules previews the updates and runs nothing that writes go.mod or go.sum
 func (ts *DepsTestSuite) TestDeps_UpdateWithArgs_DryRunParameter() {
-	// Test that dry-run parameter is correctly parsed. Without all-modules this
-	// runs the single module path (dry-run only short-circuits all-modules mode).
-	ts.env.Runner.On("RunCmd", "go", []string{"mod", "tidy"}).Return(nil)
-	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-f", "{{.Path}} {{.Version}}", "all"}).Return("", nil)
-	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-f", "{{if not .Indirect}}{{.Path}}{{end}}", "all"}).Return("", nil)
-	ts.env.Runner.On("RunCmd", "go", []string{"get", "-u", "./..."}).Return(nil)
+	// A dry run only runs go list, with -mod=readonly so go cannot write either
+	// file. It skips the real run's pre-tidy and dependency capture.
+	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-mod=readonly", "-m", "-f", "{{if not (or .Main .Indirect)}}{{.Path}}{{end}}", "all"}).Return("github.com/stretchr/testify", nil)
+	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-mod=readonly", "-m", "github.com/stretchr/testify"}).Return("github.com/stretchr/testify v1.8.0", nil)
+	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-mod=readonly", "-m", "-versions", "github.com/stretchr/testify"}).Return("github.com/stretchr/testify v1.8.0 v1.9.0", nil)
 
 	err := ts.env.WithMockRunner(
 		func(r any) error {
@@ -1075,12 +1081,14 @@ func (ts *DepsTestSuite) TestDeps_UpdateWithArgs_DryRunParameter() {
 		},
 		func() any { return GetRunner() },
 		func() error {
-			// dry-run without all-modules should still work (single module mode)
 			return ts.deps.UpdateWithArgs("dry-run")
 		},
 	)
 
 	ts.Require().NoError(err)
+
+	// go mod tidy and go get both run through RunCmd, so a dry run never calls it.
+	ts.env.Runner.AssertNotCalled(ts.T(), "RunCmd", mock.Anything, mock.Anything)
 }
 
 // TestDeps_UpdateWithArgs_AllParametersCombined tests all parameters together
@@ -1088,7 +1096,7 @@ func (ts *DepsTestSuite) TestDeps_UpdateWithArgs_AllParametersCombined() {
 	// Test that all parameters can be combined (single module mode).
 	ts.env.Runner.On("RunCmd", "go", []string{"mod", "tidy"}).Return(nil)
 	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-f", "{{.Path}} {{.Version}}", "all"}).Return("", nil)
-	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-f", "{{if not .Indirect}}{{.Path}}{{end}}", "all"}).Return("", nil)
+	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-f", "{{if not (or .Main .Indirect)}}{{.Path}}{{end}}", "all"}).Return("", nil)
 	ts.env.Runner.On("RunCmd", "go", []string{"get", "-u", "./..."}).Return(nil)
 
 	err := ts.env.WithMockRunner(
