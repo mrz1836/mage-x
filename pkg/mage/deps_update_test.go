@@ -3,6 +3,7 @@ package mage
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -21,7 +22,7 @@ var (
 )
 
 // directDepsTemplate is the -f template deps:update lists direct dependencies with.
-const directDepsTemplate = "{{if not .Indirect}}{{.Path}}{{end}}"
+const directDepsTemplate = "{{if not (or .Main .Indirect)}}{{.Path}}{{end}}"
 
 // pseudoVersion is a pre-release pseudo-version newer than v1.1.15.
 const pseudoVersion = "v1.1.16-0.20250601040535-ed473510065e"
@@ -111,6 +112,25 @@ func runDepsUpdate(t *testing.T, args ...string) (string, error) {
 func assertNoWrites(t *testing.T, env *testutil.TestEnvironment) {
 	t.Helper()
 	env.Runner.AssertNotCalled(t, "RunCmd", mock.Anything, mock.Anything)
+}
+
+// requireGoCommand skips a test that runs the go command in -short mode, or
+// when go is not on PATH.
+func requireGoCommand(t *testing.T) {
+	t.Helper()
+	if testing.Short() {
+		t.Skip("runs the go command")
+	}
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go is not on PATH")
+	}
+}
+
+// writeDepsFile writes content to path, creating its directory.
+func writeDepsFile(t *testing.T, path, content string) {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o750))
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
 }
 
 // Fixtures shared by the dry-run and real-run tests.
@@ -468,4 +488,22 @@ func TestDepsUpdateAcceptsValidParams(t *testing.T) {
 		require.NoError(t, err)
 		assertNoWrites(t, env)
 	})
+}
+
+func TestDirectDependencyTemplateSkipsMainModule(t *testing.T) {
+	requireGoCommand(t)
+
+	// A local replacement needs neither the network nor go.sum.
+	dir := t.TempDir()
+	writeDepsFile(t, filepath.Join(dir, "go.mod"),
+		"module example.com/app\n\ngo 1.21\n\nrequire example.com/local v0.0.0\n\nreplace example.com/local => ./local\n")
+	writeDepsFile(t, filepath.Join(dir, "local", "go.mod"), "module example.com/local\n\ngo 1.21\n")
+
+	cmd := exec.CommandContext(t.Context(), "go", "list", "-mod=readonly", "-m", "-f", directDependencyTemplate, "all")
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GOFLAGS=", "GOWORK=off", "GOPROXY=off", "GOTOOLCHAIN=local", "GOENV=off")
+	output, err := cmd.Output()
+	require.NoError(t, err)
+
+	assert.Equal(t, []string{"example.com/local"}, parseDirectDependencyPaths(string(output)))
 }

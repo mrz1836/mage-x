@@ -240,8 +240,9 @@ func updateAllModules(params map[string]string, dryRun, failFast bool) error {
 }
 
 // directDependencyTemplate makes `go list -m -f` print the path of each
-// direct dependency, and an empty line for every other module.
-const directDependencyTemplate = "{{if not .Indirect}}{{.Path}}{{end}}"
+// direct dependency, and an empty line for every other module. The main
+// module (each one, in workspace mode) is not a dependency, so it is skipped.
+const directDependencyTemplate = "{{if not (or .Main .Indirect)}}{{.Path}}{{end}}"
 
 // updateOptions holds the deps:update parameters that shape each module's run.
 type updateOptions struct {

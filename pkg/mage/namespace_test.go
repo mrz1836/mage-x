@@ -287,7 +287,7 @@ func TestDepsNamespace_Update(t *testing.T) {
 		// Mock capturing initial dependency state (new functionality)
 		mockRunner.On("RunCmdOutput", "go", "list", "-m", "-f", "{{.Path}} {{.Version}}", "all").Return("github.com/magefile/mage v1.12.0\ngithub.com/stretchr/testify v1.8.4", nil).Maybe()
 		// Mock go list command to get direct dependencies
-		mockRunner.On("RunCmdOutput", "go", "list", "-m", "-f", "{{if not .Indirect}}{{.Path}}{{end}}", "all").Return("github.com/magefile/mage\ngithub.com/stretchr/testify", nil).Maybe()
+		mockRunner.On("RunCmdOutput", "go", "list", "-m", "-f", "{{if not (or .Main .Indirect)}}{{.Path}}{{end}}", "all").Return("github.com/magefile/mage\ngithub.com/stretchr/testify", nil).Maybe()
 		// Mock go list to get current versions for each dependency
 		mockRunner.On("RunCmdOutput", "go", "list", "-m", "github.com/magefile/mage").Return("github.com/magefile/mage v1.12.0", nil).Maybe()
 		mockRunner.On("RunCmdOutput", "go", "list", "-m", "github.com/stretchr/testify").Return("github.com/stretchr/testify v1.8.4", nil).Maybe()
