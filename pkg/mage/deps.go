@@ -981,12 +981,9 @@ func compareVersions(v1, v2 string) int {
 		return -1 // v1.2.3-alpha < v1.2.3
 	}
 	if parts1.prerelease != "" && parts2.prerelease != "" {
-		// Both have pre-release, compare lexicographically
-		if parts1.prerelease > parts2.prerelease {
-			return 1
-		} else if parts1.prerelease < parts2.prerelease {
-			return -1
-		}
+		// Both have pre-release: compare each dot-separated identifier, numbers
+		// numerically (so rc.10 > rc.9)
+		return comparePrerelease(parts1.prerelease, parts2.prerelease)
 	}
 
 	return 0
@@ -995,12 +992,15 @@ func compareVersions(v1, v2 string) int {
 // versionParts represents parsed version components
 type versionParts struct {
 	numbers    [3]int // major, minor, patch
-	prerelease string // everything after the first dash
+	prerelease string // everything after the first dash, without build metadata
 }
 
 // parseVersion parses a version string into components
 func parseVersion(version string) versionParts {
 	var parts versionParts
+
+	// Build metadata such as +incompatible does not affect precedence
+	version, _, _ = strings.Cut(version, "+")
 
 	// Split at first dash to separate version from pre-release
 	mainPart := version

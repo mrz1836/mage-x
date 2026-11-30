@@ -196,6 +196,12 @@ func TestPlanDependencyUpdate(t *testing.T) {
 			want:     dependencyPlan{target: "v4.1.2+incompatible", latest: "v5.0.0+incompatible", skippedMajor: true},
 		},
 		{
+			name:     "major update skipped, newest +incompatible patch applied",
+			current:  "v4.1.0+incompatible",
+			versions: []string{"v4.1.0+incompatible", "v4.1.2+incompatible", "v5.0.0+incompatible"},
+			want:     dependencyPlan{target: "v4.1.2+incompatible", latest: "v5.0.0+incompatible", skippedMajor: true},
+		},
+		{
 			name:     "major update skipped, older majors ignored",
 			current:  "v1.5.0",
 			versions: []string{"v0.9.0", "v1.5.0", "v2.0.0"},
@@ -250,6 +256,12 @@ func TestPlanDependencyUpdate(t *testing.T) {
 			current:  "v0.1.0-alpha",
 			versions: []string{"v0.1.0-alpha", "v0.2.0-beta"},
 			want:     dependencyPlan{target: "v0.2.0-beta", latest: "v0.2.0-beta"},
+		},
+		{
+			name:     "pre-releases only, numeric identifiers",
+			current:  "v0.1.0-rc.9",
+			versions: []string{"v0.1.0-rc.9", "v0.1.0-rc.10"},
+			want:     dependencyPlan{target: "v0.1.0-rc.10", latest: "v0.1.0-rc.10"},
 		},
 		{
 			name:       "pre-releases only with stable-only",
