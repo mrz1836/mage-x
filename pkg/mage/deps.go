@@ -487,17 +487,30 @@ func listDirectDependencies(dryRun bool) ([]directDependency, error) {
 }
 
 // parseDirectDependencyPaths returns the module paths in the output of
-// `go list -m -f directDependencyTemplate all`.
+// `go list -m -f directDependencyTemplate all`. The runner returns stderr
+// with stdout, so the output can include notices such as
+// "go: downloading go1.x (darwin/arm64)". A module path has no spaces, so only
+// lines that are a single word are paths.
 func parseDirectDependencyPaths(output string) []string {
 	var paths []string
-	for _, line := range strings.Split(strings.TrimSpace(output), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.Contains(line, "=>") {
-			continue
+	for _, line := range strings.Split(output, "\n") {
+		if fields := strings.Fields(line); len(fields) == 1 {
+			paths = append(paths, fields[0])
 		}
-		paths = append(paths, line)
 	}
 	return paths
+}
+
+// moduleFields returns the fields of the line in `go list -m` output that
+// describes the module at path, skipping go's notices on stderr. It returns
+// nil if there is no such line.
+func moduleFields(output, path string) []string {
+	for _, line := range strings.Split(output, "\n") {
+		if fields := strings.Fields(line); len(fields) > 0 && fields[0] == path {
+			return fields
+		}
+	}
+	return nil
 }
 
 // readCurrentVersion returns the version of path that the module requires, or
@@ -508,7 +521,7 @@ func readCurrentVersion(path string, dryRun bool) (string, error) {
 		return "", err
 	}
 
-	fields := strings.Fields(output)
+	fields := moduleFields(output, path)
 	if len(fields) < 2 {
 		return "", nil
 	}
@@ -522,7 +535,7 @@ func readPublishedVersions(path string, dryRun bool) ([]string, error) {
 		return nil, err
 	}
 
-	fields := strings.Fields(output)
+	fields := moduleFields(output, path)
 	if len(fields) < 2 {
 		return nil, nil
 	}
@@ -924,13 +937,11 @@ func captureAllDependencies() (map[string]dependencyInfo, error) {
 	lines := strings.Split(strings.TrimSpace(output), "\n")
 
 	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-
+		// Each module prints "path version"; the main module prints only its
+		// path. A line with any other number of fields is a notice from go on
+		// stderr, such as "go: downloading example.com/mod v1.2.3".
 		parts := strings.Fields(line)
-		if len(parts) >= 2 {
+		if len(parts) == 2 {
 			deps[parts[0]] = dependencyInfo{
 				Path:    parts[0],
 				Version: parts[1],

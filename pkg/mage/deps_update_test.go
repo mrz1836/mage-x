@@ -507,3 +507,79 @@ func TestDirectDependencyTemplateSkipsMainModule(t *testing.T) {
 
 	assert.Equal(t, []string{"example.com/local"}, parseDirectDependencyPaths(string(output)))
 }
+
+// goDownloadNotice is a notice go prints on stderr, which the runner returns
+// along with stdout.
+const goDownloadNotice = "go: downloading go1.27.4 (darwin/arm64)"
+
+func TestParseDirectDependencyPaths(t *testing.T) {
+	tests := []struct {
+		name   string
+		output string
+		want   []string
+	}{
+		{"paths", "example.com/a\nexample.com/b", []string{"example.com/a", "example.com/b"}},
+		{"blank lines for other modules", "\nexample.com/a\n\n\nexample.com/b\n", []string{"example.com/a", "example.com/b"}},
+		{"surrounding spaces", "  example.com/a \r\n", []string{"example.com/a"}},
+		{"toolchain notice", goDownloadNotice + "\nexample.com/a", []string{"example.com/a"}},
+		{"module download notice", "go: downloading example.com/a v1.2.3\nexample.com/a", []string{"example.com/a"}},
+		{"empty", "", nil},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, parseDirectDependencyPaths(tt.output))
+		})
+	}
+}
+
+func TestModuleFields(t *testing.T) {
+	tests := []struct {
+		name   string
+		output string
+		want   []string
+	}{
+		{"single line", "example.com/a v1.0.0", []string{"example.com/a", "v1.0.0"}},
+		{"versions", "example.com/a v1.0.0 v1.1.0", []string{"example.com/a", "v1.0.0", "v1.1.0"}},
+		{"after a notice", goDownloadNotice + "\nexample.com/a v1.0.0", []string{"example.com/a", "v1.0.0"}},
+		{"notice naming the module", "go: downloading example.com/a v1.1.0\nexample.com/a v1.0.0", []string{"example.com/a", "v1.0.0"}},
+		{"replacement", "example.com/a v1.0.0 => ../a", []string{"example.com/a", "v1.0.0", "=>", "../a"}},
+		{"another module only", "example.com/ab v1.0.0", nil},
+		{"notice only", goDownloadNotice, nil},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, moduleFields(tt.output, "example.com/a"))
+		})
+	}
+}
+
+func TestCaptureAllDependenciesIgnoresNotices(t *testing.T) {
+	env := newDepsUpdateEnv(t)
+	scriptCapture(env, goDownloadNotice+"\ngo: downloading example.com/a v1.2.3\ntest/module\nexample.com/a v1.2.3")
+
+	deps, err := captureAllDependencies()
+	require.NoError(t, err)
+	assert.Equal(t, map[string]dependencyInfo{
+		"example.com/a": {Path: "example.com/a", Version: "v1.2.3"},
+	}, deps)
+}
+
+func TestDepsUpdateDryRunIgnoresGoNotices(t *testing.T) {
+	env := newDepsUpdateEnv(t)
+	env.Runner.On("RunCmdOutput", "go", goListQuery(true, "-m", "-f", directDepsTemplate, "all")).
+		Return(goDownloadNotice+"\nexample.com/minor", nil)
+	env.Runner.On("RunCmdOutput", "go", goListQuery(true, "-m", "example.com/minor")).
+		Return("go: downloading example.com/minor v1.0.0\nexample.com/minor v1.0.0", nil)
+	env.Runner.On("RunCmdOutput", "go", goListQuery(true, "-m", "-versions", "example.com/minor")).
+		Return(goDownloadNotice+"\nexample.com/minor v1.0.0 v1.1.0", nil)
+
+	output, err := runDepsUpdate(t, "dry-run")
+	require.NoError(t, err)
+	assertNoWrites(t, env)
+
+	assert.NotContains(t, output, "Checking go:")
+	assert.Contains(t, output, "Would update example.com/minor: v1.0.0 → v1.1.0")
+	assert.Contains(t, output, "Checked 1 dependencies, 1 would be updated")
+}
