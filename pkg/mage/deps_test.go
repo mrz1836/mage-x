@@ -844,7 +844,8 @@ func (ts *DepsTestSuite) TestDeps_UpdateWithArgs_PreReleaseProtection() {
 	// Mock current version query - returns a pre-release version
 	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "github.com/uber/athenadriver"}).Return("github.com/uber/athenadriver v1.1.16-0.20250601040535-ed473510065e", nil)
 
-	// Mock versions command to return stable versions only (as would happen in real life)
+	// Mock versions command to return stable versions only. (go list -m -versions
+	// lists pre-releases too, but never pseudo-versions such as the current one.)
 	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-versions", "github.com/uber/athenadriver"}).Return("github.com/uber/athenadriver v1.1.13 v1.1.14 v1.1.15", nil)
 
 	// Indirect dependency update runs, but NO direct update happens because the

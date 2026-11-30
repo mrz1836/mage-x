@@ -546,11 +546,12 @@ func readPublishedVersions(path string, dryRun bool) ([]string, error) {
 // at version current, given its published versions (oldest first). The real
 // run and the dry run both use it, so they make the same decisions.
 func planDependencyUpdate(current string, versions []string, allowMajor, stableOnly bool) dependencyPlan {
-	if len(versions) == 0 {
+	candidates := updateCandidates(versions, current, stableOnly)
+	if len(candidates) == 0 {
 		return dependencyPlan{}
 	}
 
-	plan := dependencyPlan{latest: versions[len(versions)-1]}
+	plan := dependencyPlan{latest: candidates[len(candidates)-1]}
 
 	if isMajorVersionUpdate(current, plan.latest) {
 		if !allowMajor {
@@ -572,6 +573,47 @@ func planDependencyUpdate(current string, versions []string, allowMajor, stableO
 
 	plan.target = plan.latest
 	return plan
+}
+
+// updateCandidates returns the versions deps:update may move a dependency to,
+// oldest first, as `go get dep@latest` would choose them. `go list -m
+// -versions` already sorts the versions and leaves out pseudo-versions and
+// retracted ones. Of those, the candidates are the releases, or the
+// pre-releases if there is no release (never in stable-only mode). A
+// +incompatible version is a candidate only if current is +incompatible too.
+func updateCandidates(versions []string, current string, stableOnly bool) []string {
+	allowIncompatible := isIncompatibleVersion(current)
+
+	var releases, prereleases []string
+	for _, version := range versions {
+		switch {
+		case isIncompatibleVersion(version) && !allowIncompatible:
+			continue
+		case isPrereleaseVersion(version):
+			prereleases = append(prereleases, version)
+		default:
+			releases = append(releases, version)
+		}
+	}
+
+	if len(releases) > 0 || stableOnly {
+		return releases
+	}
+	return prereleases
+}
+
+// isIncompatibleVersion reports whether version is a +incompatible version: a
+// v2 or later tag of a repository with no go.mod file at that tag, which go
+// can use only without a /vN suffix on the module path.
+func isIncompatibleVersion(version string) bool {
+	return strings.HasSuffix(version, "+incompatible")
+}
+
+// isPrereleaseVersion reports whether version is a pre-release, ignoring any
+// build metadata such as +incompatible.
+func isPrereleaseVersion(version string) bool {
+	version, _, _ = strings.Cut(version, "+")
+	return strings.Contains(version, "-")
 }
 
 // logDependencyPlan prints the decisions in plan for the dependency at path.

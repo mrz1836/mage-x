@@ -139,6 +139,12 @@ var (
 	currentDep = fakeDependency{"example.com/current", "v1.2.0", []string{"v1.1.0", "v1.2.0"}}
 	zeroDep    = fakeDependency{"example.com/zero", "v0.1.0", []string{"v0.1.0", "v1.0.0"}}
 	newerDep   = fakeDependency{"example.com/newer", pseudoVersion, []string{"v1.1.14", "v1.1.15"}}
+
+	// grpcDep lists development builds after its latest release.
+	grpcDep = fakeDependency{
+		"google.golang.org/grpc", "v1.84.0",
+		[]string{"v1.83.0", "v1.84.0", "v1.85.0", "v1.86.0-dev", "v1.87.0-dev"},
+	}
 )
 
 func TestPlanDependencyUpdate(t *testing.T) {
@@ -199,6 +205,56 @@ func TestPlanDependencyUpdate(t *testing.T) {
 			current:  pseudoVersion,
 			versions: []string{"v1.1.15", "v1.2.0"},
 			want:     dependencyPlan{target: "v1.2.0", latest: "v1.2.0"},
+		},
+		{
+			name:     "trailing -dev versions after a release",
+			current:  "v1.84.0",
+			versions: []string{"v1.84.0", "v1.85.0", "v1.86.0-dev", "v1.87.0-dev"},
+			want:     dependencyPlan{target: "v1.85.0", latest: "v1.85.0"},
+		},
+		{
+			name:     "trailing release candidate",
+			current:  "v1.0.0",
+			versions: []string{"v1.0.0", "v1.1.0", "v1.2.0-rc.1"},
+			want:     dependencyPlan{target: "v1.1.0", latest: "v1.1.0"},
+		},
+		{
+			name:     "current pre-release newer than every release is kept",
+			current:  "v1.86.0-dev",
+			versions: []string{"v1.85.0", "v1.86.0-dev", "v1.87.0-dev"},
+			want:     dependencyPlan{latest: "v1.85.0", keptNewer: true},
+		},
+		{
+			name:     "pre-releases only",
+			current:  "v0.1.0-alpha",
+			versions: []string{"v0.1.0-alpha", "v0.2.0-beta"},
+			want:     dependencyPlan{target: "v0.2.0-beta", latest: "v0.2.0-beta"},
+		},
+		{
+			name:       "pre-releases only with stable-only",
+			current:    "v0.1.0-alpha",
+			versions:   []string{"v0.1.0-alpha", "v0.2.0-beta"},
+			stableOnly: true,
+			want:       dependencyPlan{},
+		},
+		{
+			name:     "+incompatible ignored for a module with a go.mod",
+			current:  "v1.5.0",
+			versions: []string{"v1.5.0", "v1.5.4", "v3.3.2+incompatible", "v4.1.2+incompatible"},
+			want:     dependencyPlan{target: "v1.5.4", latest: "v1.5.4"},
+		},
+		{
+			name:     "+incompatible considered for a +incompatible current",
+			current:  "v4.0.0+incompatible",
+			versions: []string{"v1.5.4", "v4.0.0+incompatible", "v4.1.2+incompatible"},
+			want:     dependencyPlan{target: "v4.1.2+incompatible", latest: "v4.1.2+incompatible"},
+		},
+		{
+			name:       "+incompatible major update with allow-major",
+			current:    "v4.1.2+incompatible",
+			versions:   []string{"v4.1.2+incompatible", "v5.0.0+incompatible"},
+			allowMajor: true,
+			want:       dependencyPlan{target: "v5.0.0+incompatible", latest: "v5.0.0+incompatible", major: true},
 		},
 	}
 
@@ -582,4 +638,58 @@ func TestDepsUpdateDryRunIgnoresGoNotices(t *testing.T) {
 	assert.NotContains(t, output, "Checking go:")
 	assert.Contains(t, output, "Would update example.com/minor: v1.0.0 → v1.1.0")
 	assert.Contains(t, output, "Checked 1 dependencies, 1 would be updated")
+}
+
+func TestUpdateCandidates(t *testing.T) {
+	tests := []struct {
+		name       string
+		versions   []string
+		current    string
+		stableOnly bool
+		want       []string
+	}{
+		{"releases", []string{"v1.0.0", "v1.1.0"}, "v1.0.0", false, []string{"v1.0.0", "v1.1.0"}},
+		{"pre-releases dropped", []string{"v1.0.0", "v1.1.0-rc.1", "v1.1.0", "v1.2.0-dev"}, "v1.0.0", false, []string{"v1.0.0", "v1.1.0"}},
+		{"pre-releases when there is no release", []string{"v0.1.0-alpha", "v0.2.0-beta"}, "v0.1.0-alpha", false, []string{"v0.1.0-alpha", "v0.2.0-beta"}},
+		{"no pre-releases in stable-only mode", []string{"v0.1.0-alpha", "v0.2.0-beta"}, "v0.1.0-alpha", true, nil},
+		{"+incompatible dropped", []string{"v1.5.4", "v4.1.2+incompatible"}, "v1.5.0", false, []string{"v1.5.4"}},
+		{"+incompatible kept", []string{"v1.5.4", "v4.1.2+incompatible"}, "v4.0.0+incompatible", false, []string{"v1.5.4", "v4.1.2+incompatible"}},
+		{"+incompatible pre-release", []string{"v2.0.0-beta+incompatible", "v2.0.0+incompatible"}, "v2.0.0-alpha+incompatible", false, []string{"v2.0.0+incompatible"}},
+		{"only +incompatible versions", []string{"v2.0.0+incompatible"}, "v1.0.0", false, nil},
+		{"none", nil, "v1.0.0", false, nil},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, updateCandidates(tt.versions, tt.current, tt.stableOnly))
+		})
+	}
+}
+
+func TestDepsUpdateTargetsNewestRelease(t *testing.T) {
+	t.Run("dry run", func(t *testing.T) {
+		env := newDepsUpdateEnv(t)
+		scriptDependencies(env, true, grpcDep)
+
+		output, err := runDepsUpdate(t, "dry-run")
+		require.NoError(t, err)
+		assertNoWrites(t, env)
+		assert.Contains(t, output, "Would update google.golang.org/grpc: v1.84.0 → v1.85.0\n")
+		assert.NotContains(t, output, "-dev")
+	})
+
+	t.Run("real run", func(t *testing.T) {
+		env := newDepsUpdateEnv(t)
+		scriptCapture(env, "google.golang.org/grpc v1.84.0")
+		scriptDependencies(env, false, grpcDep)
+
+		_, err := runDepsUpdate(t)
+		require.NoError(t, err)
+		assert.Equal(t, []string{
+			"go mod tidy",
+			"go get -u google.golang.org/grpc@v1.85.0",
+			"go get -u ./...",
+			"go mod tidy",
+		}, runCmdCalls(t, env))
+	})
 }
