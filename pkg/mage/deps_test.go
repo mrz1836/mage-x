@@ -1060,14 +1060,14 @@ func (ts *DepsTestSuite) TestDeps_UpdateWithArgs_FailFastParameter() {
 	ts.Require().NoError(err)
 }
 
-// TestDeps_UpdateWithArgs_DryRunParameter tests dry-run parameter handling
+// TestDeps_UpdateWithArgs_DryRunParameter tests that dry-run without
+// all-modules previews the updates and runs nothing that writes go.mod or go.sum
 func (ts *DepsTestSuite) TestDeps_UpdateWithArgs_DryRunParameter() {
-	// Test that dry-run parameter is correctly parsed. Without all-modules this
-	// runs the single module path (dry-run only short-circuits all-modules mode).
-	ts.env.Runner.On("RunCmd", "go", []string{"mod", "tidy"}).Return(nil)
-	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-f", "{{.Path}} {{.Version}}", "all"}).Return("", nil)
-	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-f", "{{if not .Indirect}}{{.Path}}{{end}}", "all"}).Return("", nil)
-	ts.env.Runner.On("RunCmd", "go", []string{"get", "-u", "./..."}).Return(nil)
+	// A dry run only runs go list, with -mod=readonly so go cannot write either
+	// file. It skips the real run's pre-tidy and dependency capture.
+	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-mod=readonly", "-m", "-f", "{{if not .Indirect}}{{.Path}}{{end}}", "all"}).Return("github.com/stretchr/testify", nil)
+	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-mod=readonly", "-m", "github.com/stretchr/testify"}).Return("github.com/stretchr/testify v1.8.0", nil)
+	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-mod=readonly", "-m", "-versions", "github.com/stretchr/testify"}).Return("github.com/stretchr/testify v1.8.0 v1.9.0", nil)
 
 	err := ts.env.WithMockRunner(
 		func(r any) error {
@@ -1075,12 +1075,14 @@ func (ts *DepsTestSuite) TestDeps_UpdateWithArgs_DryRunParameter() {
 		},
 		func() any { return GetRunner() },
 		func() error {
-			// dry-run without all-modules should still work (single module mode)
 			return ts.deps.UpdateWithArgs("dry-run")
 		},
 	)
 
 	ts.Require().NoError(err)
+
+	// go mod tidy and go get both run through RunCmd, so a dry run never calls it.
+	ts.env.Runner.AssertNotCalled(ts.T(), "RunCmd", mock.Anything, mock.Anything)
 }
 
 // TestDeps_UpdateWithArgs_AllParametersCombined tests all parameters together

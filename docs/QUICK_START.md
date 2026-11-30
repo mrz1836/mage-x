@@ -106,6 +106,7 @@ magex vet                  # Run go vet
 # Dependencies
 magex deps:update         # Update dependencies (safe - stays within major versions)
 magex deps:update allow-major  # Update including major versions (v1→v2, etc)
+magex deps:update dry-run      # Preview updates without changing go.mod or go.sum
 magex deps:audit          # Security audit
 magex mod:tidy            # Clean up go.mod
 

@@ -125,7 +125,7 @@ func getFormatCommands() []CommandDef {
 func getDepsCommands() []CommandDef {
 	return []CommandDef{
 		{Method: "default", Desc: "Manage dependencies", Aliases: []string{"deps"}},
-		{Method: "update", Desc: "Update all dependencies", Usage: "magex deps:update [all-modules] [dry-run] [fail-fast] [allow-major] [stable-only] [verbose]", Examples: []string{"magex deps:update", "magex deps:update all-modules", "magex deps:update all-modules dry-run", "magex deps:update all-modules fail-fast verbose", "magex deps:update all-modules allow-major stable-only verbose"}},
+		{Method: "update", Desc: "Update all dependencies", Usage: "magex deps:update [all-modules] [dry-run] [fail-fast] [allow-major] [stable-only] [verbose]", Examples: []string{"magex deps:update", "magex deps:update dry-run", "magex deps:update allow-major dry-run", "magex deps:update all-modules", "magex deps:update all-modules dry-run", "magex deps:update all-modules fail-fast verbose", "magex deps:update all-modules allow-major stable-only verbose"}},
 		{Method: "tidy", Desc: "Run go mod tidy", Aliases: []string{"tidy"}},
 		{Method: "download", Desc: "Download dependencies"},
 		{Method: "vendor", Desc: "Vendor dependencies", Aliases: []string{"vendor"}},
