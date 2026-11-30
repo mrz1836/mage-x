@@ -304,6 +304,7 @@ func updateSingleModule(params map[string]string, dryRun bool) error {
 	if err != nil {
 		return err
 	}
+	pins := heldBackPins(deps, opts)
 
 	updatedCount := 0
 	var skippedMajorUpdates []string
@@ -334,21 +335,28 @@ func updateSingleModule(params map[string]string, dryRun bool) error {
 		if plan.skippedMajor {
 			skippedMajorUpdates = append(skippedMajorUpdates, fmt.Sprintf("%s %s → %s", dep.path, currentVersion, plan.latest))
 		}
-		if plan.target == "" {
-			continue
+
+		if plan.target != "" {
+			getArgs := append([]string{"get", "-u", dep.path + "@" + plan.target}, pinsExcept(pins, dep.path)...)
+			if updateErr := GetRunner().RunCmd("go", getArgs...); updateErr != nil {
+				utils.Warn("Failed to update %s: %v", dep.path, updateErr)
+			} else {
+				currentVersion = plan.target
+			}
 		}
 
-		if updateErr := GetRunner().RunCmd("go", "get", "-u", dep.path+"@"+plan.target); updateErr != nil {
-			utils.Warn("Failed to update %s: %v", dep.path, updateErr)
-		} else if currentVersion != plan.target {
-			utils.Info("Updated %s: %s → %s", dep.path, currentVersion, plan.target)
+		// Report the change from the version the run started with, so a
+		// dependency moved while updating an earlier one (a pinned major, or
+		// one that -u upgraded) counts as updated, as the dry run counts it.
+		if currentVersion != dep.current {
+			utils.Info("Updated %s: %s → %s", dep.path, dep.current, currentVersion)
 			updatedCount++
 		}
 	}
 
-	// Update indirect dependencies
+	// Update indirect dependencies, keeping held-back majors where they are
 	utils.Info("Updating indirect dependencies...")
-	if err = GetRunner().RunCmd("go", "get", "-u", "./..."); err != nil {
+	if err = GetRunner().RunCmd("go", append([]string{"get", "-u", "./..."}, pins...)...); err != nil {
 		utils.Warn("Failed to update indirect dependencies: %v", err)
 	}
 
@@ -412,7 +420,7 @@ func previewSingleModule(opts updateOptions) error {
 		}
 	}
 
-	showDryRunSummary(plannedUpdates, len(deps), len(skippedMajorUpdates))
+	showDryRunSummary(plannedUpdates, len(deps), len(skippedMajorUpdates), heldBackPins(deps, opts))
 	showSkippedMajorUpdates(skippedMajorUpdates, true)
 
 	return nil
@@ -555,7 +563,12 @@ func planDependencyUpdate(current string, versions []string, allowMajor, stableO
 
 	if isMajorVersionUpdate(current, plan.latest) {
 		if !allowMajor {
+			// Hold the major update back, but still move to the newest
+			// version in the current major.
 			plan.skippedMajor = true
+			if newest := newestInMajor(candidates, current); newest != "" && isVersionNewer(newest, current) {
+				plan.target = newest
+			}
 			return plan
 		}
 		plan.major = true
@@ -602,6 +615,55 @@ func updateCandidates(versions []string, current string, stableOnly bool) []stri
 	return prereleases
 }
 
+// newestInMajor returns the newest of candidates (oldest first) in the same
+// major version as current, or an empty string if there is none.
+func newestInMajor(candidates []string, current string) string {
+	major := extractMajorVersion(strings.TrimPrefix(current, "v"))
+	for i := len(candidates) - 1; i >= 0; i-- {
+		if extractMajorVersion(strings.TrimPrefix(candidates[i], "v")) == major {
+			return candidates[i]
+		}
+	}
+	return ""
+}
+
+// heldBackPins returns a path@version query for each dependency whose major
+// update is held back, at the version its plan leaves it on. `go get -u` has
+// no major-version limit for a v0 module moving to v1, or for a +incompatible
+// module moving to a later major, so a real run passes these queries to every
+// `go get -u`: go applies an explicit query for a module instead of -u.
+func heldBackPins(deps []directDependency, opts updateOptions) []string {
+	var pins []string
+	for _, dep := range deps {
+		if dep.warning != "" || dep.current == "" || len(dep.versions) == 0 {
+			continue
+		}
+
+		plan := planDependencyUpdate(dep.current, dep.versions, opts.allowMajor, opts.stableOnly)
+		if !plan.skippedMajor {
+			continue
+		}
+
+		version := plan.target
+		if version == "" {
+			version = dep.current
+		}
+		pins = append(pins, dep.path+"@"+version)
+	}
+	return pins
+}
+
+// pinsExcept returns pins without the query for the module at path.
+func pinsExcept(pins []string, path string) []string {
+	others := make([]string, 0, len(pins))
+	for _, pin := range pins {
+		if !strings.HasPrefix(pin, path+"@") {
+			others = append(others, pin)
+		}
+	}
+	return others
+}
+
 // isIncompatibleVersion reports whether version is a +incompatible version: a
 // v2 or later tag of a repository with no go.mod file at that tag, which go
 // can use only without a /vN suffix on the module path.
@@ -642,8 +704,9 @@ func logDependencyPlan(path, current string, plan dependencyPlan, dryRun bool) {
 }
 
 // showDryRunSummary reports the updates a real run would make and the
-// commands it would run after them.
-func showDryRunSummary(plannedUpdates []string, checkedCount, skippedMajorCount int) {
+// commands it would run after them. pins are the held-back majors a real run
+// passes to `go get -u ./...`.
+func showDryRunSummary(plannedUpdates []string, checkedCount, skippedMajorCount int, pins []string) {
 	if len(plannedUpdates) == 0 && skippedMajorCount == 0 {
 		utils.Success("Checked %d dependencies - all are up to date", checkedCount)
 	} else {
@@ -658,7 +721,7 @@ func showDryRunSummary(plannedUpdates []string, checkedCount, skippedMajorCount 
 	}
 
 	utils.Info("\nA real run would also run (these can update indirect dependencies too):")
-	utils.Info("  go get -u ./...")
+	utils.Info("  %s", strings.Join(append([]string{"go", "get", "-u", "./..."}, pins...), " "))
 	utils.Info("  go mod tidy")
 	utils.Success("Dry run complete: go.mod and go.sum were not changed")
 }

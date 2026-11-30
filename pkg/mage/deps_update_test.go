@@ -140,6 +140,9 @@ var (
 	zeroDep    = fakeDependency{"example.com/zero", "v0.1.0", []string{"v0.1.0", "v1.0.0"}}
 	newerDep   = fakeDependency{"example.com/newer", pseudoVersion, []string{"v1.1.14", "v1.1.15"}}
 
+	// zeroWithMinorDep is zeroDep with a newer v0 version.
+	zeroWithMinorDep = fakeDependency{"example.com/zero", "v0.1.0", []string{"v0.1.0", "v0.2.0", "v1.0.0"}}
+
 	// grpcDep lists development builds after its latest release.
 	grpcDep = fakeDependency{
 		"google.golang.org/grpc", "v1.84.0",
@@ -179,6 +182,24 @@ func TestPlanDependencyUpdate(t *testing.T) {
 			current:  "v0.1.0",
 			versions: []string{"v0.1.0", "v1.0.0"},
 			want:     dependencyPlan{latest: "v1.0.0", skippedMajor: true},
+		},
+		{
+			name:     "major update skipped, newest v0 version applied",
+			current:  "v0.1.0",
+			versions: []string{"v0.1.0", "v0.2.0", "v1.0.0"},
+			want:     dependencyPlan{target: "v0.2.0", latest: "v1.0.0", skippedMajor: true},
+		},
+		{
+			name:     "major update skipped, newest version in the current major applied",
+			current:  "v4.0.0+incompatible",
+			versions: []string{"v4.0.0+incompatible", "v4.1.2+incompatible", "v5.0.0+incompatible"},
+			want:     dependencyPlan{target: "v4.1.2+incompatible", latest: "v5.0.0+incompatible", skippedMajor: true},
+		},
+		{
+			name:     "major update skipped, older majors ignored",
+			current:  "v1.5.0",
+			versions: []string{"v0.9.0", "v1.5.0", "v2.0.0"},
+			want:     dependencyPlan{latest: "v2.0.0", skippedMajor: true},
 		},
 		{
 			name:       "major update with allow-major",
@@ -288,7 +309,7 @@ func TestDepsUpdateDryRunPreviewsWithoutWriting(t *testing.T) {
 	assert.Contains(t, output, "Planned updates:")
 	assert.Contains(t, output, "  • example.com/minor: v1.0.0 → v1.1.0")
 	assert.Contains(t, output, "A real run would also run")
-	assert.Contains(t, output, "  go get -u ./...")
+	assert.Contains(t, output, "  go get -u ./... example.com/zero@v0.1.0\n")
 	assert.Contains(t, output, "  go mod tidy")
 	assert.Contains(t, output, "Dry run complete: go.mod and go.sum were not changed")
 
@@ -438,11 +459,13 @@ func TestDepsUpdateRealRunCommands(t *testing.T) {
 	output, err := runDepsUpdate(t)
 	require.NoError(t, err)
 
+	// example.com/zero has no newer v0 version, so every go get -u pins it
+	// where it is.
 	assert.Equal(t, []string{
 		"go mod tidy",
-		"go get -u example.com/minor@v1.1.0",
-		"go get -u example.com/current@v1.2.0",
-		"go get -u ./...",
+		"go get -u example.com/minor@v1.1.0 example.com/zero@v0.1.0",
+		"go get -u example.com/current@v1.2.0 example.com/zero@v0.1.0",
+		"go get -u ./... example.com/zero@v0.1.0",
 		"go mod tidy",
 	}, runCmdCalls(t, env))
 
@@ -691,5 +714,112 @@ func TestDepsUpdateTargetsNewestRelease(t *testing.T) {
 			"go get -u ./...",
 			"go mod tidy",
 		}, runCmdCalls(t, env))
+	})
+}
+
+func TestNewestInMajor(t *testing.T) {
+	candidates := []string{"v0.1.0", "v0.2.0", "v1.0.0", "v1.1.0", "v3.0.0+incompatible"}
+
+	assert.Equal(t, "v0.2.0", newestInMajor(candidates, "v0.1.0"))
+	assert.Equal(t, "v1.1.0", newestInMajor(candidates, "v1.0.0"))
+	assert.Equal(t, "v3.0.0+incompatible", newestInMajor(candidates, "v3.0.0+incompatible"))
+	assert.Empty(t, newestInMajor(candidates, "v2.0.0+incompatible"))
+	assert.Empty(t, newestInMajor(nil, "v1.0.0"))
+}
+
+func TestPinsExcept(t *testing.T) {
+	pins := []string{"example.com/a@v0.2.0", "example.com/ab@v0.3.0"}
+
+	assert.Equal(t, []string{"example.com/ab@v0.3.0"}, pinsExcept(pins, "example.com/a"))
+	assert.Equal(t, pins, pinsExcept(pins, "example.com/other"))
+	assert.Empty(t, pinsExcept(nil, "example.com/a"))
+}
+
+func TestDepsUpdateHoldsBackMajorUpdates(t *testing.T) {
+	t.Run("dry run previews the newest v0 version and the pin", func(t *testing.T) {
+		env := newDepsUpdateEnv(t)
+		scriptDependencies(env, true, minorDep, zeroWithMinorDep)
+
+		output, err := runDepsUpdate(t, "dry-run")
+		require.NoError(t, err)
+		assertNoWrites(t, env)
+
+		assert.Contains(t, output, "Skipping major version update: example.com/zero v0.1.0 → v1.0.0 (use 'allow-major' to update)")
+		assert.Contains(t, output, "Would update example.com/zero: v0.1.0 → v0.2.0\n")
+		assert.Contains(t, output, "Checked 2 dependencies, 2 would be updated")
+		assert.Contains(t, output, "  • example.com/zero: v0.1.0 → v0.2.0")
+		assert.Contains(t, output, "  go get -u ./... example.com/zero@v0.2.0\n")
+		assert.Contains(t, output, "  - example.com/zero v0.1.0 → v1.0.0")
+	})
+
+	t.Run("real run pins it in every go get -u", func(t *testing.T) {
+		env := newDepsUpdateEnv(t)
+		scriptCapture(env, "example.com/minor v1.0.0\nexample.com/zero v0.1.0")
+		scriptDependencies(env, false, minorDep, zeroWithMinorDep)
+
+		output, err := runDepsUpdate(t)
+		require.NoError(t, err)
+
+		assert.Equal(t, []string{
+			"go mod tidy",
+			"go get -u example.com/minor@v1.1.0 example.com/zero@v0.2.0",
+			"go get -u example.com/zero@v0.2.0",
+			"go get -u ./... example.com/zero@v0.2.0",
+			"go mod tidy",
+		}, runCmdCalls(t, env))
+		assert.Contains(t, output, "Updated example.com/zero: v0.1.0 → v0.2.0")
+		assert.Contains(t, output, "\nSkipped 1 major version updates:")
+	})
+
+	t.Run("real run reports a dependency the pin already moved", func(t *testing.T) {
+		env := newDepsUpdateEnv(t)
+		scriptCapture(env, "example.com/minor v1.0.0\nexample.com/zero v0.1.0")
+		// The first read is before any update; by the second, updating
+		// example.com/minor has moved example.com/zero to its pin.
+		env.Runner.On("RunCmdOutput", "go", goListQuery(false, "-m", "example.com/zero")).Return("example.com/zero v0.1.0", nil).Once()
+		env.Runner.On("RunCmdOutput", "go", goListQuery(false, "-m", "example.com/zero")).Return("example.com/zero v0.2.0", nil).Once()
+		scriptDependencies(env, false, minorDep, zeroWithMinorDep)
+
+		output, err := runDepsUpdate(t)
+		require.NoError(t, err)
+
+		assert.Equal(t, []string{
+			"go mod tidy",
+			"go get -u example.com/minor@v1.1.0 example.com/zero@v0.2.0",
+			"go get -u ./... example.com/zero@v0.2.0",
+			"go mod tidy",
+		}, runCmdCalls(t, env))
+		assert.Contains(t, output, "Skipping major version update: example.com/zero v0.2.0 → v1.0.0")
+		assert.Contains(t, output, "Updated example.com/zero: v0.1.0 → v0.2.0")
+	})
+
+	t.Run("allow-major applies it without pins", func(t *testing.T) {
+		env := newDepsUpdateEnv(t)
+		scriptCapture(env, "example.com/minor v1.0.0\nexample.com/zero v0.1.0")
+		scriptDependencies(env, false, minorDep, zeroWithMinorDep)
+
+		output, err := runDepsUpdate(t, "allow-major")
+		require.NoError(t, err)
+
+		assert.Equal(t, []string{
+			"go mod tidy",
+			"go get -u example.com/minor@v1.1.0",
+			"go get -u example.com/zero@v1.0.0",
+			"go get -u ./...",
+			"go mod tidy",
+		}, runCmdCalls(t, env))
+		assert.Contains(t, output, "Updated example.com/zero: v0.1.0 → v1.0.0")
+		assert.NotContains(t, output, "Skipped")
+	})
+
+	t.Run("allow-major dry run lists no pins", func(t *testing.T) {
+		env := newDepsUpdateEnv(t)
+		scriptDependencies(env, true, zeroWithMinorDep)
+
+		output, err := runDepsUpdate(t, "allow-major", "dry-run")
+		require.NoError(t, err)
+		assertNoWrites(t, env)
+		assert.Contains(t, output, "Would update example.com/zero: v0.1.0 → v1.0.0 (major version update)")
+		assert.Contains(t, output, "  go get -u ./...\n")
 	})
 }

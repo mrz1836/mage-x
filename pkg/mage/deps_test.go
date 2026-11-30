@@ -299,11 +299,14 @@ func (ts *DepsTestSuite) TestDeps_UpdateWithArgs_NoMajor() {
 	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-versions", "github.com/pkg/errors"}).Return("github.com/pkg/errors v0.8.0 v0.8.1 v0.9.0 v0.9.1 v2.0.0", nil)
 	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-versions", "github.com/stretchr/testify"}).Return("github.com/stretchr/testify v1.8.0 v1.8.4 v1.9.0", nil)
 
-	// Mock update commands - should skip major version update, only update minor
-	ts.env.Runner.On("RunCmd", "go", []string{"get", "-u", "github.com/stretchr/testify@v1.9.0"}).Return(nil)
+	// Mock update commands - should skip the major version update, and update
+	// github.com/pkg/errors to the newest v0 version instead. Every go get -u
+	// pins github.com/pkg/errors there, so -u cannot move it to v2.0.0.
+	ts.env.Runner.On("RunCmd", "go", []string{"get", "-u", "github.com/pkg/errors@v0.9.1"}).Return(nil)
+	ts.env.Runner.On("RunCmd", "go", []string{"get", "-u", "github.com/stretchr/testify@v1.9.0", "github.com/pkg/errors@v0.9.1"}).Return(nil)
 
 	// Indirect dependency update.
-	ts.env.Runner.On("RunCmd", "go", []string{"get", "-u", "./..."}).Return(nil)
+	ts.env.Runner.On("RunCmd", "go", []string{"get", "-u", "./...", "github.com/pkg/errors@v0.9.1"}).Return(nil)
 
 	err := ts.env.WithMockRunner(
 		func(r any) error {
@@ -333,8 +336,10 @@ func (ts *DepsTestSuite) TestDeps_UpdateWithArgs_AllowMajorFalse() {
 	// Mock versions command to return newer major versions
 	ts.env.Runner.On("RunCmdOutput", "go", []string{"list", "-m", "-versions", "github.com/pkg/errors"}).Return("github.com/pkg/errors v0.8.0 v0.8.1 v0.9.0 v0.9.1 v2.0.0", nil)
 
-	// Indirect dependency update still runs even when no direct updates happen.
-	ts.env.Runner.On("RunCmd", "go", []string{"get", "-u", "./..."}).Return(nil)
+	// The major version update is skipped; github.com/pkg/errors moves to the
+	// newest v0 version instead and stays pinned there for go get -u ./...
+	ts.env.Runner.On("RunCmd", "go", []string{"get", "-u", "github.com/pkg/errors@v0.9.1"}).Return(nil)
+	ts.env.Runner.On("RunCmd", "go", []string{"get", "-u", "./...", "github.com/pkg/errors@v0.9.1"}).Return(nil)
 
 	err := ts.env.WithMockRunner(
 		func(r any) error {
