@@ -408,3 +408,64 @@ func TestDepsUpdateAllModulesDryRun(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, wantDir, gotDir)
 }
+
+func TestDepsUpdateRejectsUnknownParams(t *testing.T) {
+	const validParams = "valid parameters are all-modules, allow-major, dry-run, fail-fast, stable-only, verbose"
+
+	tests := []struct {
+		name    string
+		args    []string
+		wantErr error
+		message string
+	}{
+		{"double-dash dry-run", []string{"--dry-run"}, errUnknownUpdateParam, `"--dry-run": parameters take no leading dashes, use "dry-run"`},
+		{"double-dash dry-run with a value", []string{"--dry-run=true"}, errUnknownUpdateParam, `use "dry-run"`},
+		{"single-dash allow-major", []string{"-allow-major"}, errUnknownUpdateParam, `"-allow-major": parameters take no leading dashes, use "allow-major"`},
+		{"dashed flag with no match", []string{"-v"}, errUnknownUpdateParam, `"-v": parameters take no leading dashes; ` + validParams},
+		{"misspelled", []string{"dryrun"}, errUnknownUpdateParam, `"dryrun"; ` + validParams},
+		{"dashed after all-modules", []string{"all-modules", "--dry-run"}, errUnknownUpdateParam, `use "dry-run"`},
+		{"first bad key in sorted order", []string{"zzz", "--dry-run"}, errUnknownUpdateParam, `"--dry-run"`},
+		{"value that is not a boolean", []string{"dry-run=y"}, errInvalidUpdateParamValue, `dry-run="y" (use true or false)`},
+		{"empty value", []string{"dry-run="}, errInvalidUpdateParamValue, `dry-run="" (use true or false)`},
+		{"bad value on another key", []string{"dry-run", "allow-major=maybe"}, errInvalidUpdateParamValue, `allow-major="maybe"`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env := newDepsUpdateEnv(t)
+
+			output, err := runDepsUpdate(t, tt.args...)
+			require.ErrorIs(t, err, tt.wantErr)
+			require.ErrorContains(t, err, tt.message)
+
+			// The parameters are checked before anything is printed or run.
+			assert.Empty(t, env.Runner.Calls)
+			assert.Empty(t, output)
+		})
+	}
+}
+
+func TestDepsUpdateAcceptsValidParams(t *testing.T) {
+	t.Run("false spellings run a real update", func(t *testing.T) {
+		for _, value := range []string{"false", "0", "no", "off", "FALSE"} {
+			t.Run(value, func(t *testing.T) {
+				env := newDepsUpdateEnv(t)
+				scriptCapture(env, "example.com/minor v1.0.0")
+				scriptDependencies(env, false, minorDep)
+
+				_, err := runDepsUpdate(t, "dry-run="+value)
+				require.NoError(t, err)
+				assert.Contains(t, runCmdCalls(t, env), "go get -u example.com/minor@v1.1.0")
+			})
+		}
+	})
+
+	t.Run("every parameter with a valid value", func(t *testing.T) {
+		env := newDepsUpdateEnv(t)
+		scriptDependencies(env, true, minorDep)
+
+		_, err := runDepsUpdate(t, "all-modules=0", "allow-major=no", "fail-fast=off", "stable-only=false", "verbose=1", "dry-run=yes")
+		require.NoError(t, err)
+		assertNoWrites(t, env)
+	})
+}

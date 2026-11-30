@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -18,12 +20,14 @@ import (
 
 // Static errors for dependency management
 var (
-	errDependencyNameRequired = errors.New("dependency name required: mage deps:why github.com/pkg/errors")
-	errModuleNameRequired     = errors.New("module name required: mage deps:init github.com/user/project")
-	errGoModAlreadyExists     = errors.New("go.mod already exists")
-	errNoGoModFound           = errors.New("no go.mod file found - govulncheck requires a Go module. Run 'go mod init <module-name>' to initialize a module, or navigate to a directory with a go.mod file")
-	errNoGoModFoundSimple     = errors.New("no go.mod file found - govulncheck requires a Go module. Run 'go mod init <module-name>' to initialize a module")
-	errVulnerabilitiesFound   = errors.New("vulnerabilities found after exclusions")
+	errDependencyNameRequired  = errors.New("dependency name required: mage deps:why github.com/pkg/errors")
+	errModuleNameRequired      = errors.New("module name required: mage deps:init github.com/user/project")
+	errGoModAlreadyExists      = errors.New("go.mod already exists")
+	errNoGoModFound            = errors.New("no go.mod file found - govulncheck requires a Go module. Run 'go mod init <module-name>' to initialize a module, or navigate to a directory with a go.mod file")
+	errNoGoModFoundSimple      = errors.New("no go.mod file found - govulncheck requires a Go module. Run 'go mod init <module-name>' to initialize a module")
+	errVulnerabilitiesFound    = errors.New("vulnerabilities found after exclusions")
+	errUnknownUpdateParam      = errors.New("unknown deps:update parameter")
+	errInvalidUpdateParamValue = errors.New("invalid deps:update parameter value")
 )
 
 // Deps namespace for dependency management tasks
@@ -77,9 +81,16 @@ func (Deps) Update() error {
 //   - allow-major: Allow major version updates (default: false)
 //   - stable-only: Force downgrade from pre-release to stable versions (default: false)
 //   - verbose: Show detailed output for all package updates (default: false)
+//
+// Parameters are bare names or name=value pairs, with no leading dashes
+// ("dry-run", not "--dry-run"). Any other parameter, or a value that is not
+// true or false, is an error and nothing runs.
 func (Deps) UpdateWithArgs(argsList ...string) error {
 	// Parse command-line parameters
 	params := utils.ParseParams(argsList)
+	if err := validateUpdateParams(params); err != nil {
+		return err
+	}
 	allModules := utils.IsParamTrue(params, "all-modules")
 	dryRun := utils.IsParamTrue(params, "dry-run")
 	failFast := utils.IsParamTrue(params, "fail-fast")
@@ -89,6 +100,34 @@ func (Deps) UpdateWithArgs(argsList ...string) error {
 	}
 
 	return updateSingleModule(params, dryRun)
+}
+
+// validateUpdateParams rejects a parameter deps:update does not know, so a
+// mistyped one fails instead of being ignored. "--dry-run" used to be ignored,
+// and a real update ran.
+func validateUpdateParams(params map[string]string) error {
+	known := []string{"all-modules", "allow-major", "dry-run", "fail-fast", "stable-only", "verbose"}
+
+	for _, key := range slices.Sorted(maps.Keys(params)) {
+		if !slices.Contains(known, key) {
+			name := strings.TrimLeft(key, "-")
+			switch {
+			case name != key && slices.Contains(known, name):
+				return fmt.Errorf("%w %q: parameters take no leading dashes, use %q", errUnknownUpdateParam, key, name)
+			case name != key:
+				return fmt.Errorf("%w %q: parameters take no leading dashes; valid parameters are %s",
+					errUnknownUpdateParam, key, strings.Join(known, ", "))
+			default:
+				return fmt.Errorf("%w %q; valid parameters are %s", errUnknownUpdateParam, key, strings.Join(known, ", "))
+			}
+		}
+
+		if !utils.IsParamTrue(params, key) && !utils.IsParamFalse(params, key) {
+			return fmt.Errorf("%w: %s=%q (use true or false)", errInvalidUpdateParamValue, key, params[key])
+		}
+	}
+
+	return nil
 }
 
 // updateAllModules updates dependencies in all Go modules found in the workspace.

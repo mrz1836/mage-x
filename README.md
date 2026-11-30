@@ -443,7 +443,7 @@ magex generate:clean      # Remove generated files
 <summary>📦 <strong>Dependencies & Modules</strong></summary>
 
 ```bash
-# Dependency Management
+# Dependency Management (parameters take no dashes: dry-run, not --dry-run)
 magex deps:update         # Update dependencies (safe - no major version bumps)
 magex deps:update allow-major  # Update including major versions (v1→v2, etc)
 magex deps:update dry-run      # Preview updates without changing go.mod or go.sum
