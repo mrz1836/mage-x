@@ -23,11 +23,40 @@ var (
 // Generate namespace for code generation tasks
 type Generate mg.Namespace
 
-// Default runs go generate in the base of the repo
+// Default runs `go generate ./...` in every Go module of the repository.
+//
+// This function performs the following steps:
+// - Discovers the Go modules under the current directory and drops the ones
+// excluded from processing (test.exclude_modules or MAGE_X_TEST_EXCLUDE_MODULES),
+// like test and lint do
+// - Returns early when no file contains a //go:generate directive
+// - Runs `go generate [-v] [-tags <build tags>] ./...` in each remaining
+// module, with the build tags from build.tags or MAGE_X_BUILD_TAGS and the
+// verbose setting (build.verbose, MAGE_X_VERBOSE, or magex -v) that lint,
+// vet, and build:generate use
+//
+// Returns:
+// - nil when there is nothing to generate or every module succeeds
+// - An error naming each module where go generate failed
+//
+// Side Effects:
+// - Runs the commands of every //go:generate directive, which usually write files
+//
+// Notes:
+// - ./... stops at nested modules, so running it once per module is what
+// covers a multi-module repository
 func (Generate) Default() error {
-	utils.Header("Running Code Generation")
+	ctx, err := prepareModuleCommand(ModuleCommandConfig{
+		Header:    "Running Code Generation",
+		Operation: "code generation",
+	})
+	if err != nil {
+		return fmt.Errorf("failed to prepare code generation: %w", err)
+	}
+	if ctx == nil {
+		return nil
+	}
 
-	// Check for generate directives
 	hasGenerate, files := checkForGenerateDirectives()
 	if !hasGenerate {
 		utils.Info("No //go:generate directives found")
@@ -39,44 +68,37 @@ func (Generate) Default() error {
 		utils.Info("  - %s", file)
 	}
 
-	// Run go generate
-	utils.Info("Running go generate...")
-
-	args := []string{"generate", "-v"}
-
-	// Add build tags if specified
-	if tags := os.Getenv("MAGE_X_BUILD_TAGS"); tags != "" {
-		args = append(args, "-tags", tags)
-	}
-
-	if err := GetRunner().RunCmd("go", args...); err != nil {
+	args := goGenerateArgs(ctx.Config)
+	err = forEachModule(ctx.Modules, ModuleIteratorOptions{
+		Operation: "Code generation",
+		Verb:      "completed",
+	}, func(module ModuleInfo) error {
+		utils.Info("Running: go %s", strings.Join(args, " "))
+		return runCommandInModule(module, "go", args...)
+	})
+	if err != nil {
 		return fmt.Errorf("go generate failed: %w", err)
 	}
-
-	utils.Success("Code generation complete")
 	return nil
 }
 
-// All runs go generate on all packages
+// All runs go generate across every module of the repository. It is the same
+// as Default and is kept for existing generate:all users.
 func (Generate) All() error {
-	utils.Header("Running Code Generation (All Packages)")
+	return Generate{}.Default()
+}
 
-	// Run go generate on all packages
-	utils.Info("Running go generate on all packages...")
-
-	args := []string{"generate", "-v", "./..."}
-
-	// Add build tags if specified
-	if tags := os.Getenv("MAGE_X_BUILD_TAGS"); tags != "" {
-		args = append(args, "-tags", tags)
+// goGenerateArgs returns the go generate arguments for one module: -v in
+// verbose mode, the configured build tags, and every package of the module.
+func goGenerateArgs(config *Config) []string {
+	args := []string{"generate"}
+	if config.Build.Verbose {
+		args = append(args, "-v")
 	}
-
-	if err := GetRunner().RunCmd("go", args...); err != nil {
-		return fmt.Errorf("go generate failed: %w", err)
+	if len(config.Build.Tags) > 0 {
+		args = append(args, "-tags", strings.Join(config.Build.Tags, ","))
 	}
-
-	utils.Success("Code generation complete for all packages")
-	return nil
+	return append(args, "./...")
 }
 
 // Mocks generates mock files

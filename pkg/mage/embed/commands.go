@@ -243,8 +243,16 @@ func getTmuxCommands() []CommandDef {
 
 func getGenerateCommands() []CommandDef {
 	return []CommandDef{
-		{Method: "default", Desc: "Run code generation", Aliases: []string{"generate"}},
-		{Method: "all", Desc: "Generate all code"},
+		{
+			Method:  "default",
+			Desc:    "Run go generate ./... in every Go module",
+			Aliases: []string{"generate"},
+			LongDesc: "Run `go generate ./...` in every Go module of the repository, with the\n" +
+				"build tags from build.tags or MAGE_X_BUILD_TAGS (and -v in verbose mode).\n" +
+				"Modules excluded with test.exclude_modules or MAGE_X_TEST_EXCLUDE_MODULES\n" +
+				"are skipped.",
+		},
+		{Method: "all", Desc: "Same as generate (go generate ./... in every module)"},
 		{Method: "mocks", Desc: "Generate mock files"},
 		{Method: "proto", Desc: "Generate from protobuf files"},
 		{Method: "clean", Desc: "Clean generated files"},

@@ -30,66 +30,169 @@ func (m *generateMockRunner) RunCmdInDir(dir, cmd string, args ...string) error 
 	return nil
 }
 
-// TestGenerateAllUnit tests Generate.All without integration tag
-func TestGenerateAllUnit(t *testing.T) {
-	t.Run("runs go generate on all packages", func(t *testing.T) {
-		mock := &generateMockRunner{}
-		originalRunner := GetRunner()
-		_ = SetRunner(mock) //nolint:errcheck // test cleanup
-		defer func() {
-			_ = SetRunner(originalRunner) //nolint:errcheck // cleanup
-		}()
+// generateDirCall is one command recorded by generateDirRunner.
+type generateDirCall struct {
+	dir  string
+	name string
+	args []string
+}
 
-		g := Generate{}
-		err := g.All()
+// generateDirRunner records commands with the directory they run in.
+type generateDirRunner struct {
+	calls []generateDirCall
+	err   error
+}
 
-		require.NoError(t, err)
-		require.Len(t, mock.Commands, 1)
-		assert.Contains(t, mock.Commands[0], "go")
+func (r *generateDirRunner) RunCmd(name string, args ...string) error {
+	return r.RunCmdInDir("", name, args...)
+}
+
+func (r *generateDirRunner) RunCmdOutput(name string, args ...string) (string, error) {
+	return "", r.RunCmdInDir("", name, args...)
+}
+
+func (r *generateDirRunner) RunCmdInDir(dir, name string, args ...string) error {
+	r.calls = append(r.calls, generateDirCall{dir: dir, name: name, args: args})
+	return r.err
+}
+
+func (r *generateDirRunner) RunCmdOutputInDir(dir, name string, args ...string) (string, error) {
+	return "", r.RunCmdInDir(dir, name, args...)
+}
+
+// setupGenerateProject creates a repository layout in a temporary directory,
+// makes it the working directory, and installs a recording runner. files maps
+// slash paths to contents.
+func setupGenerateProject(t *testing.T, files map[string]string) (string, *generateDirRunner) {
+	t.Helper()
+
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	for name, content := range files {
+		full := filepath.Join(dir, filepath.FromSlash(name))
+		require.NoError(t, os.MkdirAll(filepath.Dir(full), 0o750))
+		require.NoError(t, os.WriteFile(full, []byte(content), 0o600))
+	}
+	t.Chdir(dir)
+
+	t.Setenv("MAGE_X_BUILD_TAGS", "")
+	t.Setenv("MAGE_X_TEST_EXCLUDE_MODULES", "")
+	t.Setenv("MAGE_X_VERBOSE", "")
+	TestResetConfig()
+	t.Cleanup(TestResetConfig)
+
+	runner := &generateDirRunner{}
+	originalRunner := GetRunner()
+	require.NoError(t, SetRunner(runner))
+	t.Cleanup(func() {
+		require.NoError(t, SetRunner(originalRunner))
+	})
+	return dir, runner
+}
+
+// generateDirective is a Go file with a //go:generate directive.
+const generateDirective = "package main\n\n//go:generate echo hello\n\nfunc main() {}\n"
+
+// TestGenerateDefaultUnit tests that Generate.Default covers every module
+func TestGenerateDefaultUnit(t *testing.T) {
+	t.Run("runs go generate on every package of every module", func(t *testing.T) {
+		dir, runner := setupGenerateProject(t, map[string]string{
+			"go.mod":              "module example.com/root\n\ngo 1.22\n",
+			"main.go":             generateDirective,
+			"tools/go.mod":        "module example.com/root/tools\n\ngo 1.22\n",
+			"tools/tools.go":      "package tools\n",
+			"magefiles/go.mod":    "module example.com/root/magefiles\n\ngo 1.22\n",
+			"magefiles/mage.go":   "package main\n",
+			"vendor/x/go.mod":     "module example.com/x\n\ngo 1.22\n",
+			"vendor/x/vendor.go":  "package x\n",
+			"internal/pkg/pkg.go": "package pkg\n",
+		})
+		t.Setenv("MAGE_X_TEST_EXCLUDE_MODULES", "magefiles")
+		TestResetConfig()
+
+		require.NoError(t, Generate{}.Default())
+
+		want := []string{"generate", "./..."}
+		require.Len(t, runner.calls, 2, "root and tools modules, not the excluded or vendored ones")
+		assert.Equal(t, generateDirCall{dir: dir, name: "go", args: want}, runner.calls[0])
+		assert.Equal(t, generateDirCall{dir: filepath.Join(dir, "tools"), name: "go", args: want}, runner.calls[1])
 	})
 
-	t.Run("returns error on command failure", func(t *testing.T) {
-		mock := &generateMockRunner{
-			RunCmdErr: assert.AnError,
-		}
-		originalRunner := GetRunner()
-		_ = SetRunner(mock) //nolint:errcheck // test cleanup
-		defer func() {
-			_ = SetRunner(originalRunner) //nolint:errcheck // cleanup
-		}()
+	t.Run("passes the configured build tags", func(t *testing.T) {
+		_, runner := setupGenerateProject(t, map[string]string{
+			"go.mod":  "module example.com/root\n\ngo 1.22\n",
+			"main.go": generateDirective,
+		})
+		t.Setenv("MAGE_X_BUILD_TAGS", "integration, e2e")
+		TestResetConfig()
 
-		g := Generate{}
-		err := g.All()
+		require.NoError(t, Generate{}.Default())
 
-		require.Error(t, err)
+		require.Len(t, runner.calls, 1)
+		assert.Equal(t, []string{"generate", "-tags", "integration,e2e", "./..."}, runner.calls[0].args)
+	})
+
+	t.Run("lists files in verbose mode", func(t *testing.T) {
+		_, runner := setupGenerateProject(t, map[string]string{
+			"go.mod":  "module example.com/root\n\ngo 1.22\n",
+			"main.go": generateDirective,
+		})
+		t.Setenv("MAGE_X_VERBOSE", "true")
+		TestResetConfig()
+
+		require.NoError(t, Generate{}.Default())
+
+		require.Len(t, runner.calls, 1)
+		assert.Equal(t, []string{"generate", "-v", "./..."}, runner.calls[0].args)
+	})
+
+	t.Run("runs nothing without generate directives", func(t *testing.T) {
+		_, runner := setupGenerateProject(t, map[string]string{
+			"go.mod":  "module example.com/root\n\ngo 1.22\n",
+			"main.go": "package main\n\nfunc main() {}\n",
+		})
+
+		require.NoError(t, Generate{}.Default())
+		assert.Empty(t, runner.calls)
+	})
+
+	t.Run("runs nothing without a go module", func(t *testing.T) {
+		_, runner := setupGenerateProject(t, map[string]string{"main.go": generateDirective})
+
+		require.NoError(t, Generate{}.Default())
+		assert.Empty(t, runner.calls)
+	})
+
+	t.Run("returns an error naming the failed module", func(t *testing.T) {
+		_, runner := setupGenerateProject(t, map[string]string{
+			"go.mod":       "module example.com/root\n\ngo 1.22\n",
+			"main.go":      generateDirective,
+			"tools/go.mod": "module example.com/root/tools\n\ngo 1.22\n",
+		})
+		runner.err = assert.AnError
+
+		err := Generate{}.Default()
+
+		require.ErrorIs(t, err, errMultipleModuleErrors)
 		assert.Contains(t, err.Error(), "go generate failed")
+		assert.Contains(t, err.Error(), "main module: ")
+		assert.Contains(t, err.Error(), "tools: ")
+		assert.Contains(t, err.Error(), assert.AnError.Error())
+		assert.Len(t, runner.calls, 2, "a failing module does not stop the others")
+	})
+}
+
+// TestGenerateAllUnit tests that Generate.All matches Generate.Default
+func TestGenerateAllUnit(t *testing.T) {
+	_, runner := setupGenerateProject(t, map[string]string{
+		"go.mod":  "module example.com/root\n\ngo 1.22\n",
+		"main.go": generateDirective,
 	})
 
-	t.Run("includes build tags when set", func(t *testing.T) {
-		mock := &generateMockRunner{}
-		originalRunner := GetRunner()
-		_ = SetRunner(mock) //nolint:errcheck // test cleanup
-		defer func() {
-			_ = SetRunner(originalRunner) //nolint:errcheck // cleanup
-		}()
+	require.NoError(t, Generate{}.All())
 
-		// Set build tags env
-		originalTags := os.Getenv("MAGE_X_BUILD_TAGS")
-		require.NoError(t, os.Setenv("MAGE_X_BUILD_TAGS", "integration,e2e"))
-		defer func() {
-			if originalTags == "" {
-				_ = os.Unsetenv("MAGE_X_BUILD_TAGS") //nolint:errcheck // cleanup
-			} else {
-				_ = os.Setenv("MAGE_X_BUILD_TAGS", originalTags) //nolint:errcheck // cleanup
-			}
-		}()
-
-		g := Generate{}
-		err := g.All()
-
-		require.NoError(t, err)
-		require.Len(t, mock.Commands, 1)
-	})
+	require.Len(t, runner.calls, 1)
+	assert.Equal(t, []string{"generate", "./..."}, runner.calls[0].args)
 }
 
 // TestGenerateCleanUnit tests Generate.Clean without integration tag

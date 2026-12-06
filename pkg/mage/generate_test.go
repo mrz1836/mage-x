@@ -25,11 +25,25 @@ func (ts *GenerateTestSuite) SetupTest() {
 	ts.env = testutil.NewTestEnvironment(ts.T())
 	ts.env.CreateGoMod("test/module")
 	ts.generate = Generate{}
+	ts.T().Setenv("MAGE_X_BUILD_TAGS", "")
+	ts.T().Setenv("MAGE_X_TEST_EXCLUDE_MODULES", "")
+	ts.T().Setenv("MAGE_X_VERBOSE", "")
+	TestResetConfig()
 }
 
 // TearDownTest runs after each test
 func (ts *GenerateTestSuite) TearDownTest() {
+	TestResetConfig()
 	ts.env.Cleanup()
+}
+
+// runWithMockRunner runs fn with the suite's mock runner installed.
+func (ts *GenerateTestSuite) runWithMockRunner(fn func() error) error {
+	return ts.env.WithMockRunner(
+		setTestRunner,
+		func() any { return GetRunner() },
+		fn,
+	)
 }
 
 // TestGenerateDefault tests the Default method
@@ -38,106 +52,57 @@ func (ts *GenerateTestSuite) TestGenerateDefault() {
 		// Create a Go file without generate directives
 		ts.env.CreateFile("main.go", "package main\n\nfunc main() {}\n")
 
-		err := ts.env.WithMockRunner(
-			setTestRunner,
-			func() any { return GetRunner() },
-			func() error {
-				return ts.generate.Default()
-			},
-		)
-
-		ts.Require().NoError(err)
+		ts.Require().NoError(ts.runWithMockRunner(ts.generate.Default))
+		ts.env.Runner.AssertNotCalled(ts.T(), "RunCmd", "go", []string{"generate", "./..."})
 	})
 
 	ts.Run("generate directives found", func() {
 		// Create a Go file with generate directives
 		ts.env.CreateFile("generate.go", "package main\n\n//go:generate echo test\n\nfunc main() {}\n")
 
-		// Mock successful go generate command
-		ts.env.Runner.On("RunCmd", "go", []string{"generate", "-v"}).Return(nil)
+		// go generate covers every package of the module
+		ts.env.Runner.On("RunCmd", "go", []string{"generate", "./..."}).Return(nil).Once()
 
-		err := ts.env.WithMockRunner(
-			setTestRunner,
-			func() any { return GetRunner() },
-			func() error {
-				return ts.generate.Default()
-			},
-		)
-
-		ts.Require().NoError(err)
+		ts.Require().NoError(ts.runWithMockRunner(ts.generate.Default))
+		ts.env.Runner.AssertExpectations(ts.T())
 	})
 
 	ts.Run("generate with build tags", func() {
-		// Set environment variable for build tags
-		originalTags := os.Getenv("GO_BUILD_TAGS")
-		defer func() {
-			if err := os.Setenv("GO_BUILD_TAGS", originalTags); err != nil {
-				ts.T().Logf("Failed to restore GO_BUILD_TAGS: %v", err)
-			}
-		}()
-		if err := os.Setenv("GO_BUILD_TAGS", "test,dev"); err != nil {
-			ts.T().Fatalf("Failed to set GO_BUILD_TAGS: %v", err)
-		}
+		ts.T().Setenv("MAGE_X_BUILD_TAGS", "test,dev")
+		TestResetConfig()
 
 		// Create a Go file with generate directives
 		ts.env.CreateFile("generate.go", "package main\n\n//go:generate echo test\n\nfunc main() {}\n")
 
 		// Mock successful go generate command with tags
-		ts.env.Runner.On("RunCmd", "go", []string{"generate", "-v", "-tags", "test,dev"}).Return(nil)
+		ts.env.Runner.On("RunCmd", "go", []string{"generate", "-tags", "test,dev", "./..."}).Return(nil).Once()
 
-		err := ts.env.WithMockRunner(
-			setTestRunner,
-			func() any { return GetRunner() },
-			func() error {
-				return ts.generate.Default()
-			},
-		)
-
-		ts.Require().NoError(err)
+		ts.Require().NoError(ts.runWithMockRunner(ts.generate.Default))
+		ts.env.Runner.AssertExpectations(ts.T())
 	})
 }
 
 // TestGenerateAll tests the All method
 func (ts *GenerateTestSuite) TestGenerateAll() {
 	ts.Run("successful generate all", func() {
+		ts.env.CreateFile("generate.go", "package main\n\n//go:generate echo test\n\nfunc main() {}\n")
+
 		// Mock successful go generate command for all packages
-		ts.env.Runner.On("RunCmd", "go", []string{"generate", "-v", "./..."}).Return(nil)
+		ts.env.Runner.On("RunCmd", "go", []string{"generate", "./..."}).Return(nil).Once()
 
-		err := ts.env.WithMockRunner(
-			setTestRunner,
-			func() any { return GetRunner() },
-			func() error {
-				return ts.generate.All()
-			},
-		)
-
-		ts.Require().NoError(err)
+		ts.Require().NoError(ts.runWithMockRunner(ts.generate.All))
+		ts.env.Runner.AssertExpectations(ts.T())
 	})
 
 	ts.Run("generate all with build tags", func() {
-		// Set environment variable for build tags
-		originalTags := os.Getenv("GO_BUILD_TAGS")
-		defer func() {
-			if err := os.Setenv("GO_BUILD_TAGS", originalTags); err != nil {
-				ts.T().Logf("Failed to restore GO_BUILD_TAGS: %v", err)
-			}
-		}()
-		if err := os.Setenv("GO_BUILD_TAGS", "integration"); err != nil {
-			ts.T().Fatalf("Failed to set GO_BUILD_TAGS: %v", err)
-		}
+		ts.T().Setenv("MAGE_X_BUILD_TAGS", "integration")
+		TestResetConfig()
 
 		// Mock successful go generate command with tags
-		ts.env.Runner.On("RunCmd", "go", []string{"generate", "-v", "./...", "-tags", "integration"}).Return(nil)
+		ts.env.Runner.On("RunCmd", "go", []string{"generate", "-tags", "integration", "./..."}).Return(nil).Once()
 
-		err := ts.env.WithMockRunner(
-			setTestRunner,
-			func() any { return GetRunner() },
-			func() error {
-				return ts.generate.All()
-			},
-		)
-
-		ts.Require().NoError(err)
+		ts.Require().NoError(ts.runWithMockRunner(ts.generate.All))
+		ts.env.Runner.AssertExpectations(ts.T())
 	})
 }
 
@@ -360,19 +325,6 @@ func (ts *GenerateTestSuite) TestGenerateHelperFunctions() {
 		hasService = checkForGRPCService()
 		ts.Require().True(hasService)
 	})
-
-	ts.Run("backupGeneratedFiles function", func() {
-		// Test backup function
-		backupGeneratedFiles()
-		// No error to check since function doesn't return error
-	})
-
-	ts.Run("compareGeneratedFiles function", func() {
-		// Test compare function
-		different, err := compareGeneratedFiles("/tmp/test")
-		ts.Require().NoError(err)
-		ts.Require().Empty(different)
-	})
 }
 
 // TestGenerateIntegration tests integration scenarios
@@ -381,66 +333,43 @@ func (ts *GenerateTestSuite) TestGenerateIntegration() {
 		// Create a Go file with generate directives
 		ts.env.CreateFile("generate.go", "package main\n\n//go:generate echo test\n\nfunc main() {}\n")
 
-		// Mock successful commands
-		ts.env.Runner.On("RunCmd", "go", []string{"generate", "-v"}).Return(nil)
-		ts.env.Runner.On("RunCmd", "go", []string{"generate", "-v", "./..."}).Return(nil)
+		// Default and All run the same command
+		ts.env.Runner.On("RunCmd", "go", []string{"generate", "./..."}).Return(nil).Twice()
 
-		err := ts.env.WithMockRunner(
-			setTestRunner,
-			func() any { return GetRunner() },
-			func() error {
-				// Run default generation
-				if err := ts.generate.Default(); err != nil {
-					return err
-				}
-				// Run all packages generation
-				return ts.generate.All()
-			},
-		)
+		err := ts.runWithMockRunner(func() error {
+			if err := ts.generate.Default(); err != nil {
+				return err
+			}
+			return ts.generate.All()
+		})
 
 		ts.Require().NoError(err)
+		ts.env.Runner.AssertExpectations(ts.T())
 	})
 
 	ts.Run("generation with environment variables", func() {
-		// Set environment variables
-		originalTags := os.Getenv("GO_BUILD_TAGS")
-		originalPatterns := os.Getenv("GENERATED_PATTERNS")
-		defer func() {
-			if err := os.Setenv("GO_BUILD_TAGS", originalTags); err != nil {
-				ts.T().Logf("Failed to restore GO_BUILD_TAGS: %v", err)
-			}
-			if err := os.Setenv("GENERATED_PATTERNS", originalPatterns); err != nil {
-				ts.T().Logf("Failed to restore GENERATED_PATTERNS: %v", err)
-			}
-		}()
-		if err := os.Setenv("GO_BUILD_TAGS", "test"); err != nil {
-			ts.T().Fatalf("Failed to set GO_BUILD_TAGS: %v", err)
-		}
-		if err := os.Setenv("GENERATED_PATTERNS", "*.custom.go"); err != nil {
-			ts.T().Fatalf("Failed to set GENERATED_PATTERNS: %v", err)
-		}
+		ts.T().Setenv("MAGE_X_BUILD_TAGS", "test")
+		ts.T().Setenv("MAGE_X_GENERATED_PATTERNS", "*.custom.go")
+		TestResetConfig()
 
 		// Create test files
 		ts.env.CreateFile("generate.go", "package main\n\n//go:generate echo test\n\nfunc main() {}\n")
 		ts.env.CreateFile("test.custom.go", "// Custom generated file")
 
 		// Mock commands
-		ts.env.Runner.On("RunCmd", "go", []string{"generate", "-v", "-tags", "test"}).Return(nil)
+		ts.env.Runner.On("RunCmd", "go", []string{"generate", "-tags", "test", "./..."}).Return(nil).Once()
 
-		err := ts.env.WithMockRunner(
-			setTestRunner,
-			func() any { return GetRunner() },
-			func() error {
-				// Run generation with tags
-				if err := ts.generate.Default(); err != nil {
-					return err
-				}
-				// Clean with custom patterns
-				return ts.generate.Clean()
-			},
-		)
+		err := ts.runWithMockRunner(func() error {
+			// Run generation with tags
+			if err := ts.generate.Default(); err != nil {
+				return err
+			}
+			// Clean with custom patterns
+			return ts.generate.Clean()
+		})
 
 		ts.Require().NoError(err)
+		ts.Require().False(ts.env.FileExists("test.custom.go"))
 	})
 }
 

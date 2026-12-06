@@ -433,7 +433,7 @@ magex version:bump 	     # Bump version (patch, minor, major)
 <summary>🏗️ <strong>Code Generation</strong></summary>
 
 ```bash
-magex generate:default    # Run go generate
+magex generate            # Run go generate ./... in every Go module (same as generate:default and generate:all)
 magex generate:clean      # Remove generated files
 ```
 
