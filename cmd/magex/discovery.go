@@ -73,24 +73,27 @@ func (d *CommandDiscovery) Discover() error {
 			discovered.OriginalName = cmd.Name
 		}
 
-		// Don't skip commands that exist as built-in - custom commands should override built-ins
-		// This allows users to customize behavior of standard commands like build, test, etc.
+		// Keep targets that share a built-in command's name: run executes them in
+		// place of the built-in unless MAGE_X_PREFER_BUILTINS=true (see overridesBuiltin)
 		if d.registry == nil {
 			d.commands = append(d.commands, discovered)
 			continue
 		}
 
-		// Still log if we're overriding a built-in command, but allow it
-		if _, exists := d.registry.Get(discovered.Name); exists && d.verbose {
-			fmt.Printf("Custom command '%s' will override built-in command\n", discovered.Name)
-		}
-
-		// Also skip functions that look like namespace wrappers (e.g., BuildDefault -> build:default)
+		// Skip functions that look like namespace wrappers (e.g., BuildDefault -> build:default)
 		if d.isLikelyNamespaceWrapper(discovered.Name) {
 			if d.verbose {
 				fmt.Printf("Skipping '%s' - appears to be a namespace wrapper function\n", discovered.Name)
 			}
 			continue
+		}
+
+		if d.verbose && isBuiltin(d.registry, discovered.Name) {
+			if preferBuiltins() {
+				fmt.Printf("Repo target '%s' is shadowed by the built-in command (%s=true)\n", discovered.Name, EnvPreferBuiltins)
+			} else {
+				fmt.Printf("Repo target '%s' overrides the built-in command (set %s=true to run the built-in)\n", discovered.Name, EnvPreferBuiltins)
+			}
 		}
 
 		d.commands = append(d.commands, discovered)

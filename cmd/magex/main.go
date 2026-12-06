@@ -255,7 +255,7 @@ func run(ctx context.Context, args []string) int {
 	if *flags.Help || *flags.HelpLong {
 		if len(cmdArgs) > 0 {
 			// Command-specific help: magex -h build
-			showUnifiedHelp(cmdArgs[0])
+			showHelp(reg, discovery, cmdArgs[0])
 		} else {
 			// General help: magex -h
 			showUnifiedHelp("")
@@ -266,7 +266,7 @@ func run(ctx context.Context, args []string) int {
 	// Handle help command: magex help [command]
 	if len(cmdArgs) > 0 && cmdArgs[0] == "help" {
 		if len(cmdArgs) > 1 {
-			showUnifiedHelp(cmdArgs[1])
+			showHelp(reg, discovery, cmdArgs[1])
 		} else {
 			showUnifiedHelp("")
 		}
@@ -336,7 +336,7 @@ func run(ctx context.Context, args []string) int {
 	// GNU-style `magex test:run --help` see the help page instead of
 	// accidentally executing the command (which silently ignored unknown args).
 	if hasHelpFlag(commandArgs) {
-		showUnifiedHelp(command)
+		showHelp(reg, discovery, command)
 		return 0
 	}
 
@@ -351,8 +351,6 @@ func run(ctx context.Context, args []string) int {
 		fmt.Print(banner)
 	}
 
-	// Try built-in command first to ensure parameters work correctly
-	// Built-in commands have proper parameter handling
 	var exitCode int
 	// Parse -t flag into a duration for custom command timeout
 	var delegateTimeout time.Duration
@@ -365,7 +363,12 @@ func run(ctx context.Context, args []string) int {
 		}
 	}
 
-	if err := reg.Execute(command, commandArgs...); err != nil {
+	// A repo target with the same name as a built-in command runs in its place,
+	// unless MAGE_X_PREFER_BUILTINS=true. Otherwise the built-in runs, and a
+	// command magex doesn't know falls through to the repo's magefile.
+	if overridesBuiltin(reg, discovery, command) {
+		exitCode = runRepoOverride(ctx, command, commandArgs, discovery, delegateTimeout)
+	} else if err := reg.Execute(command, commandArgs...); err != nil {
 		exitCode = handleCommandError(ctx, reg, command, commandArgs, discovery, delegateTimeout, err)
 	}
 
@@ -413,17 +416,24 @@ func handleCommandError(ctx context.Context, reg *registry.Registry, command str
 	}
 
 	exitCode, customErr := tryCustomCommand(ctx, command, commandArgs, discovery, timeout)
-	if customErr != nil {
-		// An interrupted command isn't a failure: the cancel banner and the
-		// command's own output already tell the user what happened
-		if errors.Is(customErr, ErrCommandCanceled) && !errors.Is(customErr, ErrMagefileRestoreFailed) {
-			return exitCode
-		}
-		fmt.Fprintf(os.Stderr, "❌ %v\n", customErr)
+	return customCommandExitCode(exitCode, customErr)
+}
+
+// customCommandExitCode reports the result of a delegated custom command: it
+// prints err to stderr, unless the command was interrupted, and returns the
+// command's exit code, which is 0 when err is nil.
+func customCommandExitCode(exitCode int, err error) int {
+	if err == nil {
+		// tryCustomCommand only returns a nil error on success
+		return 0
+	}
+	// An interrupted command isn't a failure: the cancel banner and the
+	// command's own output already tell the user what happened
+	if errors.Is(err, ErrCommandCanceled) && !errors.Is(err, ErrMagefileRestoreFailed) {
 		return exitCode
 	}
-	// Custom command succeeded (tryCustomCommand only returns 0, nil on success)
-	return 0
+	fmt.Fprintf(os.Stderr, "❌ %v\n", err)
+	return exitCode
 }
 
 // Signal-classification constants for cancelledBy. Translated to standard
@@ -1014,6 +1024,7 @@ func listCommands(reg *registry.Registry, discovery *CommandDiscovery, verbose b
 	} else {
 		listCommandsSimple(commands, customCommands)
 	}
+	printOverriddenBuiltins(reg, customCommands)
 
 	utils.Println("\n💡 Run 'magex <command>' to execute a command")
 }
@@ -1122,6 +1133,7 @@ func listByNamespace(reg *registry.Registry, discovery *CommandDiscovery) {
 			}
 		}
 	}
+	printOverriddenBuiltins(reg, customCommands)
 }
 
 // searchCommands searches for commands matching a query with enhanced results
