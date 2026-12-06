@@ -526,6 +526,19 @@ export MAGE_X_FORMAT_EXCLUDE_PATHS="vendor,node_modules,.git,.idea,.vscode,packa
 > written. Files that are already formatted are not rewritten, and
 > rewritten files keep their permissions.
 
+### Command Precedence Variables
+```bash
+export MAGE_X_PREFER_BUILTINS="true"   # run built-in commands even when the magefile defines a target of the same name
+```
+
+> **`MAGE_X_PREFER_BUILTINS`** decides which command runs when the repository's magefile
+> (`magefile.go` or `magefiles/`) defines a target with the same name as a built-in command,
+> such as `Deps.Update` for `magex deps:update`. By default the repo target runs, through
+> `mage`, and magex prints one warning line on stderr. Set this to `true` (also `1`, `yes`,
+> or `on`, in any case) to run the built-in command instead, with no warning, as magex did
+> before v1.32.0. Unset, empty, `false`, or unrecognized values keep repo targets first. See
+> [Overriding a Built-in Command](MAGEX_BINARY.md#overriding-a-built-in-command).
+
 ### Security Variables
 ```bash
 export MAGE_X_SECURITY_ENABLE_VULN_CHECK="true"
