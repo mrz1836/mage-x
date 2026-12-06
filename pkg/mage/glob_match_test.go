@@ -1,6 +1,7 @@
 package mage
 
 import (
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -58,6 +59,7 @@ func TestMatchGlob(t *testing.T) {
 		{name: "dot slash prefix on path", pattern: "api/*.yaml", path: "./api/a.yaml", want: true},
 		{name: "dot slash prefix on pattern", pattern: "./api/*.yaml", path: "api/a.yaml", want: true},
 		{name: "duplicate slashes", pattern: "api//*.yaml", path: "api/a.yaml", want: true},
+		{name: "surrounding whitespace in pattern", pattern: " db/*.sql\t", path: "db/a.sql", want: true},
 
 		// Invalid input
 		{name: "empty path", pattern: "**", path: "", want: false},
@@ -157,6 +159,9 @@ func TestExpandGlobs(t *testing.T) {
 		{name: "windows separators", patterns: []string{`db\migrations\*.sql`}, want: []string{
 			"db/migrations/001_init.sql", "db/migrations/002_users.sql",
 		}},
+		{name: "surrounding whitespace", patterns: []string{" db/migrations/*.sql ", " README.md"}, want: []string{
+			"README.md", "db/migrations/001_init.sql", "db/migrations/002_users.sql",
+		}},
 	}
 
 	for _, tt := range tests {
@@ -168,21 +173,89 @@ func TestExpandGlobs(t *testing.T) {
 	}
 }
 
-func TestExpandGlobsSymlinks(t *testing.T) {
+// symlinkTree creates a tree under a new root with links that point outside
+// it, and returns the root. It skips the test where symlinks are unavailable.
+func symlinkTree(t *testing.T) string {
+	t.Helper()
 	if runtime.GOOS == OSWindows {
 		t.Skip("symlinks need extra privileges on Windows")
 	}
 	root := t.TempDir()
 	outside := t.TempDir()
-	writeGlobTree(t, root, "real/a.sql")
-	writeGlobTree(t, outside, "b.sql")
-	require.NoError(t, os.Symlink(filepath.Join(root, "real", "a.sql"), filepath.Join(root, "real", "link.sql")))
-	require.NoError(t, os.Symlink(outside, filepath.Join(root, "linkdir")))
-	require.NoError(t, os.Symlink(filepath.Join(root, "missing.sql"), filepath.Join(root, "real", "broken.sql")))
+	writeGlobTree(t, root, "real/a.sql", ".git/config")
+	writeGlobTree(t, outside, "b.sql", "secret.txt")
+	links := map[string]string{
+		"real/link.sql":    filepath.Join(root, "real", "a.sql"),
+		"real/evil.sql":    "../.git/config",
+		"real/hosts.sql":   filepath.Join(outside, "secret.txt"),
+		"real/broken.sql":  filepath.Join(root, "missing.sql"),
+		"linkdir":          outside,
+		"literal.yaml":     filepath.Join(outside, "secret.txt"),
+		"nested/linkdir":   outside,
+		"nested/plain.sql": "",
+	}
+	for name, target := range links {
+		full := filepath.Join(root, filepath.FromSlash(name))
+		require.NoError(t, os.MkdirAll(filepath.Dir(full), 0o750))
+		if target == "" {
+			require.NoError(t, os.WriteFile(full, []byte("plain"), 0o600))
+			continue
+		}
+		require.NoError(t, os.Symlink(target, full))
+	}
+	return root
+}
 
-	got, err := ExpandGlobs(root, []string{"**/*.sql"})
+func TestExpandGlobsNeverFollowsSymlinks(t *testing.T) {
+	root := symlinkTree(t)
+
+	tests := []struct {
+		name     string
+		patterns []string
+		want     []string
+	}{
+		{name: "links to files are skipped", patterns: []string{"real/*.sql"}, want: []string{"real/a.sql"}},
+		{name: "directory links are not walked", patterns: []string{"**/*.sql"}, want: []string{"nested/plain.sql", "real/a.sql"}},
+		{name: "a literal link is skipped", patterns: []string{"literal.yaml"}, want: []string{}},
+		{name: "a linked literal directory is not entered", patterns: []string{"linkdir/*.sql"}, want: []string{}},
+		{name: "a linked literal parent is not entered", patterns: []string{"nested/linkdir/b.sql"}, want: []string{}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := ExpandGlobs(root, tt.patterns)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestReadRegularFile(t *testing.T) {
+	root := symlinkTree(t)
+
+	data, err := ReadRegularFile(root, "real/a.sql")
 	require.NoError(t, err)
-	assert.Equal(t, []string{"real/a.sql", "real/link.sql"}, got, "file links are listed, directory links are not followed, broken links are skipped")
+	assert.Equal(t, "real/a.sql", string(data))
+
+	data, err = ReadRegularFile(root, "./nested//plain.sql")
+	require.NoError(t, err)
+	assert.Equal(t, "plain", string(data))
+
+	for _, rel := range []string{"real/link.sql", "real/evil.sql", "real/hosts.sql", "real/broken.sql", "literal.yaml", "linkdir/b.sql", "nested/linkdir/secret.txt", "real"} {
+		t.Run("refuses "+rel, func(t *testing.T) {
+			_, readErr := ReadRegularFile(root, rel)
+			require.ErrorIs(t, readErr, ErrNotRegularFile)
+		})
+	}
+
+	_, err = ReadRegularFile(root, "real/missing.sql")
+	require.ErrorIs(t, err, fs.ErrNotExist)
+
+	for _, rel := range []string{"", "/etc/hosts", "../outside.txt", "real/../../x", `C:\x`, "."} {
+		t.Run("rejects path "+rel, func(t *testing.T) {
+			_, readErr := ReadRegularFile(root, rel)
+			require.ErrorIs(t, readErr, errRelativePath)
+		})
+	}
 }
 
 func TestExpandGlobsErrors(t *testing.T) {

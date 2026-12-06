@@ -3,6 +3,7 @@ package mage
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -15,11 +16,12 @@ import (
 // globStar is the pattern segment that matches any number of path segments.
 const globStar = "**"
 
-// Static errors for glob patterns.
+// Static errors for glob patterns and relative paths.
 var (
 	errGlobInvalid  = errors.New("invalid glob pattern")
 	errGlobRootDir  = errors.New("glob root is not a directory")
 	errGlobRootPath = errors.New("glob root is missing")
+	errRelativePath = errors.New("invalid relative path")
 )
 
 // MatchGlob reports whether a slash-separated relative path matches pattern.
@@ -35,7 +37,8 @@ var (
 // and one or more segments when it ends the pattern (a/** matches a/x and a/x/y,
 // not a itself)
 // - Wildcards match names that start with a dot, like any other name
-// - Leading "./" and empty segments are ignored in both pattern and path
+// - Surrounding whitespace in the pattern, a leading "./", and empty segments
+// are ignored
 //
 // Parameters:
 // - pattern: The glob, e.g. "db/migrations/*.sql" or "api/**/*.yaml"
@@ -45,6 +48,7 @@ var (
 // - true when p matches; false otherwise, including for an empty path or a
 // malformed pattern (validate patterns with ParseGlobList to report those)
 func MatchGlob(pattern, p string) bool {
+	pattern = strings.TrimSpace(pattern)
 	if validateGlob(pattern) != nil {
 		return false
 	}
@@ -69,8 +73,12 @@ func MatchGlob(pattern, p string) bool {
 // Notes:
 // - Only the literal leading directories of each pattern are walked, so
 // "api/*.yaml" never reads outside api/
-// - .git directories are never entered, symlinked directories are not followed,
-// and directories themselves are never returned; a symlink to a file is
+// - Only regular files are returned. Symlinks are never followed or returned,
+// whether they point at a file or a directory, and a pattern whose literal
+// leading directories include a symlink matches nothing, so a check never reads
+// outside root (e.g. a link to /etc/hosts or .git/config). Read the results
+// with ReadRegularFile to keep that guarantee.
+// - .git directories are never entered and directories are never returned
 func ExpandGlobs(root string, patterns []string) ([]string, error) {
 	if err := validateGlobs(patterns); err != nil {
 		return nil, err
@@ -100,23 +108,29 @@ func ExpandGlobs(root string, patterns []string) ([]string, error) {
 
 // expandGlob adds the files under root matching pattern to found.
 func expandGlob(root, pattern string, found map[string]struct{}) error {
-	segments := splitGlobPath(pattern)
+	segments := splitGlobPath(strings.TrimSpace(pattern))
 	literal := 0
 	for literal < len(segments) && !hasGlobMeta(segments[literal]) {
 		literal++
 	}
 
-	if literal == len(segments) {
-		// No wildcards: the pattern names one file.
-		rel := strings.Join(segments, "/")
-		isFile, err := isFileOrFileLink(filepath.Join(root, filepath.FromSlash(rel)))
+	if literal > 0 {
+		// The literal part is checked component by component: a symlink there
+		// would take the lookup or the walk outside root.
+		info, err := lstatInRoot(root, segments[:literal])
+		if isMissingPath(err) || errors.Is(err, ErrNotRegularFile) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
-		if isFile {
-			found[rel] = struct{}{}
+		if literal == len(segments) {
+			// No wildcards: the pattern names one file.
+			if info.Mode().IsRegular() {
+				found[strings.Join(segments, "/")] = struct{}{}
+			}
+			return nil
 		}
-		return nil
 	}
 
 	start := filepath.Join(append([]string{root}, segments[:literal]...)...)
@@ -133,20 +147,17 @@ func expandGlob(root, pattern string, found map[string]struct{}) error {
 			}
 			return nil
 		}
+		// Symlinks, devices, sockets, and pipes are never returned.
+		if !entry.Type().IsRegular() {
+			return nil
+		}
 
 		rel, err := filepath.Rel(root, p)
 		if err != nil {
 			return fmt.Errorf("relative path of %s: %w", p, err)
 		}
 		rel = filepath.ToSlash(rel)
-		if !matchGlobSegments(segments, splitGlobPath(rel)) {
-			return nil
-		}
-		isFile, err := isFileOrFileLink(p)
-		if err != nil {
-			return err
-		}
-		if isFile {
+		if matchGlobSegments(segments, splitGlobPath(rel)) {
 			found[rel] = struct{}{}
 		}
 		return nil
@@ -286,17 +297,110 @@ func hasDriveLetter(p string) bool {
 		((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z'))
 }
 
-// isFileOrFileLink reports whether p is a regular file or a symlink to one. A
-// missing path is not an error.
-func isFileOrFileLink(p string) (bool, error) {
-	info, err := os.Stat(p)
+// ReadRegularFile reads a file below root without following symlinks.
+//
+// Change-based checks read files named by ChangedFiles or ExpandGlobs, which
+// come from the repository under test. A link there (e.g. to .git/config,
+// which may hold a CI token, or to /etc) could otherwise make a check print
+// another file's content into annotations and logs.
+//
+// Parameters:
+// - root: The directory rel is relative to, e.g. "." or a WithWorktree dir
+// - rel: A slash-separated relative path, e.g. a FileChange.Path
+//
+// Returns:
+// - The file's content
+// - An error wrapping ErrNotRegularFile when rel or any of its parent
+// directories below root is a symlink, or rel is not a regular file (callers
+// can test for it with errors.Is to skip the file with a notice); an error
+// wrapping fs.ErrNotExist when it does not exist; or an error for an absolute
+// path or one containing ".."
+func ReadRegularFile(root, rel string) (data []byte, err error) {
+	segments, err := splitRelativePath(rel)
 	if err != nil {
-		if isMissingPath(err) {
-			return false, nil
-		}
-		return false, fmt.Errorf("stat %s: %w", p, err)
+		return nil, err
 	}
-	return info.Mode().IsRegular(), nil
+	info, err := lstatInRoot(root, segments)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: %s", ErrNotRegularFile, rel)
+	}
+
+	dir, err := os.OpenRoot(root)
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", root, err)
+	}
+	defer func() {
+		if closeErr := dir.Close(); closeErr != nil && err == nil {
+			err = fmt.Errorf("close %s: %w", root, closeErr)
+		}
+	}()
+	f, err := dir.Open(filepath.Join(segments...))
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", rel, err)
+	}
+	defer func() {
+		if closeErr := f.Close(); closeErr != nil && err == nil {
+			err = fmt.Errorf("close %s: %w", rel, closeErr)
+		}
+	}()
+
+	// The file must still be the one checked above, not a symlink swapped in
+	// between the check and the open.
+	opened, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat %s: %w", rel, err)
+	}
+	if !os.SameFile(info, opened) {
+		return nil, fmt.Errorf("%w: %s changed while it was opened", ErrNotRegularFile, rel)
+	}
+	if data, err = io.ReadAll(f); err != nil {
+		return nil, fmt.Errorf("read %s: %w", rel, err)
+	}
+	return data, nil
+}
+
+// splitRelativePath splits a slash-separated relative path, rejecting absolute
+// paths and ".." segments and dropping empty and "." segments.
+func splitRelativePath(rel string) ([]string, error) {
+	if rel == "" || strings.HasPrefix(rel, "/") || filepath.IsAbs(rel) || hasDriveLetter(rel) {
+		return nil, fmt.Errorf("%w: %q must be a relative path", errRelativePath, rel)
+	}
+	segments := make([]string, 0, strings.Count(rel, "/")+1)
+	for _, segment := range strings.Split(rel, "/") {
+		switch segment {
+		case "", ".":
+			continue
+		case "..":
+			return nil, fmt.Errorf("%w: %q must not contain \"..\"", errRelativePath, rel)
+		}
+		segments = append(segments, segment)
+	}
+	if len(segments) == 0 {
+		return nil, fmt.Errorf("%w: %q names no file", errRelativePath, rel)
+	}
+	return segments, nil
+}
+
+// lstatInRoot returns the Lstat of root/segments..., failing with
+// ErrNotRegularFile when any component below root is a symlink. root itself
+// may be a symlink. segments must not be empty.
+func lstatInRoot(root string, segments []string) (fs.FileInfo, error) {
+	current := root
+	var info fs.FileInfo
+	for _, segment := range segments {
+		current = filepath.Join(current, segment)
+		var err error
+		if info, err = os.Lstat(current); err != nil {
+			return nil, fmt.Errorf("stat %s: %w", current, err)
+		}
+		if info.Mode()&fs.ModeSymlink != 0 {
+			return nil, fmt.Errorf("%w: %s is a symlink", ErrNotRegularFile, current)
+		}
+	}
+	return info, nil
 }
 
 // isMissingPath reports whether err means the path does not exist, including

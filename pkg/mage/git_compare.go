@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/mrz1836/mage-x/pkg/common/fileops"
 	"github.com/mrz1836/mage-x/pkg/exec"
 	"github.com/mrz1836/mage-x/pkg/utils"
 )
@@ -50,6 +51,9 @@ const (
 	// BaseRefFromPullRequest is a GitHub pull_request event's base branch.
 	BaseRefFromPullRequest BaseRefSource = "pull_request"
 
+	// BaseRefFromMergeGroup is a GitHub merge_group event's base commit.
+	BaseRefFromMergeGroup BaseRefSource = "merge_group"
+
 	// BaseRefFromPush is a GitHub push event's "before" commit.
 	BaseRefFromPush BaseRefSource = "push"
 
@@ -62,7 +66,7 @@ type ChangeStatus string
 
 // Change statuses reported by ChangedFiles. Renames are reported as a deleted
 // old path plus an added new path, because ChangedFiles runs git with
-// --no-renames.
+// --no-renames. Symlinks and submodules are never reported.
 const (
 	ChangeAdded    ChangeStatus = "added"
 	ChangeModified ChangeStatus = "modified"
@@ -119,9 +123,14 @@ type FileChange struct {
 // exists, so a branch name yields its fork point
 // - A GitHub pull_request event: origin/<GITHUB_BASE_REF> (or the event's
 // pull_request.base.sha when that branch was not fetched), then the merge-base
-// with HEAD
+// with HEAD. pull_request_target events are skipped, because their checkout is
+// the base branch itself, not the pull request.
+// - A GitHub merge_group event: merge_group.base_sha from the GITHUB_EVENT_PATH
+// payload, then the merge-base with HEAD
 // - A GitHub push event: the "before" commit from the GITHUB_EVENT_PATH payload,
-// unless it is all zeros (a new branch) or not present locally
+// unless it is all zeros (a new branch) or not present locally, then the
+// merge-base with HEAD, so a force push compares against the shared history
+// rather than reporting the dropped commits as reverted
 // - Locally: refs/remotes/origin/HEAD, then the merge-base with HEAD
 //
 // Parameters:
@@ -147,6 +156,7 @@ func ResolveBaseRef(ctx context.Context) (BaseRef, bool, error) {
 
 	strategies := []func(context.Context) (BaseRef, bool){
 		baseFromPullRequest,
+		baseFromMergeGroup,
 		baseFromPushEvent,
 		baseFromOriginHEAD,
 	}
@@ -182,6 +192,11 @@ func baseFromPullRequest(ctx context.Context) (BaseRef, bool) {
 	if branch == "" {
 		return BaseRef{}, false
 	}
+	// pull_request_target checks out the base branch, so HEAD is not the pull
+	// request and a merge-base with it would report no changes.
+	if strings.TrimSpace(os.Getenv(envGitHubEventName)) == "pull_request_target" {
+		return BaseRef{}, false
+	}
 	if err := validateGitRef(branch); err != nil {
 		utils.Warn("Ignoring %s: %v", envGitHubBaseRef, err)
 		return BaseRef{}, false
@@ -209,6 +224,18 @@ func baseFromPullRequest(ctx context.Context) (BaseRef, bool) {
 	return BaseRef{Commit: mergeBase, Ref: ref, Source: BaseRefFromPullRequest}, true
 }
 
+// baseFromMergeGroup resolves the base of a GitHub merge_group event.
+func baseFromMergeGroup(ctx context.Context) (BaseRef, bool) {
+	if strings.TrimSpace(os.Getenv(envGitHubEventName)) != "merge_group" {
+		return BaseRef{}, false
+	}
+	event, err := readGitHubEvent(os.Getenv(envGitHubEventPath))
+	if err != nil || event.MergeGroup == nil {
+		return BaseRef{}, false
+	}
+	return baseFromEventCommit(ctx, event.MergeGroup.BaseSHA, BaseRefFromMergeGroup)
+}
+
 // baseFromPushEvent resolves the "before" commit of a GitHub push event.
 func baseFromPushEvent(ctx context.Context) (BaseRef, bool) {
 	if strings.TrimSpace(os.Getenv(envGitHubEventName)) != "push" {
@@ -218,15 +245,26 @@ func baseFromPushEvent(ctx context.Context) (BaseRef, bool) {
 	if err != nil {
 		return BaseRef{}, false
 	}
-	before := strings.TrimSpace(event.Before)
-	if !gitObjectIDPattern.MatchString(before) || strings.Trim(before, "0") == "" {
+	return baseFromEventCommit(ctx, event.Before, BaseRefFromPush)
+}
+
+// baseFromEventCommit resolves a commit id recorded in an event payload. An
+// all-zero id (a newly created branch) or one missing locally is not found.
+// The merge-base with HEAD is used when there is one, so after a force push
+// the base is the shared history rather than the commits the push dropped.
+func baseFromEventCommit(ctx context.Context, sha string, source BaseRefSource) (BaseRef, bool) {
+	sha = strings.TrimSpace(sha)
+	if !gitObjectIDPattern.MatchString(sha) || strings.Trim(sha, "0") == "" {
 		return BaseRef{}, false
 	}
-	commit, err := resolveCommit(ctx, before)
+	commit, err := resolveCommit(ctx, sha)
 	if err != nil {
 		return BaseRef{}, false
 	}
-	return BaseRef{Commit: commit, Ref: before, Source: BaseRefFromPush}, true
+	if mergeBase, ok := gitMergeBase(ctx, commit); ok {
+		commit = mergeBase
+	}
+	return BaseRef{Commit: commit, Ref: sha, Source: source}, true
 }
 
 // baseFromOriginHEAD resolves the local clone's default branch.
@@ -255,6 +293,9 @@ type gitHubEvent struct {
 			SHA string `json:"sha"`
 		} `json:"base"`
 	} `json:"pull_request"`
+	MergeGroup *struct {
+		BaseSHA string `json:"base_sha"`
+	} `json:"merge_group"`
 }
 
 // readGitHubEvent decodes the event payload at path.
@@ -293,9 +334,13 @@ func readGitHubEvent(path string) (event gitHubEvent, err error) {
 // - An error for an invalid base or pattern, or when git fails
 //
 // Notes:
-// - Runs `git diff --name-status --no-renames -z <base> HEAD`: a rename is
-// reported as ChangeDeleted for the old path and ChangeAdded for the new one,
-// and a type change (e.g. file to symlink) as ChangeModified
+// - Runs `git diff --raw --no-renames -z <base> HEAD`: a rename is reported as
+// ChangeDeleted for the old path and ChangeAdded for the new one, and a change
+// of file type (e.g. a regular file made executable) as ChangeModified
+// - Paths that are a symlink or a submodule on either side are left out, so a
+// check never reads a file through a link (e.g. one pointing at .git/config).
+// Read the returned paths with ReadRegularFile to apply the same rule to the
+// working tree.
 // - Compares commits only; uncommitted changes are not included
 func ChangedFiles(ctx context.Context, base string, patterns []string) ([]FileChange, error) {
 	if err := validateGitRef(base); err != nil {
@@ -305,12 +350,12 @@ func ChangedFiles(ctx context.Context, base string, patterns []string) ([]FileCh
 		return nil, fmt.Errorf("changed files: %w", err)
 	}
 
-	out, err := gitOutput(ctx, "diff", "--name-status", "--no-renames", "--no-relative",
+	out, err := gitOutput(ctx, "diff", "--raw", "--no-abbrev", "--no-renames", "--no-relative",
 		"--no-color", "--no-ext-diff", "-z", base, "HEAD", "--")
 	if err != nil {
 		return nil, fmt.Errorf("diff %s..HEAD: %w", base, err)
 	}
-	changes, err := parseNameStatus(out)
+	changes, err := parseRawDiff(out)
 	if err != nil {
 		return nil, err
 	}
@@ -327,9 +372,10 @@ func ChangedFiles(ctx context.Context, base string, patterns []string) ([]FileCh
 	return filtered, nil
 }
 
-// parseNameStatus parses `git diff --name-status --no-renames -z` output:
-// NUL-separated status and path pairs.
-func parseNameStatus(out string) ([]FileChange, error) {
+// parseRawDiff parses `git diff --raw --no-renames -z` output: NUL-separated
+// pairs of ":<old mode> <new mode> <old id> <new id> <status>" and a path.
+// Entries whose old or new mode is a symlink or a submodule are dropped.
+func parseRawDiff(out string) ([]FileChange, error) {
 	fields := strings.Split(strings.TrimSuffix(out, "\x00"), "\x00")
 	if len(fields) == 1 && fields[0] == "" {
 		return nil, nil
@@ -340,9 +386,14 @@ func parseNameStatus(out string) ([]FileChange, error) {
 
 	changes := make([]FileChange, 0, len(fields)/2)
 	for i := 0; i < len(fields); i += 2 {
-		code, filePath := fields[i], fields[i+1]
-		if code == "" || filePath == "" {
-			return nil, fmt.Errorf("%w: empty status or path", errGitDiffUnparseable)
+		meta, filePath := fields[i], fields[i+1]
+		parts := strings.Fields(strings.TrimPrefix(meta, ":"))
+		if !strings.HasPrefix(meta, ":") || len(parts) != 5 || parts[4] == "" || filePath == "" {
+			return nil, fmt.Errorf("%w: %q", errGitDiffUnparseable, meta)
+		}
+		oldMode, newMode, code := parts[0], parts[1], parts[4]
+		if isGitLinkMode(oldMode) || isGitLinkMode(newMode) {
+			continue
 		}
 		var status ChangeStatus
 		switch code[0] {
@@ -360,12 +411,20 @@ func parseNameStatus(out string) ([]FileChange, error) {
 	return changes, nil
 }
 
+// isGitLinkMode reports whether a git tree mode is a symlink (120000) or a
+// submodule (160000).
+func isGitLinkMode(mode string) bool {
+	return mode == "120000" || mode == "160000"
+}
+
 // WithWorktree checks ref out into a temporary detached worktree, calls fn
 // with its directory, and always removes the worktree afterwards.
 //
 // This function performs the following steps:
 // - Resolves ref to a commit and runs `git worktree add --detach` into a new
-// temporary directory
+// temporary directory, with core.hooksPath pointing at an empty directory so
+// no checkout hook runs, and GIT_LFS_SKIP_SMUDGE=1 so Git LFS files stay
+// pointer files instead of being downloaded
 // - Calls fn with that directory
 // - Removes the worktree (`git worktree remove --force`, then deletes the
 // temporary directory and runs `git worktree prune`) whether fn returned an
@@ -402,8 +461,14 @@ func WithWorktree(ctx context.Context, ref string, fn func(dir string) error) (e
 		return fmt.Errorf("worktree: create temp dir: %w", err)
 	}
 	dir := filepath.Join(parent, "tree")
+	hooksDir := filepath.Join(parent, "no-hooks")
+	if err = os.Mkdir(hooksDir, fileops.PermDirPrivate); err != nil {
+		return errors.Join(fmt.Errorf("worktree: create %s: %w", hooksDir, err), cleanupWorktree(ctx, "", parent))
+	}
 
-	if _, err = gitOutput(ctx, "worktree", "add", "--detach", "--quiet", dir, commit); err != nil {
+	_, err = captureCommandEnv(ctx, []string{"GIT_LFS_SKIP_SMUDGE=1"}, CmdGit,
+		"-c", "core.hooksPath="+hooksDir, "worktree", "add", "--detach", "--quiet", dir, commit)
+	if err != nil {
 		addErr := fmt.Errorf("worktree: add %s at %s: %w", dir, ref, err)
 		return errors.Join(addErr, cleanupWorktree(ctx, "", parent))
 	}

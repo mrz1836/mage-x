@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -221,6 +222,44 @@ func TestResolveBaseRefPullRequest(t *testing.T) {
 		require.NoError(t, err)
 		assert.False(t, ok)
 	})
+
+	t.Run("pull_request_target falls through, since HEAD is the base branch", func(t *testing.T) {
+		repo := newClonedGitTestRepo(t)
+		t.Setenv(envGitHubBaseRef, "master")
+		t.Setenv(envGitHubEventName, "pull_request_target")
+
+		base, ok, err := ResolveBaseRef(t.Context())
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.Equal(t, BaseRefFromOriginHEAD, base.Source)
+		assert.Equal(t, repo.master, base.Commit)
+	})
+}
+
+func TestResolveBaseRefMergeGroup(t *testing.T) {
+	t.Run("uses merge_group.base_sha", func(t *testing.T) {
+		dir, initial := newGitTestRepo(t)
+		commitFiles(t, dir, "queued change", map[string]string{"a.txt": "a\n"})
+		t.Setenv(envGitHubEventName, "merge_group")
+		t.Setenv(envGitHubEventPath, writeEventPayload(t, map[string]any{
+			"merge_group": map[string]any{"base_sha": initial, "head_sha": strings.Repeat("b", 40)},
+		}))
+
+		base, ok, err := ResolveBaseRef(t.Context())
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.Equal(t, BaseRef{Commit: initial, Ref: initial, Source: BaseRefFromMergeGroup}, base)
+	})
+
+	t.Run("a payload without merge_group is not found", func(t *testing.T) {
+		newGitTestRepo(t)
+		t.Setenv(envGitHubEventName, "merge_group")
+		t.Setenv(envGitHubEventPath, writeEventPayload(t, map[string]any{"action": "checks_requested"}))
+
+		_, ok, err := ResolveBaseRef(t.Context())
+		require.NoError(t, err)
+		assert.False(t, ok)
+	})
 }
 
 func TestResolveBaseRefPush(t *testing.T) {
@@ -253,6 +292,41 @@ func TestResolveBaseRefPush(t *testing.T) {
 			assert.False(t, ok)
 		})
 	}
+
+	t.Run("a force push compares against the shared history", func(t *testing.T) {
+		// before is B; the branch was reset to A and C was committed, so B is not
+		// an ancestor of HEAD and its changes must not show up as reverted.
+		dir, _ := newGitTestRepo(t)
+		a := commitFiles(t, dir, "a", map[string]string{"a.sql": "a\n"})
+		b := commitFiles(t, dir, "b", map[string]string{"b.sql": "b\n"})
+		runGit(t, dir, "reset", "-q", "--hard", a)
+		commitFiles(t, dir, "c", map[string]string{"c.sql": "c\n"})
+		t.Setenv(envGitHubEventName, "push")
+		t.Setenv(envGitHubEventPath, writeEventPayload(t, map[string]any{"before": b}))
+
+		base, ok, err := ResolveBaseRef(t.Context())
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.Equal(t, BaseRef{Commit: a, Ref: b, Source: BaseRefFromPush}, base)
+
+		changes, err := ChangedFiles(t.Context(), base.Commit, nil)
+		require.NoError(t, err)
+		assert.Equal(t, []FileChange{{Path: "c.sql", Status: ChangeAdded}}, changes)
+	})
+
+	t.Run("a before commit without shared history is used as is", func(t *testing.T) {
+		dir, _ := newGitTestRepo(t)
+		runGit(t, dir, "checkout", "-q", "--orphan", "other")
+		other := commitFiles(t, dir, "unrelated", map[string]string{"x.txt": "x\n"})
+		runGit(t, dir, "checkout", "-q", "master")
+		t.Setenv(envGitHubEventName, "push")
+		t.Setenv(envGitHubEventPath, writeEventPayload(t, map[string]any{"before": other}))
+
+		base, ok, err := ResolveBaseRef(t.Context())
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.Equal(t, other, base.Commit)
+	})
 
 	t.Run("an unreadable payload is not found", func(t *testing.T) {
 		newGitTestRepo(t)
@@ -380,23 +454,73 @@ func TestChangedFiles(t *testing.T) {
 	})
 }
 
-func TestParseNameStatus(t *testing.T) {
-	changes, err := parseNameStatus("A\x00a.txt\x00T\x00link\x00C100\x00copy.txt\x00")
+func TestChangedFilesSkipsSymlinksAndSubmodules(t *testing.T) {
+	dir, _ := newGitTestRepo(t)
+	base := commitFiles(t, dir, "base", map[string]string{"api/openapi.yaml": "openapi: 3.0.0\n"})
+
+	// A link added in HEAD, a regular file replaced by a link, and a submodule
+	// entry: none of them may be reported, or a check could read through them.
+	apiDir := filepath.Join(dir, "api")
+	if err := os.Symlink("../.git/config", filepath.Join(apiDir, "evil.yaml")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	require.NoError(t, os.Remove(filepath.Join(apiDir, "openapi.yaml")))
+	require.NoError(t, os.Symlink("evil.yaml", filepath.Join(apiDir, "openapi.yaml")))
+	runGit(t, dir, "add", "-A", "--", "api")
+	runGit(t, dir, "update-index", "--add", "--cacheinfo", "160000,"+base+",vendor/sub")
+	commitFiles(t, dir, "links", map[string]string{"api/real.yaml": "openapi: 3.1.0\n"})
+
+	changes, err := ChangedFiles(t.Context(), base, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []FileChange{{Path: "api/real.yaml", Status: ChangeAdded}}, changes)
+}
+
+func TestParseRawDiff(t *testing.T) {
+	const (
+		zero = "0000000000000000000000000000000000000000"
+		blob = "1111111111111111111111111111111111111111"
+	)
+	entry := func(oldMode, newMode, status, path string) string {
+		return ":" + oldMode + " " + newMode + " " + blob + " " + blob + " " + status + "\x00" + path + "\x00"
+	}
+
+	changes, err := parseRawDiff(
+		entry("000000", "100644", "A", "a.txt") +
+			entry("100644", "100755", "M", "run.sh") +
+			entry("100644", "100644", "T", "typed") +
+			entry("000000", "100644", "C100", "copy.txt") +
+			entry("100644", "000000", "D", "gone.txt") +
+			entry("000000", "120000", "A", "link") +
+			entry("100644", "120000", "T", "now-a-link") +
+			entry("120000", "000000", "D", "old-link") +
+			entry("000000", "160000", "A", "submodule"),
+	)
 	require.NoError(t, err)
 	assert.Equal(t, []FileChange{
 		{Path: "a.txt", Status: ChangeAdded},
-		{Path: "link", Status: ChangeModified},
+		{Path: "run.sh", Status: ChangeModified},
+		{Path: "typed", Status: ChangeModified},
 		{Path: "copy.txt", Status: ChangeAdded},
+		{Path: "gone.txt", Status: ChangeDeleted},
 	}, changes)
 
-	_, err = parseNameStatus("A\x00a.txt\x00M\x00")
-	require.ErrorIs(t, err, errGitDiffUnparseable)
+	empty, err := parseRawDiff("")
+	require.NoError(t, err)
+	assert.Empty(t, empty)
 
-	_, err = parseNameStatus("U\x00a.txt\x00")
-	require.ErrorIs(t, err, errGitDiffUnparseable)
-
-	_, err = parseNameStatus("\x00a.txt\x00")
-	require.ErrorIs(t, err, errGitDiffUnparseable)
+	for name, out := range map[string]string{
+		"odd field count":   entry("000000", "100644", "A", "a.txt") + ":000000",
+		"unknown status":    entry("100644", "100644", "U", "a.txt"),
+		"missing colon":     "000000 100644 " + zero + " " + blob + " A\x00a.txt\x00",
+		"too few fields":    ":000000 100644 A\x00a.txt\x00",
+		"empty path":        ":000000 100644 " + zero + " " + blob + " A\x00\x00",
+		"name-status input": "A\x00a.txt\x00",
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := parseRawDiff(out)
+			require.ErrorIs(t, err, errGitDiffUnparseable)
+		})
+	}
 }
 
 // worktreeCount returns how many worktrees git has registered for dir's repository.
@@ -460,6 +584,28 @@ func TestWithWorktree(t *testing.T) {
 		})
 		require.ErrorIs(t, err, context.Canceled)
 		assert.NoDirExists(t, seen)
+		assert.Equal(t, 1, worktreeCount(t, dir))
+	})
+
+	t.Run("checkout hooks do not run", func(t *testing.T) {
+		if runtime.GOOS == OSWindows {
+			t.Skip("shell hooks")
+		}
+		marker := filepath.Join(t.TempDir(), "hook-ran")
+		hook := filepath.Join(dir, ".git", "hooks", "post-checkout")
+		//nolint:gosec // G306: a git hook must be executable
+		require.NoError(t, os.WriteFile(hook, []byte("#!/bin/sh\ntouch '"+marker+"'\n"), 0o700))
+		t.Cleanup(func() { assert.NoError(t, os.Remove(hook)) })
+
+		// The hook is live: a plain worktree add runs it.
+		plain := filepath.Join(t.TempDir(), "plain")
+		runGit(t, dir, "worktree", "add", "--detach", "--quiet", plain, "HEAD")
+		runGit(t, dir, "worktree", "remove", "--force", plain)
+		require.FileExists(t, marker)
+		require.NoError(t, os.Remove(marker))
+
+		require.NoError(t, WithWorktree(t.Context(), "HEAD", func(string) error { return nil }))
+		assert.NoFileExists(t, marker)
 		assert.Equal(t, 1, worktreeCount(t, dir))
 	})
 

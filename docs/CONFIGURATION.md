@@ -579,15 +579,26 @@ export MAGE_X_BASE_REF="origin/main"                # comparison base for change
 >
 > 1. GitHub `pull_request` events: `origin/<GITHUB_BASE_REF>` (or the base commit
 >    recorded in the event when that branch was not fetched), then its merge-base
->    with `HEAD`.
-> 2. GitHub `push` events: the `before` commit from the event payload, unless the push
->    created the branch or that commit is not in the local clone.
-> 3. Local clones: the default branch from `origin/HEAD`, then its merge-base with
+>    with `HEAD`. `pull_request_target` events skip this step, because their
+>    checkout is the base branch rather than the pull request.
+> 2. GitHub `merge_group` events: `merge_group.base_sha` from the event payload, then
+>    its merge-base with `HEAD`.
+> 3. GitHub `push` events: the `before` commit from the event payload, unless the push
+>    created the branch or that commit is not in the local clone, then its merge-base
+>    with `HEAD`, so a force push is compared with the history it kept rather than
+>    reporting the dropped commits as reverted.
+> 4. Local clones: the default branch from `origin/HEAD`, then its merge-base with
 >    `HEAD`.
 >
 > When none applies, checks that depend on a base either check everything or skip with
 > a notice. magex never fetches, so CI checkouts need enough history for the base to
 > exist, for example `actions/checkout` with `fetch-depth: 0`.
+>
+> Change-based checks never read a file through a symlink: changed paths that are
+> symlinks or submodules are left out, glob patterns never match or descend into
+> symlinks, and files are read only when no part of their path below the repository
+> root is a symlink. A pull request therefore cannot make a check print another file,
+> such as `.git/config`, by linking to it.
 
 ### Legacy Environment Variables
 

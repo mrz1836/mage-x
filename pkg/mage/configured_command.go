@@ -299,8 +299,14 @@ func EnvBool(name string, def bool) (bool, error) {
 // out of the result so warnings cannot corrupt parsed output; it is included
 // in the error when the command fails.
 func captureCommand(ctx context.Context, name string, args ...string) (string, error) {
+	return captureCommandEnv(ctx, nil, name, args...)
+}
+
+// captureCommandEnv is captureCommand with env appended to the inherited
+// environment.
+func captureCommandEnv(ctx context.Context, env []string, name string, args ...string) (string, error) {
 	var stdout, stderr bytes.Buffer
-	executor := exec.NewValidatingExecutor(exec.NewBase())
+	executor := exec.NewValidatingExecutor(exec.NewBase(exec.WithEnv(env)))
 	if err := executor.ExecuteStreaming(ctx, &stdout, &stderr, name, args...); err != nil {
 		if msg := strings.TrimSpace(stderr.String()); msg != "" {
 			return "", fmt.Errorf("%w: %s", err, msg)
