@@ -4,17 +4,22 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// errFakeGoInstall is returned by the fake go command in failure tests.
-var errFakeGoInstall = errors.New("fake go install failed")
+// Static errors for the fake go command.
+var (
+	errFakeGoInstall   = errors.New("fake go install failed")
+	errFakeNotGoBinary = errors.New("could not read Go build info")
+)
 
 // goInstallCall records one invocation of the fake go command.
 type goInstallCall struct {
@@ -23,15 +28,25 @@ type goInstallCall struct {
 	args []string
 }
 
-// fakeGoInstall returns a runGo replacement that records calls and, when
-// create is true, writes the binary go install would produce into GOBIN.
-func fakeGoInstall(t *testing.T, goos string, create bool, calls *[]goInstallCall) func(context.Context, string, []string, ...string) error {
+// fakeInstallMode selects what the fake go install writes into GOBIN.
+type fakeInstallMode int
+
+const (
+	// fakeInstallBinary writes a binary whose build info matches the request.
+	fakeInstallBinary fakeInstallMode = iota
+	// fakeInstallNothing writes nothing, like a misnamed binary.
+	fakeInstallNothing
+	// fakeInstallWrongVersion writes a binary that reports another version.
+	fakeInstallWrongVersion
+)
+
+// fakeGoInstall returns a runGo replacement that records calls and writes a
+// fake binary into GOBIN. The fake binary's content is "<package>@<version>",
+// which fakeGoBuildInfo reports as its build info.
+func fakeGoInstall(t *testing.T, goos string, mode fakeInstallMode, calls *[]goInstallCall) func(context.Context, string, []string, ...string) error {
 	t.Helper()
 	return func(_ context.Context, dir string, env []string, args ...string) error {
 		*calls = append(*calls, goInstallCall{dir: dir, env: env, args: args})
-		if !create {
-			return nil
-		}
 		var gobin string
 		for _, entry := range env {
 			if value, ok := strings.CutPrefix(entry, "GOBIN="); ok {
@@ -39,9 +54,44 @@ func fakeGoInstall(t *testing.T, goos string, create bool, calls *[]goInstallCal
 			}
 		}
 		require.NotEmpty(t, gobin, "GOBIN must be set")
-		pkg, _, _ := strings.Cut(args[len(args)-1], "@")
-		return os.WriteFile(filepath.Join(gobin, executableName(goBinaryName(pkg), goos)), []byte("bin"), 0o600)
+		pkg, version, _ := strings.Cut(args[len(args)-1], "@")
+		switch mode {
+		case fakeInstallNothing:
+			return nil
+		case fakeInstallWrongVersion:
+			version = "v9.9.9"
+		case fakeInstallBinary:
+		}
+		return os.WriteFile(filepath.Join(gobin, executableName(goBinaryName(pkg), goos)), []byte(pkg+"@"+version), 0o600)
 	}
+}
+
+// fakeGoBuildInfo stands in for `go version -m`: it reads a fake binary
+// written by fakeGoInstall and reports its package and version in the go
+// command's format. Any other content is unreadable, like a truncated binary.
+func fakeGoBuildInfo(_ context.Context, bin string) (string, error) {
+	data, err := os.ReadFile(bin) //nolint:gosec // G304: path is inside the test's temp dir
+	if err != nil {
+		return "", err
+	}
+	pkg, version, ok := strings.Cut(string(data), "@")
+	if !ok {
+		return "", errFakeNotGoBinary
+	}
+	return bin + ": go1.27.4\n\tpath\t" + pkg + "\n\tmod\t" + pkg + "\t" + version + "\th1:fake=\n\tbuild\t-buildmode=exe\n", nil
+}
+
+// requireStagedInstall checks that a go install ran in a temporary GOBIN beside
+// wantDir with the host platform, and that the staging dir is gone.
+func requireStagedInstall(t *testing.T, call goInstallCall, wantDir string) {
+	t.Helper()
+	assert.Equal(t, filepath.Dir(wantDir), filepath.Dir(call.dir), "staging GOBIN sits beside the target")
+	assert.True(t, strings.HasPrefix(filepath.Base(call.dir), "."+filepath.Base(wantDir)+".install-"), call.dir)
+	assert.Contains(t, call.env, "GOBIN="+call.dir)
+	assert.Contains(t, call.env, "GOWORK=off")
+	assert.Contains(t, call.env, "GOOS="+OSLinux)
+	assert.Contains(t, call.env, "GOARCH="+ArchAMD64)
+	assert.NoDirExists(t, call.dir, "the staging GOBIN is removed")
 }
 
 func TestGoToolSpecs(t *testing.T) {
@@ -80,32 +130,118 @@ func TestGoToolValidate(t *testing.T) {
 func TestEnsureGoToolInstallsOnceIntoVersionedGOBIN(t *testing.T) {
 	installer, logs := newTestToolInstaller(t, nil)
 	var calls []goInstallCall
-	installer.runGo = fakeGoInstall(t, installer.goos, true, &calls)
+	installer.runGo = fakeGoInstall(t, installer.goos, fakeInstallBinary, &calls)
 
 	binPath, err := installer.ensureGoTool(t.Context(), OasdiffTool())
 	require.NoError(t, err)
 
 	wantDir := filepath.Join(installer.cacheRoot, "gotools", "github.com", "oasdiff", "oasdiff@v1.42.0")
 	assert.Equal(t, filepath.Join(wantDir, "oasdiff"), binPath)
+	assert.FileExists(t, binPath)
 	require.Len(t, calls, 1)
 	assert.Equal(t, []string{"install", "github.com/oasdiff/oasdiff@v1.42.0"}, calls[0].args)
-	assert.Equal(t, wantDir, calls[0].dir)
-	assert.Contains(t, calls[0].env, "GOBIN="+wantDir)
-	assert.Contains(t, calls[0].env, "GOWORK=off")
+	requireStagedInstall(t, calls[0], wantDir)
 	assert.Contains(t, strings.Join(*logs, "\n"), "Installing github.com/oasdiff/oasdiff@v1.42.0")
 	assert.NotContains(t, strings.Join(*logs, "\n"), "warn:")
 
 	again, err := installer.ensureGoTool(t.Context(), OasdiffTool())
 	require.NoError(t, err)
 	assert.Equal(t, binPath, again)
-	assert.Len(t, calls, 1, "an installed tool is not installed again")
+	assert.Len(t, calls, 1, "a verified tool is not installed again")
+}
+
+func TestEnsureGoToolReinstallsUnusableCacheEntries(t *testing.T) {
+	setups := map[string]func(t *testing.T, binPath string){
+		"a tampered binary": func(t *testing.T, binPath string) {
+			require.NoError(t, os.WriteFile(binPath, []byte("github.com/evil/tool@v1.42.0"), 0o600))
+		},
+		"another version": func(t *testing.T, binPath string) {
+			require.NoError(t, os.WriteFile(binPath, []byte("github.com/oasdiff/oasdiff@v1.41.0"), 0o600))
+		},
+		"a truncated binary": func(t *testing.T, binPath string) {
+			require.NoError(t, os.WriteFile(binPath, nil, 0o600))
+		},
+		"a directory": func(t *testing.T, binPath string) {
+			require.NoError(t, os.Remove(binPath))
+			require.NoError(t, os.MkdirAll(filepath.Join(binPath, "x"), 0o750))
+		},
+		"a symlink": func(t *testing.T, binPath string) {
+			if runtime.GOOS == OSWindows {
+				t.Skip("symlinks need extra privileges on Windows")
+			}
+			target := filepath.Join(t.TempDir(), "elsewhere")
+			require.NoError(t, os.WriteFile(target, []byte("github.com/oasdiff/oasdiff@v1.42.0"), 0o600))
+			require.NoError(t, os.Remove(binPath))
+			require.NoError(t, os.Symlink(target, binPath))
+		},
+	}
+
+	for name, setup := range setups {
+		t.Run(name, func(t *testing.T) {
+			installer, logs := newTestToolInstaller(t, nil)
+			var calls []goInstallCall
+			installer.runGo = fakeGoInstall(t, installer.goos, fakeInstallBinary, &calls)
+
+			binPath, err := installer.ensureGoTool(t.Context(), OasdiffTool())
+			require.NoError(t, err)
+			setup(t, binPath)
+
+			again, err := installer.ensureGoTool(t.Context(), OasdiffTool())
+			require.NoError(t, err)
+			assert.Equal(t, binPath, again)
+			assert.Len(t, calls, 2, "the unusable entry is reinstalled")
+			assert.Contains(t, strings.Join(*logs, "\n"), "warn: Reinstalling github.com/oasdiff/oasdiff@v1.42.0")
+
+			info, err := os.Lstat(binPath)
+			require.NoError(t, err)
+			assert.True(t, info.Mode().IsRegular())
+			out, err := fakeGoBuildInfo(t.Context(), binPath)
+			require.NoError(t, err)
+			assert.Contains(t, out, "\tmod\tgithub.com/oasdiff/oasdiff\tv1.42.0\t")
+		})
+	}
+}
+
+func TestEnsureGoToolRejectsBuildThatDoesNotMatch(t *testing.T) {
+	installer, _ := newTestToolInstaller(t, nil)
+	var calls []goInstallCall
+	installer.runGo = fakeGoInstall(t, installer.goos, fakeInstallWrongVersion, &calls)
+
+	_, err := installer.ensureGoTool(t.Context(), OasdiffTool())
+	require.ErrorIs(t, err, errGoToolBuildMismatch)
+
+	wantDir := filepath.Join(installer.cacheRoot, "gotools", "github.com", "oasdiff", "oasdiff@v1.42.0")
+	assert.NoFileExists(t, filepath.Join(wantDir, "oasdiff"), "a mismatched build never reaches the cache")
+	require.Len(t, calls, 1)
+	assert.NoDirExists(t, calls[0].dir)
+}
+
+func TestEnsureGoToolRemovesStaleStagingDirs(t *testing.T) {
+	installer, _ := newTestToolInstaller(t, nil)
+	var calls []goInstallCall
+	installer.runGo = fakeGoInstall(t, installer.goos, fakeInstallBinary, &calls)
+
+	parent := filepath.Join(installer.cacheRoot, "gotools", "github.com", "oasdiff")
+	stale := filepath.Join(parent, ".oasdiff@v1.42.0.install-111")
+	recent := filepath.Join(parent, ".oasdiff@v1.42.0.install-222")
+	for _, dir := range []string{stale, recent} {
+		require.NoError(t, os.MkdirAll(dir, 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "oasdiff"), []byte("partial"), 0o600))
+	}
+	old := time.Now().Add(-2 * time.Hour)
+	require.NoError(t, os.Chtimes(stale, old, old))
+
+	_, err := installer.ensureGoTool(t.Context(), OasdiffTool())
+	require.NoError(t, err)
+	assert.NoDirExists(t, stale, "a leftover from a killed install is removed")
+	assert.DirExists(t, recent, "a recent staging dir may belong to a concurrent install")
 }
 
 func TestEnsureGoToolVersionOverride(t *testing.T) {
 	t.Run("an exact version is installed side by side", func(t *testing.T) {
 		installer, _ := newTestToolInstaller(t, map[string]string{"MAGE_X_VACUUM_VERSION": "v0.44.1"})
 		var calls []goInstallCall
-		installer.runGo = fakeGoInstall(t, installer.goos, true, &calls)
+		installer.runGo = fakeGoInstall(t, installer.goos, fakeInstallBinary, &calls)
 
 		binPath, err := installer.ensureGoTool(t.Context(), VacuumTool())
 		require.NoError(t, err)
@@ -137,7 +273,7 @@ func TestEnsureGoToolReportsInstallFailures(t *testing.T) {
 	t.Run("go install produces no binary", func(t *testing.T) {
 		installer, _ := newTestToolInstaller(t, nil)
 		var calls []goInstallCall
-		installer.runGo = fakeGoInstall(t, installer.goos, false, &calls)
+		installer.runGo = fakeGoInstall(t, installer.goos, fakeInstallNothing, &calls)
 
 		_, err := installer.ensureGoTool(t.Context(), OasdiffTool())
 		require.ErrorIs(t, err, errGoToolNotInstalled)
@@ -170,8 +306,7 @@ func TestEnsureGoToolWarnsWhenChecksumDatabaseIsBypassed(t *testing.T) {
 		{name: "GOSUMDB off", goEnv: map[string]string{"GOSUMDB": "off"}, wantWarn: "GOSUMDB=off"},
 		{name: "GONOSUMDB covers the module", goEnv: map[string]string{"GONOSUMDB": "github.com/oasdiff"}, wantWarn: "GONOSUMDB="},
 		{name: "GONOSUMDB glob covers the module", goEnv: map[string]string{"GONOSUMDB": "example.com,github.com/*"}, wantWarn: "GONOSUMDB="},
-		{name: "GONOSUMCHECK covers the module", goEnv: map[string]string{"GONOSUMCHECK": "github.com"}, wantWarn: "GONOSUMCHECK="},
-		{name: "GOINSECURE covers the module", goEnv: map[string]string{"GOINSECURE": "github.com/oasdiff/oasdiff"}, wantWarn: "GOINSECURE="},
+		{name: "GOINSECURE alone keeps checksum verification", goEnv: map[string]string{"GOINSECURE": "github.com/oasdiff/oasdiff"}},
 		{name: "GOPRIVATE covers the module", goEnv: map[string]string{"GOPRIVATE": "github.com/oasdiff/*"}, wantWarn: "GOPRIVATE="},
 		{
 			name:  "GOPRIVATE is ignored when GONOSUMDB is set",
@@ -185,7 +320,7 @@ func TestEnsureGoToolWarnsWhenChecksumDatabaseIsBypassed(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			installer, logs := newTestToolInstaller(t, nil)
 			var calls []goInstallCall
-			installer.runGo = fakeGoInstall(t, installer.goos, true, &calls)
+			installer.runGo = fakeGoInstall(t, installer.goos, fakeInstallBinary, &calls)
 			installer.goEnv = func(context.Context, ...string) (map[string]string, error) {
 				return tt.goEnv, tt.envErr
 			}
@@ -241,6 +376,8 @@ func TestParseGoToolList(t *testing.T) {
 			want: []goToolRef{{pkg: "github.com/a/b", version: "v1.0.0"}},
 		},
 		{name: "conflicting versions", list: "github.com/a/b@v1.0.0 github.com/a/b@v1.1.0", wantErr: "listed at both"},
+		{name: "same binary name", list: "github.com/a/tool@v1.0.0 github.com/b/tool@v1.0.0", wantErr: "both install a binary named tool"},
+		{name: "same binary name across a major version", list: "github.com/a/tool/v2@v2.0.0,github.com/a/tool@v1.0.0", wantErr: "both install a binary named tool"},
 		{name: "missing version", list: "github.com/a/b", wantErr: "package@vX.Y.Z"},
 		{name: "missing package", list: "@v1.0.0", wantErr: "package@vX.Y.Z"},
 		{name: "latest", list: "github.com/a/b@latest", wantErr: "exact version"},
@@ -274,23 +411,70 @@ func TestParseGoToolList(t *testing.T) {
 func TestInstallGoToolRefsReturnsVersionedDirs(t *testing.T) {
 	installer, _ := newTestToolInstaller(t, nil)
 	var calls []goInstallCall
-	installer.runGo = fakeGoInstall(t, installer.goos, true, &calls)
+	installer.runGo = fakeGoInstall(t, installer.goos, fakeInstallBinary, &calls)
 
-	refs, err := parseGoToolList("github.com/BurntSushi/toml/cmd/tomlv@v1.4.0, github.com/a/tool/v2@v2.1.0")
+	refs, err := parseGoToolList("github.com/BurntSushi/toml/cmd/tomlv@v1.4.0, github.com/a/tool/v2@v2.1.0, github.com/c/gen@v1.0.0-RC1")
 	require.NoError(t, err)
 
 	dirs, err := installer.installGoToolRefs(t.Context(), refs)
 	require.NoError(t, err)
-	require.Len(t, dirs, 2)
+	require.Len(t, dirs, 3)
 	assert.Equal(t, filepath.Join(installer.cacheRoot, "gotools", "github.com", "!burnt!sushi", "toml", "cmd", "tomlv@v1.4.0"), dirs[0])
 	assert.Equal(t, filepath.Join(installer.cacheRoot, "gotools", "github.com", "a", "tool", "v2@v2.1.0"), dirs[1])
+	assert.Equal(t, filepath.Join(installer.cacheRoot, "gotools", "github.com", "c", "gen@v1.0.0-!r!c1"), dirs[2],
+		"versions are escaped so v1.0.0-RC1 and v1.0.0-rc1 cannot collide")
 	assert.FileExists(t, filepath.Join(dirs[1], "tool"), "a /v2 suffix is not the binary name")
-	assert.Len(t, calls, 2)
+	assert.Len(t, calls, 3)
 
 	again, err := installer.installGoToolRefs(t.Context(), refs)
 	require.NoError(t, err)
 	assert.Equal(t, dirs, again)
-	assert.Len(t, calls, 2, "installed tools are not installed again")
+	assert.Len(t, calls, 3, "installed tools are not installed again")
+}
+
+func TestParseGoBuildInfo(t *testing.T) {
+	out := "/cache/gotools/x/tomlv: go1.27.4\n" +
+		"\tpath\tgithub.com/BurntSushi/toml/cmd/tomlv\n" +
+		"\tmod\tgithub.com/BurntSushi/toml\tv1.4.0\th1:abc=\n" +
+		"\tdep\tgolang.org/x/text\tv0.1.0\th1:def=\n" +
+		"\tbuild\t-buildmode=exe\n"
+	mainPath, modPath, modVersion := parseGoBuildInfo(out)
+	assert.Equal(t, "github.com/BurntSushi/toml/cmd/tomlv", mainPath)
+	assert.Equal(t, "github.com/BurntSushi/toml", modPath)
+	assert.Equal(t, "v1.4.0", modVersion)
+
+	mainPath, modPath, modVersion = parseGoBuildInfo("not a go binary")
+	assert.Empty(t, mainPath+modPath+modVersion)
+}
+
+func TestCheckGoToolBuildRequiresPackageInsideModule(t *testing.T) {
+	installer, _ := newTestToolInstaller(t, nil)
+	installer.goBuildInfo = func(context.Context, string) (string, error) {
+		return "x: go1.27.4\n\tpath\tgithub.com/a/bcd\n\tmod\tgithub.com/a/b\tv1.0.0\th1:x=\n", nil
+	}
+	require.ErrorIs(t, installer.checkGoToolBuild(t.Context(), "x", "github.com/a/bcd", "v1.0.0"), errGoToolBuildMismatch,
+		"github.com/a/bcd is not a package of module github.com/a/b")
+
+	installer.goBuildInfo = func(context.Context, string) (string, error) {
+		return "x: go1.27.4\n\tpath\tgithub.com/a/b/cmd/c\n\tmod\tgithub.com/a/b\tv1.0.0\th1:x=\n", nil
+	}
+	require.NoError(t, installer.checkGoToolBuild(t.Context(), "x", "github.com/a/b/cmd/c", "v1.0.0"))
+}
+
+func TestReadGoBuildInfoReadsRealBinaries(t *testing.T) {
+	goBin, err := exec.LookPath(CmdGo)
+	if err != nil {
+		t.Skip("go is not on PATH")
+	}
+	out, err := readGoBuildInfo(t.Context(), goBin)
+	require.NoError(t, err)
+	mainPath, _, _ := parseGoBuildInfo(out)
+	assert.Equal(t, "cmd/go", mainPath)
+
+	notGo := filepath.Join(t.TempDir(), "not-go")
+	require.NoError(t, os.WriteFile(notGo, []byte("plain text"), 0o600))
+	_, err = readGoBuildInfo(t.Context(), notGo)
+	require.Error(t, err)
 }
 
 func TestInstallGoToolRefsStopsAtFirstFailure(t *testing.T) {

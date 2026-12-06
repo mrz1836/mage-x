@@ -31,6 +31,7 @@ var (
 	errGoPackagePath       = errors.New("invalid go package path")
 	errGoToolNotInstalled  = errors.New("go install did not produce the expected binary")
 	errGoToolNotRegularBin = errors.New("installed go tool path is not a regular file")
+	errGoToolBuildMismatch = errors.New("go tool binary does not match its pinned package and version")
 )
 
 var (
@@ -61,11 +62,14 @@ type goToolRef struct {
 // This function performs the following steps:
 // - Resolves the version from MAGE_X_<NAME>_VERSION, else spec.DefaultVersion;
 // it must be strict vMAJOR.MINOR.PATCH (no "latest")
-// - Returns <UserCacheDir>/magex/gotools/<escaped package>@<version>/<binary>
-// when it already exists
-// - Otherwise runs `go install <package>@<version>` with GOBIN set to that
-// directory (and GOWORK=off), after warning when GOSUMDB=off or
-// GONOSUMDB/GONOSUMCHECK/GOINSECURE patterns cover the package
+// - Reuses <UserCacheDir>/magex/gotools/<escaped package>@<escaped version>/<binary>
+// when `go version -m` reports that it was built from the package at that
+// version; any other file there is removed
+// - Otherwise runs `go install <package>@<version>` into a temporary GOBIN
+// beside that directory (with GOWORK=off and GOOS/GOARCH set to the host, so a
+// cross-compiling job still installs a runnable tool), checks the result the
+// same way, and renames it into place, after warning when GOSUMDB=off or
+// GONOSUMDB (or GOPRIVATE, its default) patterns cover the package
 //
 // Parameters:
 // - ctx: Cancels the install
@@ -80,8 +84,12 @@ type goToolRef struct {
 // which may download modules
 //
 // Notes:
-// - Integrity comes from the Go checksum database; this function never
-// disables it
+// - Integrity comes from the Go checksum database, which `go install` consults
+// for every module it downloads; this function never disables it
+// - A binary is only ever moved into the cache after a complete install, so a
+// killed `go install` cannot leave a partial binary to be reused. The build-info
+// check on reuse catches corrupted or mismatched cache restores; it is not a
+// signature and does not detect a binary forged to report the right build info.
 func EnsureGoTool(ctx context.Context, spec GoTool) (string, error) {
 	installer, err := newToolInstaller()
 	if err != nil {
@@ -132,8 +140,9 @@ func (in *toolInstaller) ensureGoTool(ctx context.Context, spec GoTool) (string,
 // - Creates directories under the user cache directory and runs the go command
 //
 // Notes:
-// - Listing the same package twice at different versions is an error, because
-// both binaries would have the same name on PATH
+// - Listing the same package twice at different versions, or two packages
+// whose binaries have the same name, is an error, because only one of them
+// could win on PATH
 func InstallGoToolList(ctx context.Context, list string) ([]string, error) {
 	refs, err := parseGoToolList(list)
 	if err != nil {
@@ -163,23 +172,25 @@ func (in *toolInstaller) installGoToolRefs(ctx context.Context, refs []goToolRef
 	return dirs, nil
 }
 
-// goToolDir returns the versioned GOBIN for pkg at version. The package path is
-// escaped like the module cache does (uppercase letters become "!" plus the
-// lowercase letter) so distinct paths never collide on case-insensitive file
-// systems, and "@" cannot occur in a package path, so no two entries share a
-// directory.
+// goToolDir returns the versioned GOBIN for pkg at version. The package path
+// and the version are escaped like the module cache does (uppercase letters
+// become "!" plus the lowercase letter) so distinct entries never collide on
+// case-insensitive file systems, and "@" cannot occur in a package path, so no
+// two entries share a directory.
 func (in *toolInstaller) goToolDir(pkg, version string) string {
-	return filepath.Join(in.cacheRoot, goToolsDir, filepath.FromSlash(escapeGoPath(pkg))+"@"+version)
+	return filepath.Join(in.cacheRoot, goToolsDir, filepath.FromSlash(escapeGoPath(pkg))+"@"+escapeGoPath(version))
 }
 
-// installGoPackage runs `go install pkg@version` into dir unless binPath exists.
-func (in *toolInstaller) installGoPackage(ctx context.Context, pkg, version, dir, binPath string) error {
-	installed, err := regularFileExists(binPath)
-	if err != nil {
+// installGoPackage makes binPath, in dir, hold pkg@version built by go install.
+//
+// A binary already at binPath is reused only when its build info names pkg at
+// version. Otherwise go install runs into a temporary GOBIN beside dir, the
+// result is checked the same way, and it is renamed into place, so binPath
+// only ever holds a complete binary.
+func (in *toolInstaller) installGoPackage(ctx context.Context, pkg, version, dir, binPath string) (err error) {
+	reuse, err := in.reusableGoTool(ctx, pkg, version, binPath)
+	if err != nil || reuse {
 		return err
-	}
-	if installed {
-		return nil
 	}
 	if err = ctx.Err(); err != nil {
 		return fmt.Errorf("go install %s@%s: %w", pkg, version, err)
@@ -187,34 +198,118 @@ func (in *toolInstaller) installGoPackage(ctx context.Context, pkg, version, dir
 
 	in.warnIfChecksumDBBypassed(ctx, pkg)
 
-	if err = os.MkdirAll(dir, fileops.PermDir); err != nil {
-		return fmt.Errorf("create %s: %w", dir, err)
+	parent := filepath.Dir(dir)
+	if err = os.MkdirAll(parent, fileops.PermDir); err != nil {
+		return fmt.Errorf("create %s: %w", parent, err)
 	}
+	stagingPrefix := "." + filepath.Base(dir) + ".install-"
+	in.removeStaleTemps(parent, stagingPrefix)
+	staging, err := os.MkdirTemp(parent, stagingPrefix+"*")
+	if err != nil {
+		return fmt.Errorf("create staging GOBIN in %s: %w", parent, err)
+	}
+	defer func() {
+		if removeErr := os.RemoveAll(staging); removeErr != nil {
+			err = errors.Join(err, fmt.Errorf("remove %s: %w", staging, removeErr))
+		}
+	}()
+
 	in.infof("Installing %s@%s", pkg, version)
-	// GOWORK=off keeps a go.work file in the caller's tree out of the install.
-	env := []string{EnvGOBIN + "=" + dir, "GOWORK=off"}
-	if err = in.runGo(ctx, dir, env, CmdGoInstall, pkg+"@"+version); err != nil {
+	// GOWORK=off keeps a go.work file in the caller's tree out of the install,
+	// and the host GOOS/GOARCH keep a cross-compiling job's settings from
+	// producing a binary this machine cannot run (go install also refuses to
+	// cross-compile into GOBIN).
+	env := []string{EnvGOBIN + "=" + staging, "GOWORK=off", EnvGOOS + "=" + in.goos, EnvGOARCH + "=" + in.goarch}
+	if err = in.runGo(ctx, staging, env, CmdGoInstall, pkg+"@"+version); err != nil {
 		return fmt.Errorf("go install %s@%s: %w", pkg, version, err)
 	}
 
-	installed, err = regularFileExists(binPath)
+	built := filepath.Join(staging, filepath.Base(binPath))
+	installed, err := regularFileExists(built)
 	if err != nil {
 		return err
 	}
 	if !installed {
-		return fmt.Errorf("%w: %s", errGoToolNotInstalled, binPath)
+		return fmt.Errorf("%w: %s", errGoToolNotInstalled, built)
+	}
+	if err = in.checkGoToolBuild(ctx, built, pkg, version); err != nil {
+		return err
+	}
+
+	if err = os.MkdirAll(dir, fileops.PermDir); err != nil {
+		return fmt.Errorf("create %s: %w", dir, err)
+	}
+	if err = os.Rename(built, binPath); err != nil {
+		return fmt.Errorf("move %s into place: %w", binPath, err)
 	}
 	return nil
 }
 
-// warnIfChecksumDBBypassed warns when the go environment exempts pkg from the
-// Go checksum database, which is what makes a go-installed tool trustworthy.
-func (in *toolInstaller) warnIfChecksumDBBypassed(ctx context.Context, pkg string) {
-	// Patterns in these variables exempt a module from checksum database
-	// verification or from secure transport.
-	bypassVars := []string{"GONOSUMDB", "GONOSUMCHECK", "GOINSECURE"}
+// reusableGoTool reports whether binPath is a regular file whose build info
+// names pkg at version. Anything else at binPath is removed with a warning so
+// it is reinstalled.
+func (in *toolInstaller) reusableGoTool(ctx context.Context, pkg, version, binPath string) (bool, error) {
+	info, err := os.Lstat(binPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("stat %s: %w", binPath, err)
+	}
 
-	values, err := in.goEnv(ctx, append([]string{"GOSUMDB", "GOPRIVATE"}, bypassVars...)...)
+	if !info.Mode().IsRegular() {
+		err = fmt.Errorf("%w: %s", errGoToolNotRegularBin, binPath)
+	} else {
+		err = in.checkGoToolBuild(ctx, binPath, pkg, version)
+	}
+	if err == nil {
+		return true, nil
+	}
+
+	in.warnf("Reinstalling %s@%s: %v", pkg, version, err)
+	if removeErr := os.RemoveAll(binPath); removeErr != nil {
+		return false, fmt.Errorf("remove %s: %w", binPath, removeErr)
+	}
+	return false, nil
+}
+
+// checkGoToolBuild returns an error wrapping errGoToolBuildMismatch unless
+// `go version -m bin` reports pkg as the main package and version as the
+// version of its module.
+func (in *toolInstaller) checkGoToolBuild(ctx context.Context, bin, pkg, version string) error {
+	out, err := in.goBuildInfo(ctx, bin)
+	if err != nil {
+		return fmt.Errorf("%w: read build info of %s: %w", errGoToolBuildMismatch, bin, err)
+	}
+	mainPath, modPath, modVersion := parseGoBuildInfo(out)
+	if mainPath != pkg || modVersion != version || (pkg != modPath && !strings.HasPrefix(pkg, modPath+"/")) {
+		return fmt.Errorf("%w: %s reports %s in %s@%s, want %s@%s",
+			errGoToolBuildMismatch, bin, mainPath, modPath, modVersion, pkg, version)
+	}
+	return nil
+}
+
+// parseGoBuildInfo extracts the main package path and the main module's path
+// and version from `go version -m` output.
+func parseGoBuildInfo(out string) (mainPath, modPath, modVersion string) {
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		switch {
+		case len(fields) >= 2 && fields[0] == "path":
+			mainPath = fields[1]
+		case len(fields) >= 3 && fields[0] == "mod":
+			modPath, modVersion = fields[1], fields[2]
+		}
+	}
+	return mainPath, modPath, modVersion
+}
+
+// warnIfChecksumDBBypassed warns when the go environment exempts pkg from the
+// Go checksum database, which is what makes a go-installed tool trustworthy:
+// GOSUMDB=off, or a GONOSUMDB pattern (GOPRIVATE when GONOSUMDB is unset) that
+// covers the package.
+func (in *toolInstaller) warnIfChecksumDBBypassed(ctx context.Context, pkg string) {
+	values, err := in.goEnv(ctx, "GOSUMDB", "GONOSUMDB", "GOPRIVATE")
 	if err != nil {
 		in.warnf("Could not read the go environment to confirm checksum database use for %s: %v", pkg, err)
 		return
@@ -223,19 +318,18 @@ func (in *toolInstaller) warnIfChecksumDBBypassed(ctx context.Context, pkg strin
 	if strings.EqualFold(strings.TrimSpace(values["GOSUMDB"]), "off") {
 		in.warnf("GOSUMDB=off: %s will not be verified against the Go checksum database", pkg)
 	}
-	for _, name := range bypassVars {
-		if matchGoPrefixPatterns(values[name], pkg) {
-			in.warnf("%s=%q covers %s: it will not be verified against the Go checksum database", name, values[name], pkg)
-		}
+	name := "GONOSUMDB"
+	if strings.TrimSpace(values[name]) == "" {
+		name = "GOPRIVATE"
 	}
-	// GONOSUMDB defaults to GOPRIVATE when it is not set itself.
-	if strings.TrimSpace(values["GONOSUMDB"]) == "" && matchGoPrefixPatterns(values["GOPRIVATE"], pkg) {
-		in.warnf("GOPRIVATE=%q covers %s: it will not be verified against the Go checksum database", values["GOPRIVATE"], pkg)
+	if matchGoPrefixPatterns(values[name], pkg) {
+		in.warnf("%s=%q covers %s: it will not be verified against the Go checksum database", name, values[name], pkg)
 	}
 }
 
 // parseGoToolList parses a comma and/or whitespace separated list of
-// package@version entries, dropping exact duplicates.
+// package@version entries, dropping exact duplicates. Two packages whose
+// binaries have the same name are an error.
 func parseGoToolList(list string) ([]goToolRef, error) {
 	fields := strings.FieldsFunc(list, func(r rune) bool {
 		return r == ',' || unicode.IsSpace(r)
@@ -243,6 +337,7 @@ func parseGoToolList(list string) ([]goToolRef, error) {
 
 	refs := make([]goToolRef, 0, len(fields))
 	seen := make(map[string]string, len(fields))
+	binaries := make(map[string]string, len(fields))
 	for _, field := range fields {
 		at := strings.LastIndex(field, "@")
 		if at <= 0 {
@@ -262,7 +357,12 @@ func parseGoToolList(list string) ([]goToolRef, error) {
 			}
 			continue
 		}
+		binary := goBinaryName(pkg)
+		if other, ok := binaries[binary]; ok {
+			return nil, fmt.Errorf("%w: %s and %s both install a binary named %s", errGoToolListInvalid, other, pkg, binary)
+		}
 		seen[pkg] = version
+		binaries[binary] = pkg
 		refs = append(refs, goToolRef{pkg: pkg, version: version})
 	}
 	return refs, nil
@@ -382,6 +482,13 @@ func runGoCommand(ctx context.Context, dir string, env []string, args ...string)
 	executor := exec.NewValidatingExecutor(exec.NewBase(exec.WithWorkingDir(dir), exec.WithEnv(env)))
 	err := executor.ExecuteStreaming(ctx, os.Stdout, os.Stderr, CmdGo, args...)
 	return wrapTimeoutError(err, ctx, CommandContext{Name: CmdGo, Dir: dir, Timeout: goToolInstallTimeout})
+}
+
+// readGoBuildInfo returns `go version -m bin`: the module and package build
+// information the go command embedded in a binary. It reads the file without
+// running it.
+func readGoBuildInfo(ctx context.Context, bin string) (string, error) {
+	return captureCommand(ctx, CmdGo, "version", "-m", bin)
 }
 
 // readGoEnv returns the effective values of the named go environment

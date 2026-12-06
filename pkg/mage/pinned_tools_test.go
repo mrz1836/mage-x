@@ -104,8 +104,10 @@ func newTestToolInstaller(t *testing.T, env map[string]string) (*toolInstaller, 
 		goEnv: func(context.Context, ...string) (map[string]string, error) {
 			return map[string]string{"GOSUMDB": "sum.golang.org"}, nil
 		},
-		infof: func(format string, args ...any) { logs = append(logs, "info: "+fmt.Sprintf(format, args...)) },
-		warnf: func(format string, args ...any) { logs = append(logs, "warn: "+fmt.Sprintf(format, args...)) },
+		goBuildInfo: fakeGoBuildInfo,
+		now:         time.Now,
+		infof:       func(format string, args ...any) { logs = append(logs, "info: "+fmt.Sprintf(format, args...)) },
+		warnf:       func(format string, args ...any) { logs = append(logs, "warn: "+fmt.Sprintf(format, args...)) },
 	}
 	return installer, &logs
 }
@@ -459,13 +461,102 @@ func TestEnsurePinnedBinaryRestoresExecutableBit(t *testing.T) {
 	assert.Equal(t, 1, srv.count("/releases/v1.2.3/toolx-linux-x64"))
 }
 
-func TestEnsurePinnedBinaryRejectsDirectoryInCache(t *testing.T) {
-	spec := testPinnedSpec("https://example.com", []byte("x"))
+func TestEnsurePinnedBinaryReplacesNonRegularCacheEntries(t *testing.T) {
+	content := []byte("tool")
+	srv := newAssetServer(t)
+	srv.set("/releases/v1.2.3/toolx-linux-x64", content)
+	spec := testPinnedSpec(srv.server.URL, content)
+
+	setups := map[string]func(t *testing.T, binPath string){
+		"a directory": func(t *testing.T, binPath string) {
+			require.NoError(t, os.MkdirAll(filepath.Join(binPath, "nested"), 0o750))
+		},
+		"a symlink": func(t *testing.T, binPath string) {
+			if runtime.GOOS == OSWindows {
+				t.Skip("symlinks need extra privileges on Windows")
+			}
+			target := filepath.Join(t.TempDir(), "elsewhere")
+			require.NoError(t, os.WriteFile(target, content, 0o600))
+			require.NoError(t, os.MkdirAll(filepath.Dir(binPath), 0o750))
+			require.NoError(t, os.Symlink(target, binPath))
+		},
+	}
+	for name, setup := range setups {
+		t.Run(name, func(t *testing.T) {
+			installer, logs := newTestToolInstaller(t, nil)
+			installer.httpClient = srv.server.Client()
+			binPath := filepath.Join(installer.cacheRoot, "tools", "toolx", "v1.2.3", "toolx")
+			setup(t, binPath)
+
+			got, err := installer.ensurePinnedBinary(t.Context(), spec)
+			require.NoError(t, err)
+			assert.Equal(t, binPath, got)
+			info, err := os.Lstat(binPath)
+			require.NoError(t, err)
+			assert.True(t, info.Mode().IsRegular(), "the entry is replaced by a downloaded file")
+			assert.Contains(t, strings.Join(*logs, "\n"), "is not a regular file")
+		})
+	}
+}
+
+func TestEnsurePinnedBinaryRemovesStaleTempFiles(t *testing.T) {
+	content := []byte("tool")
+	srv := newAssetServer(t)
+	srv.set("/releases/v1.2.3/toolx-linux-x64", content)
+	spec := testPinnedSpec(srv.server.URL, content)
+
 	installer, _ := newTestToolInstaller(t, nil)
-	require.NoError(t, os.MkdirAll(filepath.Join(installer.cacheRoot, "tools", "toolx", "v1.2.3", "toolx"), 0o750))
+	installer.httpClient = srv.server.Client()
+	dir := filepath.Join(installer.cacheRoot, "tools", "toolx", "v1.2.3")
+	require.NoError(t, os.MkdirAll(dir, 0o750))
+	stale := filepath.Join(dir, ".toolx.download-111")
+	recent := filepath.Join(dir, ".toolx.download-222")
+	unrelated := filepath.Join(dir, "notes.txt")
+	for _, file := range []string{stale, recent, unrelated} {
+		require.NoError(t, os.WriteFile(file, []byte("partial"), 0o600))
+	}
+	old := time.Now().Add(-2 * time.Hour)
+	require.NoError(t, os.Chtimes(stale, old, old))
 
 	_, err := installer.ensurePinnedBinary(t.Context(), spec)
-	require.ErrorIs(t, err, errToolNotRegularFile)
+	require.NoError(t, err)
+	assert.NoFileExists(t, stale, "a leftover from an interrupted download is removed")
+	assert.FileExists(t, recent, "a recent temp file may belong to a concurrent download")
+	assert.FileExists(t, unrelated)
+}
+
+func TestEnsurePinnedBinaryRejectsInsecureRedirect(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://127.0.0.1:1/asset", http.StatusFound)
+	}))
+	t.Cleanup(server.Close)
+	spec := testPinnedSpec(server.URL, []byte("tool"))
+
+	client := server.Client()
+	client.CheckRedirect = rejectInsecureRedirect
+	installer, _ := newTestToolInstaller(t, nil)
+	installer.httpClient = client
+
+	_, err := installer.ensurePinnedBinary(t.Context(), spec)
+	require.ErrorIs(t, err, errToolURLInsecure)
+}
+
+func TestRejectInsecureRedirect(t *testing.T) {
+	request := func(rawURL string) *http.Request {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, rawURL, nil)
+		require.NoError(t, err)
+		return req
+	}
+	via := []*http.Request{request("https://github.com/a")}
+
+	require.NoError(t, rejectInsecureRedirect(request("https://objects.example.com/a"), via))
+	require.ErrorIs(t, rejectInsecureRedirect(request("http://objects.example.com/a"), via), errToolURLInsecure)
+
+	many := make([]*http.Request, maxToolRedirects)
+	for i := range many {
+		many[i] = request("https://github.com/a")
+	}
+	require.ErrorIs(t, rejectInsecureRedirect(request("https://objects.example.com/a"), many), errToolTooManyRedirects)
 }
 
 func TestEnsurePinnedBinaryHonorsCanceledContext(t *testing.T) {
@@ -542,6 +633,7 @@ func TestNewToolDownloadClientHasNoWholeRequestTimeout(t *testing.T) {
 	require.True(t, ok)
 	assert.NotNil(t, transport.Proxy, "proxy settings are honored")
 	assert.NotSame(t, http.DefaultTransport, transport, "the shared default transport is not modified")
+	assert.NotNil(t, client.CheckRedirect, "redirects must stay on https")
 }
 
 func TestToolEnvName(t *testing.T) {

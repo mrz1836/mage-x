@@ -56,6 +56,13 @@ const (
 
 	// windowsExecutableSuffix is appended to binary names on Windows.
 	windowsExecutableSuffix = ".exe"
+
+	// maxToolRedirects matches the http.Client default redirect limit.
+	maxToolRedirects = 10
+
+	// staleTempAge is how old a leftover temporary download or install must be
+	// before it is removed; younger ones may belong to a concurrent run.
+	staleTempAge = time.Hour
 )
 
 // ErrUnsupportedToolPlatform is returned when a pinned tool publishes no release
@@ -70,8 +77,8 @@ var (
 	errToolPinMissing       = errors.New("no sha256 pin for tool version")
 	errToolChecksumInvalid  = errors.New("invalid sha256 pin")
 	errToolURLInsecure      = errors.New("tool download URL must use https")
+	errToolTooManyRedirects = errors.New("too many redirects downloading tool")
 	errToolChecksumMismatch = errors.New("tool binary does not match its sha256 pin")
-	errToolNotRegularFile   = errors.New("cached tool path is not a regular file")
 )
 
 var (
@@ -313,6 +320,12 @@ type toolInstaller struct {
 	// goEnv returns the effective values of the named go environment variables.
 	goEnv func(ctx context.Context, names ...string) (map[string]string, error)
 
+	// goBuildInfo returns `go version -m` output for a binary.
+	goBuildInfo func(ctx context.Context, bin string) (string, error)
+
+	// now returns the current time; stale temporary files are judged by it.
+	now func() time.Time
+
 	infof func(format string, args ...any)
 	warnf func(format string, args ...any)
 }
@@ -330,17 +343,19 @@ func newToolInstaller() (*toolInstaller, error) {
 
 	defaults := utils.DefaultDownloadConfig()
 	return &toolInstaller{
-		cacheRoot:  root,
-		goos:       runtime.GOOS,
-		goarch:     runtime.GOARCH,
-		getenv:     os.Getenv,
-		httpClient: newToolDownloadClient(),
-		retries:    defaults.MaxRetries,
-		retryDelay: defaults.InitialDelay,
-		runGo:      runGoCommand,
-		goEnv:      readGoEnv,
-		infof:      utils.Info,
-		warnf:      utils.Warn,
+		cacheRoot:   root,
+		goos:        runtime.GOOS,
+		goarch:      runtime.GOARCH,
+		getenv:      os.Getenv,
+		httpClient:  newToolDownloadClient(),
+		retries:     defaults.MaxRetries,
+		retryDelay:  defaults.InitialDelay,
+		runGo:       runGoCommand,
+		goEnv:       readGoEnv,
+		goBuildInfo: readGoBuildInfo,
+		now:         time.Now,
+		infof:       utils.Info,
+		warnf:       utils.Warn,
 	}, nil
 }
 
@@ -348,13 +363,51 @@ func newToolInstaller() (*toolInstaller, error) {
 // the shared utils client it has no whole-request timeout, which a multi-megabyte
 // binary on a slow link can exceed; each attempt is bounded by
 // pinnedDownloadTimeout through its context instead. The transport is a clone
-// of http.DefaultTransport, so proxy settings and connect/TLS timeouts apply.
+// of http.DefaultTransport, so proxy settings and connect/TLS timeouts apply,
+// and redirects must stay on https.
 func newToolDownloadClient() *http.Client {
-	transport, ok := http.DefaultTransport.(*http.Transport)
-	if !ok {
-		return &http.Client{}
+	client := &http.Client{CheckRedirect: rejectInsecureRedirect}
+	if transport, ok := http.DefaultTransport.(*http.Transport); ok {
+		client.Transport = transport.Clone()
 	}
-	return &http.Client{Transport: transport.Clone()}
+	return client
+}
+
+// rejectInsecureRedirect is an http.Client CheckRedirect that refuses
+// redirects to anything but https and stops after maxToolRedirects, like the
+// default policy.
+func rejectInsecureRedirect(req *http.Request, via []*http.Request) error {
+	if req.URL.Scheme != "https" {
+		return fmt.Errorf("%w: redirect to %s", errToolURLInsecure, req.URL.Redacted())
+	}
+	if len(via) >= maxToolRedirects {
+		return fmt.Errorf("%w: stopped after %d redirects", errToolTooManyRedirects, maxToolRedirects)
+	}
+	return nil
+}
+
+// removeStaleTemps removes entries of dir whose names start with prefix and
+// that were last modified more than staleTempAge ago: temporary files and
+// directories left by an interrupted download or install. Recent ones may
+// belong to a concurrent run and are kept. Failures only warn.
+func (in *toolInstaller) removeStaleTemps(dir, prefix string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), prefix) {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || in.now().Sub(info.ModTime()) < staleTempAge {
+			continue
+		}
+		stale := filepath.Join(dir, entry.Name())
+		if err := os.RemoveAll(stale); err != nil {
+			in.warnf("Could not remove stale temporary file %s: %v", stale, err)
+		}
+	}
 }
 
 // EnsurePinnedBinary returns the absolute path of a verified copy of the
@@ -464,7 +517,8 @@ func (in *toolInstaller) pinnedSHA256(spec PinnedBinary, version string, asset P
 }
 
 // verifyCachedBinary reports whether binPath holds a binary matching sum. A
-// file that does not match is removed so the caller downloads it again.
+// file that does not match, or a symlink or directory in its place, is removed
+// so the caller downloads it again.
 func (in *toolInstaller) verifyCachedBinary(binPath, sum string) (bool, error) {
 	info, err := os.Lstat(binPath)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -474,7 +528,11 @@ func (in *toolInstaller) verifyCachedBinary(binPath, sum string) (bool, error) {
 		return false, fmt.Errorf("stat %s: %w", binPath, err)
 	}
 	if !info.Mode().IsRegular() {
-		return false, fmt.Errorf("%w: %s", errToolNotRegularFile, binPath)
+		in.warnf("Cached %s is not a regular file; downloading it again", binPath)
+		if err = os.RemoveAll(binPath); err != nil {
+			return false, fmt.Errorf("remove %s: %w", binPath, err)
+		}
+		return false, nil
 	}
 
 	err = verifyFileSHA256(binPath, sum)
@@ -509,7 +567,9 @@ func (in *toolInstaller) downloadVerified(ctx context.Context, rawURL, dest, sum
 		return fmt.Errorf("create %s: %w", dir, err)
 	}
 
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(dest)+".download-*")
+	tempPrefix := "." + filepath.Base(dest) + ".download-"
+	in.removeStaleTemps(dir, tempPrefix)
+	tmp, err := os.CreateTemp(dir, tempPrefix+"*")
 	if err != nil {
 		return fmt.Errorf("create temp file in %s: %w", dir, err)
 	}

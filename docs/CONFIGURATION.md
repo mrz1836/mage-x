@@ -548,8 +548,8 @@ export MAGE_X_BASE_REF="origin/main"                # comparison base for change
 > Versions must be exact `vMAJOR.MINOR.PATCH` values; `latest`, ranges, and versions
 > without the leading `v` are rejected.
 >
-> - **Prebuilt binaries** (`squawk`) are downloaded over HTTPS only and accepted only
->   when their sha256 matches the pin. magex ships pins for the default version on
+> - **Prebuilt binaries** (`squawk`) are downloaded over HTTPS only (redirects included)
+>   and accepted only when their sha256 matches the pin. magex ships pins for the default version on
 >   `linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, and `windows/amd64`.
 >   To use another version, set `MAGE_X_SQUAWK_VERSION` together with
 >   `MAGE_X_SQUAWK_SHA256_<OS>_<ARCH>` for every platform you run on, for example
@@ -559,17 +559,26 @@ export MAGE_X_BASE_REF="origin/main"                # comparison base for change
 >   also replaces the shipped pin when the version is the default.
 > - **Go tools** (`oasdiff`, `vacuum`) are installed with `go install <module>@<version>`,
 >   so their integrity comes from the Go checksum database. magex never disables it,
->   and it warns when `GOSUMDB=off` or when `GONOSUMDB`, `GOPRIVATE`, `GONOSUMCHECK`, or
->   `GOINSECURE` patterns cover the tool's module.
+>   and it warns when `GOSUMDB=off` or when a `GONOSUMDB` pattern (or `GOPRIVATE`, its
+>   default) covers the tool's module. Each install runs into a temporary directory with
+>   `GOOS`/`GOARCH` set to the machine running magex, so a job that cross-compiles still
+>   gets a tool it can run, and the binary is moved into the cache only after
+>   `go version -m` confirms it was built from the pinned package and version. A cached
+>   Go tool is checked the same way before each use and reinstalled if it does not
+>   match (for example a corrupted cache restore). That check reads build information
+>   embedded in the binary; it is not a signature.
 > - **Cache.** Each version is installed once under `<user cache dir>/magex/`:
 >   `tools/<name>/<version>/<binary>` for prebuilt binaries and
->   `gotools/<module path>@<version>/<binary>` for Go tools. The user cache dir is
+>   `gotools/<module path>@<version>/<binary>` for Go tools (with uppercase letters
+>   written as `!` plus the lowercase letter, as in the Go module cache). The user cache dir is
 >   `$XDG_CACHE_HOME` or `~/.cache` on Linux, `~/Library/Caches` on macOS, and
 >   `%LocalAppData%` on Windows, so a GitHub Actions workflow on Linux can keep tools
 >   between runs by caching `~/.cache/magex` with `actions/cache`. A cached prebuilt
 >   binary is re-verified against its sha256 every time it is used: a copy that does not
->   match (for example a corrupted or tampered cache restore) is deleted and downloaded
->   once more, and the run fails if the new download does not match either.
+>   match (for example a corrupted or tampered cache restore), or a symlink or directory
+>   in its place, is deleted and downloaded once more, and the run fails if the new
+>   download does not match either. Temporary files left by an interrupted download or
+>   install are removed after an hour.
 
 > **`MAGE_X_BASE_REF`** sets the commit that change-based checks compare `HEAD`
 > against. It accepts any branch, tag, or commit; when it shares history with `HEAD`,
