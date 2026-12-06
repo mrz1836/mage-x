@@ -629,6 +629,57 @@ export MAGE_X_BASE_REF="origin/main"                # comparison base for change
 > characters other than tab. Error messages name the command but never repeat its
 > arguments, which may contain expanded secrets.
 
+### Code Generation Variables
+```bash
+export MAGE_X_GENERATE_COMMAND="magex generate"   # command generate:check runs, without a shell (default: magex generate)
+export MAGE_X_GENERATE_TOOLS=""                   # exact module@vX.Y.Z generators to install first (default: none)
+export MAGE_X_GENERATE_DIFF_LINES="200"           # diff lines generate:check prints on drift (default 200; 0 prints none)
+export MAGE_X_GENERATE_TIMEOUT="10m"              # limit for the generation command (default 10m; 0 means no limit)
+```
+
+> **`magex generate`** runs `go generate ./...` in every Go module of the repository, so
+> nested modules are covered too (`./...` stops at a nested `go.mod`, and `vendor`
+> directories are skipped). It passes the build tags from `build.tags` or
+> `MAGE_X_BUILD_TAGS`, skips modules listed in `test.exclude_modules` or
+> `MAGE_X_TEST_EXCLUDE_MODULES` as `test` and `lint` do, and adds `-v`, which lists every
+> file processed, only in verbose mode (`magex -v`, `MAGE_X_VERBOSE`, or `build.verbose`).
+> `magex generate:all` does the same.
+
+> **`magex generate:check`** verifies that committed generated code is up to date:
+>
+> 1. It refuses to start unless the working tree is clean (`git status --porcelain
+>    --untracked-files=all` prints nothing) and lists the files to commit or stash.
+> 2. It runs `MAGE_X_GENERATE_COMMAND` directly, without a shell, under
+>    `MAGE_X_GENERATE_TIMEOUT`. The value is split into arguments (quotes group them),
+>    and shell syntax such as `&&`, `|`, `;`, `>`, or `$(...)` is rejected. A command
+>    starting with `magex` runs the magex binary performing the check, so the same
+>    version generates and checks, and that magex resolves `generate` exactly as when you
+>    run `magex generate` yourself.
+> 3. Any file the command modified, added (untracked), or deleted fails the check. Each
+>    gets an error annotation titled `generated code drift`, followed by `git diff --stat`
+>    and the diff, capped at `MAGE_X_GENERATE_DIFF_LINES` lines with a count of the lines
+>    left out. In GitHub Actions the file list and the capped diff also go to the step
+>    summary, and a passing run adds a one-line summary. A failing run exits non-zero
+>    and ends with ``run `magex generate` and commit the result``, with your command in
+>    place of `magex generate` when `MAGE_X_GENERATE_COMMAND` is set.
+>
+> The regenerated files are left in place, so after a local failure the fix is ready to
+> review and commit. The git index is never changed: untracked files appear in the diff
+> through a temporary copy of it. Invalid settings fail before anything runs, naming the
+> variable.
+
+> **Generator tools.** Prefer `tool` directives in `go.mod` (Go 1.24 and later) for the
+> generators your `//go:generate` lines run: `go get -tool golang.org/x/tools/cmd/stringer@v0.30.0`,
+> then `//go:generate go tool stringer -type=Kind`. The version is pinned in `go.mod`,
+> verified by `go.sum`, and identical for every developer and CI run, with no magex
+> setting involved. When that is not an option, list the generators in
+> `MAGE_X_GENERATE_TOOLS`, separated by commas or spaces. Each entry must pin an exact
+> version, `module/path/cmd/tool@vX.Y.Z`; `latest`, branch names, and ranges are
+> rejected. magex installs each with `go install` into its own versioned directory under
+> the user cache dir (see **Pinned tools** above) and puts those directories first on
+> `PATH` for the generation command only, so the magex process and later steps are not
+> affected.
+
 ### Legacy Environment Variables
 
 For backward compatibility, these variables are also supported:

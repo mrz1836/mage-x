@@ -16,7 +16,10 @@ import (
 
 // Static errors for err113 compliance
 var (
-	ErrProtocNotFound          = errors.New("protoc not found. Please install protocol buffer compiler")
+	ErrProtocNotFound = errors.New("protoc not found. Please install protocol buffer compiler")
+
+	// ErrGeneratedFilesNeedRegen is returned by Generate.Check when running the
+	// generation command changes, adds, or deletes files.
 	ErrGeneratedFilesNeedRegen = errors.New("generated files need to be regenerated")
 )
 
@@ -261,50 +264,6 @@ func (Generate) Clean() error {
 	return nil
 }
 
-// Check verifies generated files are up to date
-func (Generate) Check() error {
-	utils.Header("Checking Generated Files")
-
-	// Create a temporary directory for comparison
-	tempDir, err := os.MkdirTemp("", "generate-check-*")
-	if err != nil {
-		return fmt.Errorf("failed to create temp directory: %w", err)
-	}
-	defer func() {
-		if removeErr := os.RemoveAll(tempDir); removeErr != nil {
-			utils.Warn("Failed to remove temp directory: %v", removeErr)
-		}
-	}()
-
-	// Copy current generated files
-	utils.Info("Backing up current generated files...")
-	backupGeneratedFiles()
-
-	// Run generation
-	utils.Info("Running code generation...")
-	if genErr := (Generate{}).All(); genErr != nil {
-		return fmt.Errorf("generation failed: %w", genErr)
-	}
-
-	// Compare files
-	utils.Info("Comparing generated files...")
-	different, err := compareGeneratedFiles(tempDir)
-	if err != nil {
-		return fmt.Errorf("failed to compare files: %w", err)
-	}
-
-	if len(different) > 0 {
-		utils.Error("Generated files are out of date:")
-		for _, file := range different {
-			fmt.Printf("  - %s\n", file)
-		}
-		return ErrGeneratedFilesNeedRegen
-	}
-
-	utils.Success("All generated files are up to date")
-	return nil
-}
-
 // Helper types and functions
 
 // Interface represents a Go interface for code generation
@@ -411,31 +370,6 @@ func checkForGRPCService() bool {
 	}
 
 	return false
-}
-
-// backupGeneratedFiles backs up generated files for comparison
-func backupGeneratedFiles() {
-	patterns := []string{"*.pb.go", "*_gen.go", "*_generated.go"}
-
-	for _, pattern := range patterns {
-		_, err := filepath.Glob(pattern)
-		if err != nil {
-			continue
-		}
-
-		// Copy files matching pattern to temp directory preserving directory structure
-		// Implementation pending
-	}
-}
-
-// compareGeneratedFiles compares generated files with backup
-func compareGeneratedFiles(_ string) ([]string, error) {
-	var different []string
-
-	// Implementation would compare files in tempDir with current files
-	// and return list of files that are different
-
-	return different, nil
 }
 
 // Additional methods for Generate namespace required by tests

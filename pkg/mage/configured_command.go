@@ -528,8 +528,14 @@ func captureCommand(ctx context.Context, name string, args ...string) (string, e
 // captureCommandEnv is captureCommand with env appended to the inherited
 // environment.
 func captureCommandEnv(ctx context.Context, env []string, name string, args ...string) (string, error) {
+	return captureCommandIn(ctx, "", env, name, args...)
+}
+
+// captureCommandIn is captureCommandEnv run in dir (the current directory when
+// empty).
+func captureCommandIn(ctx context.Context, dir string, env []string, name string, args ...string) (string, error) {
 	var stdout, stderr bytes.Buffer
-	executor := exec.NewValidatingExecutor(exec.NewBase(exec.WithEnv(env)))
+	executor := exec.NewValidatingExecutor(exec.NewBase(exec.WithWorkingDir(dir), exec.WithEnv(env)))
 	if err := executor.ExecuteStreaming(ctx, &stdout, &stderr, name, args...); err != nil {
 		if msg := strings.TrimSpace(stderr.String()); msg != "" {
 			return "", fmt.Errorf("%w: %s", err, msg)

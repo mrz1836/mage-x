@@ -427,43 +427,6 @@ message User {
 	})
 }
 
-// TestBackupGeneratedFilesUnit tests backupGeneratedFiles function
-func TestBackupGeneratedFilesUnit(t *testing.T) {
-	t.Run("runs without error", func(t *testing.T) {
-		tempDir := t.TempDir()
-		originalWd, err := os.Getwd()
-		require.NoError(t, err)
-		require.NoError(t, os.Chdir(tempDir))
-		defer func() {
-			require.NoError(t, os.Chdir(originalWd))
-		}()
-
-		// Function doesn't return error, just verify it doesn't panic
-		assert.NotPanics(t, func() {
-			backupGeneratedFiles()
-		})
-	})
-}
-
-// TestCompareGeneratedFilesUnit tests compareGeneratedFiles function
-func TestCompareGeneratedFilesUnit(t *testing.T) {
-	t.Run("returns empty for non-existent temp dir", func(t *testing.T) {
-		different, err := compareGeneratedFiles("/nonexistent/path")
-
-		require.NoError(t, err)
-		assert.Empty(t, different)
-	})
-
-	t.Run("handles empty directory", func(t *testing.T) {
-		tempDir := t.TempDir()
-
-		different, err := compareGeneratedFiles(tempDir)
-
-		require.NoError(t, err)
-		assert.Empty(t, different)
-	})
-}
-
 // TestGenerateCodeUnit tests Generate.Code
 func TestGenerateCodeUnit(t *testing.T) {
 	t.Run("runs go generate", func(t *testing.T) {
@@ -652,32 +615,5 @@ func TestGenerateProtoUnit(t *testing.T) {
 		if err != nil {
 			assert.ErrorIs(t, err, ErrProtocNotFound)
 		}
-	})
-}
-
-// TestGenerateCheckUnit tests Generate.Check
-func TestGenerateCheckUnit(t *testing.T) {
-	t.Run("creates temp directory and runs check", func(t *testing.T) {
-		tempDir := t.TempDir()
-		originalWd, err := os.Getwd()
-		require.NoError(t, err)
-		require.NoError(t, os.Chdir(tempDir))
-		defer func() {
-			require.NoError(t, os.Chdir(originalWd))
-		}()
-
-		mock := &generateMockRunner{}
-		originalRunner := GetRunner()
-		_ = SetRunner(mock) //nolint:errcheck // test cleanup
-		defer func() {
-			_ = SetRunner(originalRunner) //nolint:errcheck // cleanup
-		}()
-
-		g := Generate{}
-		err = g.Check()
-
-		// May succeed or fail depending on generate result
-		// Just verify it doesn't panic
-		_ = err
 	})
 }

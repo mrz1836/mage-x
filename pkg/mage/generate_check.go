@@ -1,0 +1,711 @@
+package mage
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/mrz1836/mage-x/pkg/common/fileops"
+	"github.com/mrz1836/mage-x/pkg/mage/runtimectx"
+	"github.com/mrz1836/mage-x/pkg/utils"
+)
+
+// Settings read by generate:check.
+const (
+	envGenerateCommand   = "MAGE_X_GENERATE_COMMAND"
+	envGenerateTools     = "MAGE_X_GENERATE_TOOLS"
+	envGenerateDiffLines = "MAGE_X_GENERATE_DIFF_LINES"
+	envGenerateTimeout   = "MAGE_X_GENERATE_TIMEOUT"
+
+	// envGenerateCheckRunning is set for the generation command so a command
+	// that runs generate:check again fails instead of recursing.
+	envGenerateCheckRunning = "MAGE_X_GENERATE_CHECK_RUNNING"
+)
+
+// Defaults for the generate:check settings.
+const (
+	defaultGenerateCommand   = "magex generate"
+	defaultGenerateDiffLines = 200
+	defaultGenerateTimeout   = 10 * time.Minute
+)
+
+const (
+	// generateDriftTitle is the title of the annotation for each drifted file.
+	generateDriftTitle = "generated code drift"
+
+	// magexCommandName is the command name generate:check replaces with the
+	// running binary, so the check and the generation use one magex version.
+	magexCommandName = "magex"
+
+	// porcelainUntracked is the `git status --porcelain` code of untracked files.
+	porcelainUntracked = "??"
+
+	// maxSummaryDiffBytes caps the diff in the step summary, because GitHub
+	// rejects a step summary larger than 1 MiB.
+	maxSummaryDiffBytes = 256 << 10
+
+	// maxSummaryFiles caps the file list in the step summary for the same reason.
+	maxSummaryFiles = 500
+)
+
+// Static errors for generate:check.
+var (
+	errGenerateTreeDirty    = errors.New("working tree is not clean")
+	errGenerateCheckNested  = errors.New("generate:check cannot run itself")
+	errGitStatusUnparseable = errors.New("unexpected git status output")
+)
+
+// Check verifies that generated code is up to date: it runs the generation
+// command on a clean working tree and fails when that changes any file.
+//
+// This function performs the following steps:
+// - Validates MAGE_X_GENERATE_COMMAND (default "magex generate"),
+// MAGE_X_GENERATE_TOOLS (default empty), MAGE_X_GENERATE_DIFF_LINES (default
+// 200), and MAGE_X_GENERATE_TIMEOUT (default 10m)
+// - Refuses to run unless `git status --porcelain --untracked-files=all` is
+// empty, and lists the uncommitted files
+// - Installs the MAGE_X_GENERATE_TOOLS entries (exact module@vX.Y.Z) and puts
+// their directories first on PATH for the generation command only
+// - Runs MAGE_X_GENERATE_COMMAND without a shell under the timeout; when it
+// starts with "magex", the magex binary running the check runs it, so the
+// same version generates and checks
+// - Runs git status again: no changes passes; any modified, added, or deleted
+// file is drift
+//
+// Returns:
+// - nil when generation leaves the working tree unchanged
+// - An error wrapping ErrGeneratedFilesNeedRegen on drift, or describing an
+// invalid setting, a dirty tree, or a failed generation command
+//
+// Side Effects:
+// - Runs the generation command, which writes files. On drift the regenerated
+// files stay in place, so a local run leaves the fix ready to commit
+// - On drift, writes an error annotation per file, `git diff --stat`, and the
+// diff capped at MAGE_X_GENERATE_DIFF_LINES lines; in GitHub Actions it also
+// appends the file list and the capped diff to the step summary
+//
+// Notes:
+// - Untracked files appear in the diff as new files. They are marked
+// intent-to-add in a temporary copy of the git index, never in the real one
+func (Generate) Check() error {
+	return newGenerateChecker().run(runtimectx.Context())
+}
+
+// generateCheckSettings holds the validated generate:check settings.
+type generateCheckSettings struct {
+	// line is the generation command line as configured.
+	line string
+
+	// argv is line split by ParseCommandLine.
+	argv []string
+
+	// tools is the MAGE_X_GENERATE_TOOLS list; empty installs nothing.
+	tools string
+
+	// diffLines caps the diff output; 0 prints no diff lines.
+	diffLines int
+
+	// timeout bounds the generation command; 0 means no limit.
+	timeout time.Duration
+}
+
+// loadGenerateCheckSettings reads and validates the generate:check settings
+// before anything runs, so a typo fails fast and names its variable.
+func loadGenerateCheckSettings() (generateCheckSettings, error) {
+	s := generateCheckSettings{line: defaultGenerateCommand}
+	if v := strings.TrimSpace(os.Getenv(envGenerateCommand)); v != "" {
+		s.line = v
+	}
+	argv, err := ParseCommandLine(s.line)
+	if err != nil {
+		return s, fmt.Errorf("invalid %s: %w", envGenerateCommand, err)
+	}
+	s.argv = argv
+
+	s.tools = strings.TrimSpace(os.Getenv(envGenerateTools))
+	if _, err = parseGoToolList(s.tools); err != nil {
+		return s, fmt.Errorf("invalid %s: %w", envGenerateTools, err)
+	}
+
+	if s.diffLines, err = envNonNegativeInt(envGenerateDiffLines, defaultGenerateDiffLines); err != nil {
+		return s, err
+	}
+	if s.timeout, err = EnvDuration(envGenerateTimeout, defaultGenerateTimeout); err != nil {
+		return s, err
+	}
+	return s, nil
+}
+
+// envNonNegativeInt returns the whole number in environment variable name, or
+// def when it is unset or blank.
+func envNonNegativeInt(name string, def int) (int, error) {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return def, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("%w: %s=%q must be a whole number of 0 or more", errEnvValueInvalid, name, raw)
+	}
+	return n, nil
+}
+
+// worktreeChange is one entry of `git status --porcelain`.
+type worktreeChange struct {
+	// Path is slash-separated and relative to the repository root.
+	Path string
+
+	// Code is the two-letter porcelain status, e.g. " M" or "??".
+	Code string
+
+	// Status classifies the change.
+	Status ChangeStatus
+}
+
+// untracked reports whether git does not track the path yet.
+func (c worktreeChange) untracked() bool {
+	return c.Code == porcelainUntracked
+}
+
+// describe names the change for annotations and summaries.
+func (c worktreeChange) describe() string {
+	if c.untracked() {
+		return string(ChangeAdded) + " (untracked)"
+	}
+	return string(c.Status)
+}
+
+// generateChecker runs generate:check. Its fields are the processes and
+// outputs the check uses, so tests can replace them.
+type generateChecker struct {
+	// executable returns the path of the running binary.
+	executable func() (string, error)
+
+	// installTools installs a MAGE_X_GENERATE_TOOLS list and returns the
+	// directories holding the binaries.
+	installTools func(ctx context.Context, list string) ([]string, error)
+
+	// runCommand runs the generation command.
+	runCommand func(ctx context.Context, cmd ConfiguredCommand) error
+
+	// git runs git in dir (the current directory when empty) with env
+	// appended to the inherited environment and returns its standard output.
+	git func(ctx context.Context, dir string, env []string, args ...string) (string, error)
+
+	// stdout and stderr receive the report and the generation command's output.
+	stdout io.Writer
+	stderr io.Writer
+
+	// actions writes annotations and the step summary.
+	actions actionsOutput
+}
+
+// newGenerateChecker returns a checker that runs real processes.
+func newGenerateChecker() *generateChecker {
+	return &generateChecker{
+		executable:   os.Executable,
+		installTools: InstallGoToolList,
+		runCommand:   RunConfiguredCommand,
+		git: func(ctx context.Context, dir string, env []string, args ...string) (string, error) {
+			return captureCommandIn(ctx, dir, env, CmdGit, args...)
+		},
+		stdout:  os.Stdout,
+		stderr:  os.Stderr,
+		actions: defaultActionsOutput(),
+	}
+}
+
+// run implements Generate.Check.
+func (c *generateChecker) run(ctx context.Context) error {
+	utils.Header("Checking Generated Code")
+
+	if os.Getenv(envGenerateCheckRunning) == trueValue {
+		return fmt.Errorf("%w: %s must not run generate:check", errGenerateCheckNested, envGenerateCommand)
+	}
+	settings, err := loadGenerateCheckSettings()
+	if err != nil {
+		return err
+	}
+
+	before, err := c.status(ctx)
+	if err != nil {
+		return err
+	}
+	if len(before) > 0 {
+		c.reportDirtyTree(before)
+		return fmt.Errorf("%w: commit or stash %s before running generate:check",
+			errGenerateTreeDirty, countFiles(len(before)))
+	}
+
+	cmd, err := c.generationCommand(ctx, settings)
+	if err != nil {
+		return err
+	}
+	utils.Info("Running `%s`", settings.line)
+	if err = c.runCommand(ctx, cmd); err != nil {
+		return fmt.Errorf("code generation failed: %w", err)
+	}
+
+	after, err := c.status(ctx)
+	if err != nil {
+		return err
+	}
+	if len(after) == 0 {
+		utils.Success("Generated code is up to date: `%s` changed no files", settings.line)
+		c.appendSummary(fmt.Sprintf("**generate:check** passed: %s changed no files.\n", markdownCode(settings.line)))
+		return nil
+	}
+	return c.reportDrift(ctx, settings, after)
+}
+
+// status returns the uncommitted changes in the working tree, untracked
+// files included.
+func (c *generateChecker) status(ctx context.Context) ([]worktreeChange, error) {
+	out, err := c.git(ctx, "", nil, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames")
+	if err != nil {
+		return nil, fmt.Errorf("git status: %w", err)
+	}
+	return parsePorcelainStatus(out)
+}
+
+// parsePorcelainStatus parses `git status --porcelain=v1 -z` output: entries
+// of a two-letter code, a space, and a path, each ended by NUL. A rename or
+// copy entry is followed by its original path, which is skipped.
+func parsePorcelainStatus(out string) ([]worktreeChange, error) {
+	if out == "" {
+		return nil, nil
+	}
+	fields := strings.Split(strings.TrimSuffix(out, "\x00"), "\x00")
+	changes := make([]worktreeChange, 0, len(fields))
+	for i := 0; i < len(fields); i++ {
+		entry := fields[i]
+		if len(entry) < 4 || entry[2] != ' ' {
+			return nil, fmt.Errorf("%w: %q", errGitStatusUnparseable, entry)
+		}
+		code := entry[:2]
+		if code[0] == 'R' || code[0] == 'C' {
+			if i+1 >= len(fields) {
+				return nil, fmt.Errorf("%w: %q has no original path", errGitStatusUnparseable, entry)
+			}
+			i++
+		}
+		changes = append(changes, worktreeChange{Path: entry[3:], Code: code, Status: porcelainChangeStatus(code)})
+	}
+	return changes, nil
+}
+
+// porcelainChangeStatus classifies a two-letter porcelain status code.
+func porcelainChangeStatus(code string) ChangeStatus {
+	switch {
+	case strings.ContainsRune(code, 'D'):
+		return ChangeDeleted
+	case code == porcelainUntracked || strings.ContainsRune(code, 'A'):
+		return ChangeAdded
+	default:
+		return ChangeModified
+	}
+}
+
+// reportDirtyTree lists the changes that keep generate:check from running.
+func (c *generateChecker) reportDirtyTree(changes []worktreeChange) {
+	utils.Error("generate:check needs a clean working tree; commit or stash these changes first:")
+	var b strings.Builder
+	for _, change := range changes {
+		b.WriteString("  " + change.Code + " " + change.Path + "\n")
+	}
+	c.writeRepoText(b.String())
+}
+
+// generationCommand builds the command that regenerates the code: generator
+// tools installed and first on its PATH, and a leading "magex" replaced by
+// the running binary.
+func (c *generateChecker) generationCommand(ctx context.Context, s generateCheckSettings) (ConfiguredCommand, error) {
+	argv := slices.Clone(s.argv)
+	env := []string{envGenerateCheckRunning + "=" + trueValue}
+
+	var toolDirs []string
+	if s.tools != "" {
+		utils.Info("Installing generator tools from %s", envGenerateTools)
+		dirs, err := c.installTools(ctx, s.tools)
+		if err != nil {
+			return ConfiguredCommand{}, fmt.Errorf("install %s: %w", envGenerateTools, err)
+		}
+		toolDirs = dirs
+	}
+	if len(toolDirs) > 0 {
+		env = append(env, EnvPath+"="+prependPathList(toolDirs, os.Getenv(EnvPath)))
+	}
+
+	switch {
+	case argv[0] == magexCommandName:
+		argv[0] = c.magexExecutable()
+	case len(toolDirs) > 0:
+		argv[0] = lookPathIn(argv[0], toolDirs)
+	}
+
+	return ConfiguredCommand{
+		Setting: envGenerateCommand,
+		Line:    joinCommandLine(argv),
+		Env:     env,
+		Timeout: s.timeout,
+		Stdout:  c.stdout,
+		Stderr:  c.stderr,
+	}, nil
+}
+
+// magexExecutable returns the path of the running magex binary, or "magex"
+// (found on PATH) when it cannot be determined.
+func (c *generateChecker) magexExecutable() string {
+	exe, err := c.executable()
+	if err != nil {
+		utils.Warn("Could not find the running magex binary, using magex from PATH: %v", err)
+		return magexCommandName
+	}
+	return filepath.Clean(exe)
+}
+
+// prependPathList returns a PATH value with dirs ahead of current.
+func prependPathList(dirs []string, current string) string {
+	parts := slices.Clone(dirs)
+	if current != "" {
+		parts = append(parts, current)
+	}
+	return strings.Join(parts, string(os.PathListSeparator))
+}
+
+// lookPathIn returns the path of executable name in the first of dirs that
+// has it, or name unchanged when it contains a path separator or no dir has
+// it. The command name is resolved by this process, whose PATH does not
+// include the tool directories, so a tool named as the command is found here.
+func lookPathIn(name string, dirs []string) string {
+	if strings.ContainsAny(name, `/\`) {
+		return name
+	}
+	for _, dir := range dirs {
+		candidate := filepath.Join(dir, executableName(name, runtime.GOOS))
+		if found, err := regularFileExists(candidate); err == nil && found {
+			return candidate
+		}
+	}
+	return name
+}
+
+// joinCommandLine renders argv as a command line that ParseCommandLine splits
+// back into the same arguments.
+func joinCommandLine(argv []string) string {
+	quoted := make([]string, len(argv))
+	for i, arg := range argv {
+		quoted[i] = arg
+		if arg == "" || strings.IndexFunc(arg, needsCommandQuoting) >= 0 {
+			quoted[i] = shellSingleQuote(arg)
+		}
+	}
+	return strings.Join(quoted, " ")
+}
+
+// needsCommandQuoting reports whether r must be quoted in a command line.
+func needsCommandQuoting(r rune) bool {
+	return !unicode.IsLetter(r) && !unicode.IsDigit(r) && !strings.ContainsRune("-_./:=@%+,", r)
+}
+
+// reportDrift reports the files the generation command changed and returns
+// the drift error.
+func (c *generateChecker) reportDrift(ctx context.Context, s generateCheckSettings, drift []worktreeChange) error {
+	slices.SortFunc(drift, func(a, b worktreeChange) int { return strings.Compare(a.Path, b.Path) })
+	utils.Error("Generated code is out of date: `%s` changed %s", s.line, countFiles(len(drift)))
+
+	for _, change := range drift {
+		if err := c.actions.emitAnnotation(AnnotationError, Annotation{
+			File:    change.Path,
+			Title:   generateDriftTitle,
+			Message: fmt.Sprintf("%s by `%s`", change.describe(), s.line),
+		}); err != nil {
+			utils.Warn("Failed to write the annotation for %s: %v", change.Path, err)
+		}
+	}
+
+	stat, patch, err := c.renderDiff(ctx, drift)
+	if err != nil {
+		utils.Warn("Could not render the diff: %v", err)
+	}
+	if stat != "" {
+		utils.Info("git diff --stat:")
+		c.writeRepoText(stat)
+	}
+	diff := capDiff(patch, s.diffLines)
+	c.writeDiff(diff)
+	c.appendSummary(driftSummary(s.line, drift, diff))
+
+	return fmt.Errorf("%w: `%s` changed %s; run `%s` and commit the result",
+		ErrGeneratedFilesNeedRegen, s.line, countFiles(len(drift)), s.line)
+}
+
+// renderDiff returns `git diff --stat` and `git diff` output for the working
+// tree, with untracked files shown as new files. They are marked
+// intent-to-add in a temporary copy of the index, so the real index, and
+// what git status reports afterwards, do not change.
+func (c *generateChecker) renderDiff(ctx context.Context, drift []worktreeChange) (stat, patch string, err error) {
+	top, err := c.git(ctx, "", nil, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return "", "", fmt.Errorf("find the repository root: %w", err)
+	}
+	top = strings.TrimSpace(top)
+
+	indexPath, err := c.git(ctx, top, nil, "rev-parse", "--git-path", "index")
+	if err != nil {
+		return "", "", fmt.Errorf("find the git index: %w", err)
+	}
+	indexPath = strings.TrimSpace(indexPath)
+	if !filepath.IsAbs(indexPath) {
+		indexPath = filepath.Join(top, indexPath)
+	}
+
+	tmpDir, err := os.MkdirTemp("", "magex-generate-check-*")
+	if err != nil {
+		return "", "", fmt.Errorf("create a temporary directory: %w", err)
+	}
+	defer func() {
+		if removeErr := os.RemoveAll(tmpDir); removeErr != nil {
+			utils.Warn("Failed to remove %s: %v", tmpDir, removeErr)
+		}
+	}()
+
+	tmpIndex := filepath.Join(tmpDir, "index")
+	if err = copyIndexFile(indexPath, tmpIndex); err != nil {
+		return "", "", err
+	}
+	env := []string{"GIT_INDEX_FILE=" + tmpIndex}
+
+	if untracked := untrackedPaths(drift); len(untracked) > 0 {
+		pathspecs := filepath.Join(tmpDir, "pathspecs")
+		data := []byte(strings.Join(untracked, "\x00") + "\x00")
+		if err = os.WriteFile(pathspecs, data, fileops.PermFileSensitive); err != nil {
+			return "", "", fmt.Errorf("write the untracked file list: %w", err)
+		}
+		addEnv := []string{env[0], "GIT_LITERAL_PATHSPECS=1"}
+		if _, err = c.git(ctx, top, addEnv, "add", "--intent-to-add",
+			"--pathspec-from-file="+pathspecs, "--pathspec-file-nul"); err != nil {
+			return "", "", fmt.Errorf("add untracked files to the diff: %w", err)
+		}
+	}
+
+	diffArgs := []string{"diff", "--no-color", "--no-ext-diff", "--no-renames"}
+	if stat, err = c.git(ctx, top, env, append(diffArgs, "--stat")...); err != nil {
+		return "", "", fmt.Errorf("git diff --stat: %w", err)
+	}
+	if patch, err = c.git(ctx, top, env, diffArgs...); err != nil {
+		return "", "", fmt.Errorf("git diff: %w", err)
+	}
+	return stat, patch, nil
+}
+
+// copyIndexFile copies the git index at src to dst. A missing index, as in a
+// repository without commits, leaves dst absent, which git reads as empty.
+func copyIndexFile(src, dst string) error {
+	data, err := os.ReadFile(src) // #nosec G304 -- index path reported by git rev-parse
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read the git index: %w", err)
+	}
+	if err = os.WriteFile(dst, data, fileops.PermFileSensitive); err != nil { // #nosec G703 -- dst is inside a temporary directory this process created
+		return fmt.Errorf("copy the git index: %w", err)
+	}
+	return nil
+}
+
+// untrackedPaths returns the paths of the untracked changes.
+func untrackedPaths(changes []worktreeChange) []string {
+	var paths []string
+	for _, change := range changes {
+		if change.untracked() {
+			paths = append(paths, change.Path)
+		}
+	}
+	return paths
+}
+
+// cappedDiff is a diff cut to a line limit.
+type cappedDiff struct {
+	// text holds the lines shown, each ending in a newline.
+	text string
+
+	// shown and total count the lines shown and the lines in the whole diff.
+	shown int
+	total int
+}
+
+// omitted returns how many lines of the diff are not shown.
+func (d cappedDiff) omitted() int {
+	return d.total - d.shown
+}
+
+// omittedNote explains the omitted lines and how to see them.
+func (d cappedDiff) omittedNote() string {
+	return fmt.Sprintf("... %d more diff line%s omitted; raise %s (now %d) to see more",
+		d.omitted(), pluralize(d.omitted()), envGenerateDiffLines, d.shown)
+}
+
+// capDiff keeps the first limit lines of patch.
+func capDiff(patch string, limit int) cappedDiff {
+	patch = strings.TrimSuffix(patch, "\n")
+	if patch == "" {
+		return cappedDiff{}
+	}
+	lines := strings.Split(patch, "\n")
+	shown := min(len(lines), limit)
+	text := ""
+	if shown > 0 {
+		text = strings.Join(lines[:shown], "\n") + "\n"
+	}
+	return cappedDiff{text: text, shown: shown, total: len(lines)}
+}
+
+// writeDiff prints the capped diff, collapsed into a log group in GitHub
+// Actions, followed by the number of lines omitted.
+func (c *generateChecker) writeDiff(diff cappedDiff) {
+	if diff.total == 0 {
+		return
+	}
+	inActions := c.actions.inGitHubActions()
+	if diff.shown > 0 {
+		title := fmt.Sprintf("git diff (%d lines):", diff.total)
+		if diff.omitted() > 0 {
+			title = fmt.Sprintf("git diff (first %d of %d lines):", diff.shown, diff.total)
+		}
+		if inActions {
+			c.write("::group::" + strings.TrimSuffix(title, ":") + "\n")
+		} else {
+			utils.Info("%s", title)
+		}
+		c.writeRepoText(diff.text)
+	}
+	if diff.omitted() > 0 {
+		c.write(diff.omittedNote() + "\n")
+	}
+	if inActions && diff.shown > 0 {
+		c.write("::endgroup::\n")
+	}
+}
+
+// writeRepoText writes text taken from the repository, such as paths and
+// diffs. In GitHub Actions it is fenced with ::stop-commands:: so a line of a
+// generated file cannot run a workflow command.
+func (c *generateChecker) writeRepoText(text string) {
+	if text == "" {
+		return
+	}
+	if !strings.HasSuffix(text, "\n") {
+		text += "\n"
+	}
+	if c.actions.inGitHubActions() {
+		token, err := c.actions.heredocDelimiter(text)
+		if err != nil {
+			utils.Warn("Not printing repository output: %v", err)
+			return
+		}
+		text = "::stop-commands::" + token + "\n" + text + "::" + token + "::\n"
+	}
+	c.write(text)
+}
+
+// write writes s to stdout, warning when that fails.
+func (c *generateChecker) write(s string) {
+	if _, err := io.WriteString(c.stdout, s); err != nil {
+		utils.Warn("Failed to write output: %v", err)
+	}
+}
+
+// appendSummary appends markdown to the GitHub Actions step summary, warning
+// when that fails.
+func (c *generateChecker) appendSummary(markdown string) {
+	if err := c.actions.appendStepSummary(markdown); err != nil {
+		utils.Warn("Failed to write the step summary: %v", err)
+	}
+}
+
+// driftSummary renders the step summary for drift: the changed files, the
+// fix, and the capped diff in a collapsible block.
+func driftSummary(line string, drift []worktreeChange, diff cappedDiff) string {
+	var b strings.Builder
+	b.WriteString("### Generated code is out of date\n\n")
+	b.WriteString(markdownCode(line) + " changed " + countFiles(len(drift)) + ":\n\n")
+	for i, change := range drift {
+		if i == maxSummaryFiles {
+			b.WriteString("- ... and " + countFiles(len(drift)-maxSummaryFiles) + " more\n")
+			break
+		}
+		b.WriteString("- " + markdownCode(change.Path) + " (" + change.describe() + ")\n")
+	}
+	b.WriteString("\nRun " + markdownCode(line) + " and commit the result.\n")
+
+	if diff.shown == 0 {
+		return b.String()
+	}
+	text, truncated := truncateAtLine(diff.text, maxSummaryDiffBytes)
+	label := fmt.Sprintf("Diff (%d lines)", diff.total)
+	if diff.omitted() > 0 {
+		label = fmt.Sprintf("Diff (first %d of %d lines)", diff.shown, diff.total)
+	}
+	fence := strings.Repeat("`", max(3, longestRun(text, '`')+1))
+	b.WriteString("\n<details>\n<summary>" + label + "</summary>\n\n")
+	b.WriteString(fence + "diff\n" + text + fence + "\n")
+	if truncated {
+		b.WriteString("\nThe diff is cut to its first " + strconv.Itoa(maxSummaryDiffBytes>>10) + " KiB here.\n")
+	}
+	if diff.omitted() > 0 {
+		b.WriteString("\n" + diff.omittedNote() + ".\n")
+	}
+	b.WriteString("\n</details>\n")
+	return b.String()
+}
+
+// truncateAtLine cuts text to at most limit bytes at a line boundary and
+// reports whether it cut anything.
+func truncateAtLine(text string, limit int) (string, bool) {
+	if len(text) <= limit {
+		return text, false
+	}
+	cut := strings.LastIndexByte(text[:limit], '\n')
+	return text[:cut+1], true
+}
+
+// markdownCode renders s as inline code, delimited by a backtick run longer
+// than any inside s.
+func markdownCode(s string) string {
+	delimiter := strings.Repeat("`", longestRun(s, '`')+1)
+	if strings.HasPrefix(s, "`") || strings.HasSuffix(s, "`") {
+		s = " " + s + " "
+	}
+	return delimiter + s + delimiter
+}
+
+// longestRun returns the length of the longest run of b in s.
+func longestRun(s string, b byte) int {
+	longest, current := 0, 0
+	for i := 0; i < len(s); i++ {
+		if s[i] != b {
+			current = 0
+			continue
+		}
+		current++
+		longest = max(longest, current)
+	}
+	return longest
+}
+
+// countFiles renders n as "1 file" or "n files".
+func countFiles(n int) string {
+	return strconv.Itoa(n) + " file" + pluralize(n)
+}
