@@ -25,6 +25,11 @@ const (
 	CmdGoVulnCheck  = "govulncheck"
 	CmdMockgen      = "mockgen"
 	CmdSwag         = "swag"
+	CmdSquawk       = "squawk"
+	CmdOasdiff      = "oasdiff"
+	CmdVacuum       = "vacuum"
+	CmdPsql         = "psql"
+	CmdPgIsReady    = "pg_isready"
 
 	// Shell commands
 	CmdFind  = "find"

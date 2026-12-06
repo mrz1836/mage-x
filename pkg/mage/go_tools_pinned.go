@@ -1,0 +1,399 @@
+package mage
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/mrz1836/mage-x/pkg/common/fileops"
+	"github.com/mrz1836/mage-x/pkg/exec"
+)
+
+// goToolInstallTimeout bounds one `go install`, which may download and
+// compile a large dependency tree on a cold cache.
+const goToolInstallTimeout = 10 * time.Minute
+
+// maxGoPackagePathLength caps the package paths accepted in tool lists.
+const maxGoPackagePathLength = 512
+
+// Static errors for Go tool installation.
+var (
+	errGoToolListInvalid   = errors.New("invalid go tool list")
+	errGoPackagePath       = errors.New("invalid go package path")
+	errGoToolNotInstalled  = errors.New("go install did not produce the expected binary")
+	errGoToolNotRegularBin = errors.New("installed go tool path is not a regular file")
+)
+
+var (
+	// goModuleVersionPattern matches an exact module version: vMAJOR.MINOR.PATCH
+	// with an optional prerelease (which covers pseudo-versions) and an optional
+	// +incompatible suffix. Queries such as "latest", branches, and ranges fail.
+	goModuleVersionPattern = regexp.MustCompile(
+		`^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+incompatible)?$`,
+	)
+
+	// goPathHostPattern matches the first element of a package path: a
+	// lowercase, dotted host name.
+	goPathHostPattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$`)
+
+	// goPathElementPattern matches the remaining elements of a package path.
+	goPathElementPattern = regexp.MustCompile(`^[A-Za-z0-9_~]([A-Za-z0-9._~-]*[A-Za-z0-9_~-])?$`)
+)
+
+// goToolRef is one package@version entry of a tool list.
+type goToolRef struct {
+	pkg     string
+	version string
+}
+
+// EnsureGoTool returns the absolute path of the Go command described by spec,
+// running `go install` the first time a version is needed.
+//
+// This function performs the following steps:
+// - Resolves the version from MAGE_X_<NAME>_VERSION, else spec.DefaultVersion;
+// it must be strict vMAJOR.MINOR.PATCH (no "latest")
+// - Returns <UserCacheDir>/magex/gotools/<escaped package>@<version>/<binary>
+// when it already exists
+// - Otherwise runs `go install <package>@<version>` with GOBIN set to that
+// directory (and GOWORK=off), after warning when GOSUMDB=off or
+// GONOSUMDB/GONOSUMCHECK/GOINSECURE patterns cover the package
+//
+// Parameters:
+// - ctx: Cancels the install
+// - spec: The tool to install, e.g. OasdiffTool()
+//
+// Returns:
+// - The absolute path of the installed binary; callers must execute it directly
+// - An error naming the invalid setting or describing the failed install
+//
+// Side Effects:
+// - Creates directories under the user cache directory and runs the go command,
+// which may download modules
+//
+// Notes:
+// - Integrity comes from the Go checksum database; this function never
+// disables it
+func EnsureGoTool(ctx context.Context, spec GoTool) (string, error) {
+	installer, err := newToolInstaller()
+	if err != nil {
+		return "", err
+	}
+	return installer.ensureGoTool(ctx, spec)
+}
+
+// ensureGoTool implements EnsureGoTool with the installer's dependencies.
+func (in *toolInstaller) ensureGoTool(ctx context.Context, spec GoTool) (string, error) {
+	if err := spec.validate(); err != nil {
+		return "", err
+	}
+	version, err := toolVersion(in.getenv, spec.VersionEnv(), spec.DefaultVersion)
+	if err != nil {
+		return "", err
+	}
+
+	dir := in.goToolDir(spec.Package, version)
+	binPath := filepath.Join(dir, executableName(spec.Binary, in.goos))
+	if err := in.installGoPackage(ctx, spec.Package, version, dir, binPath); err != nil {
+		return "", fmt.Errorf("install %s %s: %w", spec.Name, version, err)
+	}
+	return binPath, nil
+}
+
+// InstallGoToolList installs every package@version entry of list, each into
+// its own versioned GOBIN, and returns those directories so the caller can
+// prepend them to PATH. It backs MAGE_X_GENERATE_TOOLS.
+//
+// This function performs the following steps:
+// - Parses list, separated by commas and/or whitespace, into package@version entries
+// - Rejects anything but exact versions (vX.Y.Z, prereleases and pseudo-versions
+// included; "latest", branches, and ranges fail) and conservatively validates
+// package paths
+// - Installs each entry like EnsureGoTool, skipping entries already installed
+//
+// Parameters:
+// - ctx: Cancels the installs
+// - list: The tool list, e.g. "golang.org/x/tools/cmd/stringer@v0.30.0, github.com/a/b/cmd/c@v1.2.3"
+//
+// Returns:
+// - The installed GOBIN directories in list order, without duplicates; nil for
+// an empty list
+// - An error naming the first invalid entry or failed install
+//
+// Side Effects:
+// - Creates directories under the user cache directory and runs the go command
+//
+// Notes:
+// - Listing the same package twice at different versions is an error, because
+// both binaries would have the same name on PATH
+func InstallGoToolList(ctx context.Context, list string) ([]string, error) {
+	refs, err := parseGoToolList(list)
+	if err != nil {
+		return nil, err
+	}
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	installer, err := newToolInstaller()
+	if err != nil {
+		return nil, err
+	}
+	return installer.installGoToolRefs(ctx, refs)
+}
+
+// installGoToolRefs installs each parsed entry and returns its GOBIN directory.
+func (in *toolInstaller) installGoToolRefs(ctx context.Context, refs []goToolRef) ([]string, error) {
+	dirs := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		dir := in.goToolDir(ref.pkg, ref.version)
+		binPath := filepath.Join(dir, executableName(goBinaryName(ref.pkg), in.goos))
+		if err := in.installGoPackage(ctx, ref.pkg, ref.version, dir, binPath); err != nil {
+			return nil, fmt.Errorf("install %s@%s: %w", ref.pkg, ref.version, err)
+		}
+		dirs = append(dirs, dir)
+	}
+	return dirs, nil
+}
+
+// goToolDir returns the versioned GOBIN for pkg at version. The package path is
+// escaped like the module cache does (uppercase letters become "!" plus the
+// lowercase letter) so distinct paths never collide on case-insensitive file
+// systems, and "@" cannot occur in a package path, so no two entries share a
+// directory.
+func (in *toolInstaller) goToolDir(pkg, version string) string {
+	return filepath.Join(in.cacheRoot, goToolsDir, filepath.FromSlash(escapeGoPath(pkg))+"@"+version)
+}
+
+// installGoPackage runs `go install pkg@version` into dir unless binPath exists.
+func (in *toolInstaller) installGoPackage(ctx context.Context, pkg, version, dir, binPath string) error {
+	installed, err := regularFileExists(binPath)
+	if err != nil {
+		return err
+	}
+	if installed {
+		return nil
+	}
+	if err = ctx.Err(); err != nil {
+		return fmt.Errorf("go install %s@%s: %w", pkg, version, err)
+	}
+
+	in.warnIfChecksumDBBypassed(ctx, pkg)
+
+	if err = os.MkdirAll(dir, fileops.PermDir); err != nil {
+		return fmt.Errorf("create %s: %w", dir, err)
+	}
+	in.infof("Installing %s@%s", pkg, version)
+	// GOWORK=off keeps a go.work file in the caller's tree out of the install.
+	env := []string{EnvGOBIN + "=" + dir, "GOWORK=off"}
+	if err = in.runGo(ctx, dir, env, CmdGoInstall, pkg+"@"+version); err != nil {
+		return fmt.Errorf("go install %s@%s: %w", pkg, version, err)
+	}
+
+	installed, err = regularFileExists(binPath)
+	if err != nil {
+		return err
+	}
+	if !installed {
+		return fmt.Errorf("%w: %s", errGoToolNotInstalled, binPath)
+	}
+	return nil
+}
+
+// warnIfChecksumDBBypassed warns when the go environment exempts pkg from the
+// Go checksum database, which is what makes a go-installed tool trustworthy.
+func (in *toolInstaller) warnIfChecksumDBBypassed(ctx context.Context, pkg string) {
+	// Patterns in these variables exempt a module from checksum database
+	// verification or from secure transport.
+	bypassVars := []string{"GONOSUMDB", "GONOSUMCHECK", "GOINSECURE"}
+
+	values, err := in.goEnv(ctx, append([]string{"GOSUMDB", "GOPRIVATE"}, bypassVars...)...)
+	if err != nil {
+		in.warnf("Could not read the go environment to confirm checksum database use for %s: %v", pkg, err)
+		return
+	}
+
+	if strings.EqualFold(strings.TrimSpace(values["GOSUMDB"]), "off") {
+		in.warnf("GOSUMDB=off: %s will not be verified against the Go checksum database", pkg)
+	}
+	for _, name := range bypassVars {
+		if matchGoPrefixPatterns(values[name], pkg) {
+			in.warnf("%s=%q covers %s: it will not be verified against the Go checksum database", name, values[name], pkg)
+		}
+	}
+	// GONOSUMDB defaults to GOPRIVATE when it is not set itself.
+	if strings.TrimSpace(values["GONOSUMDB"]) == "" && matchGoPrefixPatterns(values["GOPRIVATE"], pkg) {
+		in.warnf("GOPRIVATE=%q covers %s: it will not be verified against the Go checksum database", values["GOPRIVATE"], pkg)
+	}
+}
+
+// parseGoToolList parses a comma and/or whitespace separated list of
+// package@version entries, dropping exact duplicates.
+func parseGoToolList(list string) ([]goToolRef, error) {
+	fields := strings.FieldsFunc(list, func(r rune) bool {
+		return r == ',' || unicode.IsSpace(r)
+	})
+
+	refs := make([]goToolRef, 0, len(fields))
+	seen := make(map[string]string, len(fields))
+	for _, field := range fields {
+		at := strings.LastIndex(field, "@")
+		if at <= 0 {
+			return nil, fmt.Errorf("%w: %q must be package@vX.Y.Z", errGoToolListInvalid, field)
+		}
+		pkg, version := field[:at], field[at+1:]
+		if err := validateGoPackagePath(pkg); err != nil {
+			return nil, fmt.Errorf("%w: %q: %w", errGoToolListInvalid, field, err)
+		}
+		if !goModuleVersionPattern.MatchString(version) {
+			return nil, fmt.Errorf("%w: %q must pin an exact version such as v1.2.3, not %q",
+				errGoToolListInvalid, field, version)
+		}
+		if previous, ok := seen[pkg]; ok {
+			if previous != version {
+				return nil, fmt.Errorf("%w: %s is listed at both %s and %s", errGoToolListInvalid, pkg, previous, version)
+			}
+			continue
+		}
+		seen[pkg] = version
+		refs = append(refs, goToolRef{pkg: pkg, version: version})
+	}
+	return refs, nil
+}
+
+// validateGoPackagePath conservatively validates an import path for
+// `go install`: a dotted lowercase host followed by plain path elements.
+func validateGoPackagePath(pkg string) error {
+	if pkg == "" || len(pkg) > maxGoPackagePathLength {
+		return fmt.Errorf("%w: %q must be 1 to %d characters", errGoPackagePath, pkg, maxGoPackagePathLength)
+	}
+	elements := strings.Split(pkg, "/")
+	if !goPathHostPattern.MatchString(elements[0]) {
+		return fmt.Errorf("%w: %q must start with a lowercase host name such as github.com", errGoPackagePath, pkg)
+	}
+	for _, element := range elements[1:] {
+		if !goPathElementPattern.MatchString(element) {
+			return fmt.Errorf("%w: %q has an invalid element %q", errGoPackagePath, pkg, element)
+		}
+	}
+	if err := exec.ValidateCommandArg(pkg); err != nil {
+		return fmt.Errorf("%w: %q: %w", errGoPackagePath, pkg, err)
+	}
+	return nil
+}
+
+// goBinaryName returns the executable name `go install` gives pkg: its last
+// element, or the one before it when the last is a major version suffix (v2+).
+func goBinaryName(pkg string) string {
+	dir, elem := path.Split(pkg)
+	if dir != "" && isGoMajorVersionElement(elem) {
+		return path.Base(path.Clean(dir))
+	}
+	return elem
+}
+
+// isGoMajorVersionElement mirrors the go command: "v2", "v3", ... but not
+// "v0", "v1", or "v01".
+func isGoMajorVersionElement(s string) bool {
+	if len(s) < 2 || s[0] != 'v' || s[1] == '0' || (s[1] == '1' && len(s) == 2) {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// escapeGoPath escapes uppercase letters the way the module cache does.
+func escapeGoPath(p string) string {
+	var b strings.Builder
+	for _, r := range p {
+		if r >= 'A' && r <= 'Z' {
+			b.WriteByte('!')
+			b.WriteRune(unicode.ToLower(r))
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// matchGoPrefixPatterns reports whether any comma-separated glob in patterns
+// matches a leading prefix of target, mirroring how the go command applies
+// GOPRIVATE, GONOSUMDB, and GOINSECURE.
+func matchGoPrefixPatterns(patterns, target string) bool {
+	for _, pattern := range strings.Split(patterns, ",") {
+		pattern = strings.TrimSuffix(strings.TrimSpace(pattern), "/")
+		if pattern == "" {
+			continue
+		}
+		n := strings.Count(pattern, "/")
+		prefix := target
+		for i := 0; i < len(target); i++ {
+			if target[i] != '/' {
+				continue
+			}
+			if n == 0 {
+				prefix = target[:i]
+				break
+			}
+			n--
+		}
+		if n > 0 {
+			continue
+		}
+		if matched, err := path.Match(pattern, prefix); err == nil && matched {
+			return true
+		}
+	}
+	return false
+}
+
+// regularFileExists reports whether path is an existing regular file.
+func regularFileExists(p string) (bool, error) {
+	info, err := os.Stat(p)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("stat %s: %w", p, err)
+	}
+	if !info.Mode().IsRegular() {
+		return false, fmt.Errorf("%w: %s", errGoToolNotRegularBin, p)
+	}
+	return true, nil
+}
+
+// runGoCommand runs the go command in dir with env appended to the inherited
+// environment, streaming its output, under goToolInstallTimeout.
+func runGoCommand(ctx context.Context, dir string, env []string, args ...string) error {
+	ctx, cancel := context.WithTimeout(ctx, goToolInstallTimeout)
+	defer cancel()
+
+	executor := exec.NewValidatingExecutor(exec.NewBase(exec.WithWorkingDir(dir), exec.WithEnv(env)))
+	err := executor.ExecuteStreaming(ctx, os.Stdout, os.Stderr, CmdGo, args...)
+	return wrapTimeoutError(err, ctx, CommandContext{Name: CmdGo, Dir: dir, Timeout: goToolInstallTimeout})
+}
+
+// readGoEnv returns the effective values of the named go environment
+// variables, including those set with `go env -w`.
+func readGoEnv(ctx context.Context, names ...string) (map[string]string, error) {
+	out, err := captureCommand(ctx, CmdGo, append([]string{"env", "-json"}, names...)...)
+	if err != nil {
+		return nil, err
+	}
+	values := make(map[string]string, len(names))
+	if err := json.Unmarshal([]byte(out), &values); err != nil {
+		return nil, fmt.Errorf("parse go env output: %w", err)
+	}
+	return values, nil
+}

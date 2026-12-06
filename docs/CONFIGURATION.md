@@ -533,6 +533,62 @@ export MAGE_X_SECURITY_ENABLE_CODE_SCAN="true"
 export MAGE_X_SECURITY_POLICY_FILE=".security-policy.yaml"
 ```
 
+### CI Check Tool Variables
+```bash
+export MAGE_X_SQUAWK_VERSION="v2.74.0"              # squawk release to use (default v2.74.0)
+export MAGE_X_SQUAWK_SHA256_LINUX_AMD64="<sha256>"  # sha256 of that release's asset, one variable per OS/arch
+export MAGE_X_OASDIFF_VERSION="v1.42.0"             # oasdiff module version for go install (default v1.42.0)
+export MAGE_X_VACUUM_VERSION="v0.43.0"              # vacuum module version for go install (default v0.43.0)
+export MAGE_X_BASE_REF="origin/main"                # comparison base for change-based checks (default: detected)
+```
+
+> **Pinned tools.** The opt-in CI checks (Postgres-backed tests, migration lint and
+> apply, OpenAPI diff and lint, generated-code checks) run third-party tools that magex
+> installs itself at exact versions and runs by absolute path, never from `PATH`.
+> Versions must be exact `vMAJOR.MINOR.PATCH` values; `latest`, ranges, and versions
+> without the leading `v` are rejected.
+>
+> - **Prebuilt binaries** (`squawk`) are downloaded over HTTPS only and accepted only
+>   when their sha256 matches the pin. magex ships pins for the default version on
+>   `linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, and `windows/amd64`.
+>   To use another version, set `MAGE_X_SQUAWK_VERSION` together with
+>   `MAGE_X_SQUAWK_SHA256_<OS>_<ARCH>` for every platform you run on, for example
+>   `MAGE_X_SQUAWK_SHA256_LINUX_AMD64` and `MAGE_X_SQUAWK_SHA256_DARWIN_ARM64`; GitHub
+>   shows each release asset's sha256 digest on the release page. A version override
+>   without its sha256 fails with the name of the variable to set. A sha256 variable
+>   also replaces the shipped pin when the version is the default.
+> - **Go tools** (`oasdiff`, `vacuum`) are installed with `go install <module>@<version>`,
+>   so their integrity comes from the Go checksum database. magex never disables it,
+>   and it warns when `GOSUMDB=off` or when `GONOSUMDB`, `GOPRIVATE`, `GONOSUMCHECK`, or
+>   `GOINSECURE` patterns cover the tool's module.
+> - **Cache.** Each version is installed once under `<user cache dir>/magex/`:
+>   `tools/<name>/<version>/<binary>` for prebuilt binaries and
+>   `gotools/<module path>@<version>/<binary>` for Go tools. The user cache dir is
+>   `$XDG_CACHE_HOME` or `~/.cache` on Linux, `~/Library/Caches` on macOS, and
+>   `%LocalAppData%` on Windows, so a GitHub Actions workflow on Linux can keep tools
+>   between runs by caching `~/.cache/magex` with `actions/cache`. A cached prebuilt
+>   binary is re-verified against its sha256 every time it is used: a copy that does not
+>   match (for example a corrupted or tampered cache restore) is deleted and downloaded
+>   once more, and the run fails if the new download does not match either.
+
+> **`MAGE_X_BASE_REF`** sets the commit that change-based checks compare `HEAD`
+> against. It accepts any branch, tag, or commit; when it shares history with `HEAD`,
+> their merge-base is used, so a branch name means "the changes since this branch
+> forked". An invalid value is an error. When it is unset, magex looks for a base in
+> this order:
+>
+> 1. GitHub `pull_request` events: `origin/<GITHUB_BASE_REF>` (or the base commit
+>    recorded in the event when that branch was not fetched), then its merge-base
+>    with `HEAD`.
+> 2. GitHub `push` events: the `before` commit from the event payload, unless the push
+>    created the branch or that commit is not in the local clone.
+> 3. Local clones: the default branch from `origin/HEAD`, then its merge-base with
+>    `HEAD`.
+>
+> When none applies, checks that depend on a base either check everything or skip with
+> a notice. magex never fetches, so CI checkouts need enough history for the base to
+> exist, for example `actions/checkout` with `fetch-depth: 0`.
+
 ### Legacy Environment Variables
 
 For backward compatibility, these variables are also supported:

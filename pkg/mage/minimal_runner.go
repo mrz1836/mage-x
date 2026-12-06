@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -201,8 +202,35 @@ func (r *SecureCommandRunner) getCommandTimeout(name string, args []string) time
 		// Allow projects to override via .mage.yaml (format.goimports_timeout).
 		return goimportsTimeout()
 	default:
+		if timeout, ok := checkToolTimeout(name); ok {
+			return timeout
+		}
 		// Default timeout for other commands
 		return 30 * time.Second
+	}
+}
+
+// checkToolTimeout returns the timeout for the tools behind the opt-in CI
+// checks (Docker Postgres, migration lint/apply, OpenAPI diff/lint). Those
+// tools are run by the absolute path EnsurePinnedBinary or EnsureGoTool
+// returns, so the match is on the base name without ".exe".
+func checkToolTimeout(name string) (time.Duration, bool) {
+	switch strings.TrimSuffix(filepath.Base(name), windowsExecutableSuffix) {
+	case CmdDocker:
+		// Covers pulling an image on a cold runner.
+		return 10 * time.Minute, true
+	case CmdPsql:
+		// Applying a long migration history can take a while.
+		return 10 * time.Minute, true
+	case CmdVacuum:
+		// Linting a large OpenAPI document with the full ruleset is slow.
+		return 5 * time.Minute, true
+	case CmdSquawk, CmdOasdiff:
+		return 3 * time.Minute, true
+	case CmdPgIsReady:
+		return time.Minute, true
+	default:
+		return 0, false
 	}
 }
 
