@@ -61,6 +61,11 @@ type DownloadConfig struct {
 	UserAgent string
 	// ProgressCallback is called periodically with download progress (optional)
 	ProgressCallback func(bytesRead, totalBytes int64)
+	// HTTPClient is the client used for requests (optional). When nil, the
+	// shared DefaultHTTPClient is used, whose 30-second whole-request timeout
+	// also bounds each attempt. Set it for large downloads that need longer
+	// (bounding attempts with Timeout instead), or to trust a test TLS server.
+	HTTPClient *http.Client
 }
 
 // DefaultDownloadConfig returns a sensible default configuration
@@ -180,9 +185,13 @@ func downloadFile(ctx context.Context, url, destPath string, config *DownloadCon
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", resumeOffset))
 	}
 
-	// Use the shared HTTP client for connection pooling benefits
-	// The timeout is already handled by the context passed to the request
-	client := DefaultHTTPClient()
+	// Use the shared HTTP client for connection pooling benefits unless the
+	// caller supplied its own. The timeout is already handled by the context
+	// passed to the request.
+	client := config.HTTPClient
+	if client == nil {
+		client = DefaultHTTPClient()
+	}
 
 	// Perform request
 	resp, err := client.Do(req) // #nosec G704 -- download URL is from validated config
