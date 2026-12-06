@@ -1,0 +1,767 @@
+package mage
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/magefile/mage/mg"
+
+	"github.com/mrz1836/mage-x/pkg/exec"
+	"github.com/mrz1836/mage-x/pkg/mage/runtimectx"
+)
+
+// Postgres settings, read from the environment by LoadPostgresConfig.
+const (
+	EnvPostgresImage          = "MAGE_X_POSTGRES_IMAGE"
+	EnvPostgresDB             = "MAGE_X_POSTGRES_DB"
+	EnvPostgresUser           = "MAGE_X_POSTGRES_USER"
+	EnvPostgresPassword       = "MAGE_X_POSTGRES_PASSWORD" //nolint:gosec // G101: an environment variable name, not a credential
+	EnvPostgresPort           = "MAGE_X_POSTGRES_PORT"
+	EnvPostgresExtensions     = "MAGE_X_POSTGRES_EXTENSIONS"
+	EnvPostgresInitSQL        = "MAGE_X_POSTGRES_INIT_SQL"
+	EnvPostgresInitDBArgs     = "MAGE_X_POSTGRES_INITDB_ARGS"
+	EnvPostgresURLEnv         = "MAGE_X_POSTGRES_URL_ENV"
+	EnvPostgresHealthRetries  = "MAGE_X_POSTGRES_HEALTH_RETRIES"
+	EnvPostgresHealthInterval = "MAGE_X_POSTGRES_HEALTH_INTERVAL"
+	EnvPostgresHealthTimeout  = "MAGE_X_POSTGRES_HEALTH_TIMEOUT"
+	EnvPostgresContainer      = "MAGE_X_POSTGRES_CONTAINER"
+)
+
+// Postgres defaults. DefaultPostgresPassword is a fixed credential for a
+// disposable test database that only listens on 127.0.0.1; it is not a secret.
+const (
+	DefaultPostgresImage          = "postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328"
+	DefaultPostgresDB             = "test"
+	DefaultPostgresUser           = "test"
+	DefaultPostgresPassword       = "test"
+	DefaultPostgresPort           = 5432
+	DefaultPostgresURLEnv         = "DATABASE_URL"
+	DefaultPostgresHealthRetries  = 10
+	DefaultPostgresHealthInterval = 2 * time.Second
+	DefaultPostgresHealthTimeout  = 5 * time.Second
+)
+
+// PostgresHost is the only address the postgres:* commands use: postgres:up
+// publishes the container's port on it and nowhere else.
+const PostgresHost = "127.0.0.1"
+
+const (
+	// postgresContainerPrefix starts the name of every container postgres:up runs.
+	postgresContainerPrefix = "magex-pg-"
+
+	// postgresContainerHashLength is how many hex digits of the repository
+	// root's sha256 the container name carries.
+	postgresContainerHashLength = 12
+
+	// postgresFingerprintLength is how many hex digits of the settings hash
+	// the config label carries.
+	postgresFingerprintLength = 16
+
+	// postgresMaxNameLength is PostgreSQL's identifier limit (NAMEDATALEN - 1).
+	postgresMaxNameLength = 63
+
+	// postgresMaxImageLength caps MAGE_X_POSTGRES_IMAGE.
+	postgresMaxImageLength = 512
+
+	// postgresMaxContainerLength caps MAGE_X_POSTGRES_CONTAINER.
+	postgresMaxContainerLength = 128
+
+	// postgresMaxHealthRetries caps MAGE_X_POSTGRES_HEALTH_RETRIES.
+	postgresMaxHealthRetries = 1000
+
+	// postgresMaxPort is the highest TCP port.
+	postgresMaxPort = 65535
+
+	// postgresMaxDurationSeconds caps health durations given as bare seconds (one day).
+	postgresMaxDurationSeconds = 86400
+
+	// postgresDefaultTestTarget is the magex target postgres:test runs.
+	postgresDefaultTestTarget = "test"
+)
+
+// Static errors for the postgres namespace.
+var (
+	errPostgresDockerMissing    = errors.New("docker is not installed or not on PATH")
+	errPostgresDockerDaemon     = errors.New("the Docker daemon is not running or not reachable")
+	errPostgresPortInUse        = errors.New("the PostgreSQL host port is already in use")
+	errPostgresNotReady         = errors.New("PostgreSQL did not become ready")
+	errPostgresNoSQLClient      = errors.New("no way to run SQL against PostgreSQL")
+	errPostgresForeignContainer = errors.New("a container with the postgres:up name exists but was not created by magex")
+	errPostgresInspect          = errors.New("unexpected docker inspect output")
+	errPostgresIdentifier       = errors.New("invalid PostgreSQL identifier")
+	errPostgresProtectedDB      = errors.New("refusing to drop a database magex depends on")
+	errPostgresSQLReaderNil     = errors.New("SQL reader is nil")
+	errPostgresTestArg          = errors.New("invalid postgres:test argument")
+	errPostgresArgRejected      = errors.New("command argument rejected")
+)
+
+var (
+	// postgresImagePattern matches an image reference:
+	// [domain[:port]/]path[:tag][@sha256:<64 hex>], following the
+	// distribution reference grammar.
+	postgresImagePattern = regexp.MustCompile(
+		`^(?:(?:[a-zA-Z0-9]|[a-zA-Z0-9][a-zA-Z0-9-]*[a-zA-Z0-9])(?:\.(?:[a-zA-Z0-9]|[a-zA-Z0-9][a-zA-Z0-9-]*[a-zA-Z0-9]))*(?::[0-9]+)?/)?` +
+			`[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*` +
+			`(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?` +
+			`(?:@sha256:[a-f0-9]{64})?$`,
+	)
+
+	// postgresNamePattern matches database and role names: they appear in
+	// argv, URLs, and quoted SQL, so they are kept to plain characters.
+	postgresNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_-]*$`)
+
+	// postgresExtensionPattern matches extension names. It allows "-" on top of
+	// a lowercase identifier so contrib extensions such as uuid-ossp work; the
+	// name is always double-quoted in SQL.
+	postgresExtensionPattern = regexp.MustCompile(`^[a-z_][a-z0-9_-]*$`)
+
+	// postgresIdentifierPattern matches scratch database names for
+	// CreateDatabase and DropDatabase.
+	postgresIdentifierPattern = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)
+
+	// dockerContainerPattern matches a container name or id.
+	dockerContainerPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
+
+	// postgresTestTargetPattern matches the magex test targets postgres:test runs.
+	postgresTestTargetPattern = regexp.MustCompile(`^test(:[A-Za-z][A-Za-z0-9]*)?$`)
+)
+
+// Postgres namespace for disposable PostgreSQL databases used by tests.
+type Postgres mg.Namespace
+
+// PostgresConfig holds the postgres:* settings. LoadPostgresConfig fills it
+// from the MAGE_X_POSTGRES_* environment variables and validates every field,
+// so the helpers that take a PostgresConfig can trust its values.
+type PostgresConfig struct {
+	// Image is the container image postgres:up runs (MAGE_X_POSTGRES_IMAGE).
+	Image string
+
+	// Database, User, and Password are the database the tests use and the
+	// role that owns it. Password is a fixed test credential, not a secret:
+	// the database is disposable and only listens on 127.0.0.1.
+	Database string
+	User     string
+	Password string
+
+	// Port is the host port PostgreSQL listens on at 127.0.0.1.
+	Port int
+
+	// Extensions are created with CREATE EXTENSION IF NOT EXISTS, in order.
+	Extensions []string
+
+	// InitSQL lists SQL files, slash-separated and relative to RepoRoot, that
+	// run in order after the extensions are created.
+	InitSQL []string
+
+	// InitDBArgs is passed to the postgres:up container as POSTGRES_INITDB_ARGS.
+	InitDBArgs string
+
+	// URLEnv names the environment variable that receives the database URL.
+	URLEnv string
+
+	// HealthRetries, HealthInterval, and HealthTimeout bound the readiness
+	// wait: up to HealthRetries checks, HealthInterval apart, each limited to
+	// HealthTimeout.
+	HealthRetries  int
+	HealthInterval time.Duration
+	HealthTimeout  time.Duration
+
+	// Container is an existing container to run pg_isready and psql in with
+	// docker exec (MAGE_X_POSTGRES_CONTAINER), e.g. a GitHub Actions service
+	// container. Empty when not configured.
+	Container string
+
+	// RepoRoot is the absolute directory magex runs in. It names the
+	// postgres:up container and anchors InitSQL.
+	RepoRoot string
+}
+
+// LoadPostgresConfig reads and validates the MAGE_X_POSTGRES_* settings.
+//
+// Every setting is optional; unset or blank values take the defaults:
+// MAGE_X_POSTGRES_IMAGE (DefaultPostgresImage), MAGE_X_POSTGRES_DB, _USER, and
+// _PASSWORD ("test"), MAGE_X_POSTGRES_PORT (5432), MAGE_X_POSTGRES_URL_ENV
+// (DATABASE_URL), MAGE_X_POSTGRES_HEALTH_RETRIES (10), _HEALTH_INTERVAL (2s),
+// and _HEALTH_TIMEOUT (5s). The two durations take whole seconds ("2") or a
+// Go duration ("2s", "500ms"). MAGE_X_POSTGRES_EXTENSIONS and
+// MAGE_X_POSTGRES_INIT_SQL are comma-separated lists.
+//
+// Returns:
+// - The configuration, with RepoRoot set to the absolute working directory
+// - An error naming every invalid setting: a malformed image reference, a
+// port outside 1-65535, an invalid database, user, extension, container, or
+// variable name, an init SQL path that is not a regular file inside the
+// repository, or an invalid number or duration
+//
+// Notes:
+// - magex treats the directory it runs in as the repository root, as every
+// other magex command does
+func LoadPostgresConfig() (PostgresConfig, error) {
+	wd, err := os.Getwd()
+	if err != nil {
+		return PostgresConfig{}, fmt.Errorf("postgres: locate the working directory: %w", err)
+	}
+	return loadPostgresConfig(wd)
+}
+
+// loadPostgresConfig implements LoadPostgresConfig for the repository at dir.
+func loadPostgresConfig(dir string) (PostgresConfig, error) {
+	root, err := filepath.Abs(dir)
+	if err != nil {
+		return PostgresConfig{}, fmt.Errorf("postgres: resolve %s: %w", dir, err)
+	}
+	// Resolve symlinks so /tmp/repo and /private/tmp/repo name one container.
+	if resolved, evalErr := filepath.EvalSymlinks(root); evalErr == nil {
+		root = resolved
+	}
+
+	cfg := PostgresConfig{
+		RepoRoot:   root,
+		InitDBArgs: strings.TrimSpace(os.Getenv(EnvPostgresInitDBArgs)),
+		Password:   os.Getenv(EnvPostgresPassword),
+	}
+	if strings.TrimSpace(cfg.Password) == "" {
+		cfg.Password = DefaultPostgresPassword
+	}
+
+	var errs []error
+	collect := func(err error) {
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	var settingErr error
+	cfg.Image, settingErr = postgresImageSetting()
+	collect(settingErr)
+	cfg.Database, settingErr = postgresNameSetting(EnvPostgresDB, DefaultPostgresDB)
+	collect(settingErr)
+	cfg.User, settingErr = postgresNameSetting(EnvPostgresUser, DefaultPostgresUser)
+	collect(settingErr)
+	cfg.Port, settingErr = envIntRange(EnvPostgresPort, DefaultPostgresPort, 1, postgresMaxPort)
+	collect(settingErr)
+	cfg.Extensions, settingErr = postgresExtensionsSetting()
+	collect(settingErr)
+	cfg.InitSQL, settingErr = postgresInitSQLSetting(root)
+	collect(settingErr)
+	cfg.URLEnv, settingErr = postgresURLEnvSetting()
+	collect(settingErr)
+	cfg.HealthRetries, settingErr = envIntRange(EnvPostgresHealthRetries, DefaultPostgresHealthRetries, 1, postgresMaxHealthRetries)
+	collect(settingErr)
+	cfg.HealthInterval, settingErr = envSecondsOrDuration(EnvPostgresHealthInterval, DefaultPostgresHealthInterval)
+	collect(settingErr)
+	cfg.HealthTimeout, settingErr = postgresHealthTimeoutSetting()
+	collect(settingErr)
+	cfg.Container, settingErr = postgresContainerSetting()
+	collect(settingErr)
+
+	if len(errs) > 0 {
+		return PostgresConfig{}, errors.Join(errs...)
+	}
+	return cfg, nil
+}
+
+// envSetting returns the trimmed value of name, or def when it is unset or blank.
+func envSetting(name, def string) string {
+	if value := strings.TrimSpace(os.Getenv(name)); value != "" {
+		return value
+	}
+	return def
+}
+
+// envIntRange returns the whole number in name, or def when it is unset or
+// blank; the value must lie in [lowest, highest].
+func envIntRange(name string, def, lowest, highest int) (int, error) {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return def, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < lowest || n > highest {
+		return 0, fmt.Errorf("%w: %s=%q must be a whole number from %d to %d", errEnvValueInvalid, name, raw, lowest, highest)
+	}
+	return n, nil
+}
+
+// envSecondsOrDuration returns the duration in name, or def when it is unset
+// or blank. It accepts a bare whole number of seconds ("2" means 2s), the
+// style of the .github/env files magex loads at startup, as well as a Go
+// duration such as 500ms or 2s.
+func envSecondsOrDuration(name string, def time.Duration) (time.Duration, error) {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw != "" && strings.Trim(raw, "0123456789") == "" {
+		seconds, err := strconv.Atoi(raw)
+		if err != nil || seconds > postgresMaxDurationSeconds {
+			return 0, fmt.Errorf("%w: %s=%q must be at most %d seconds", errEnvValueInvalid, name, raw, postgresMaxDurationSeconds)
+		}
+		return time.Duration(seconds) * time.Second, nil
+	}
+	d, err := EnvDuration(name, def)
+	if err != nil {
+		return 0, fmt.Errorf("%w, or a whole number of seconds such as 2", err)
+	}
+	return d, nil
+}
+
+// postgresImageSetting reads MAGE_X_POSTGRES_IMAGE.
+func postgresImageSetting() (string, error) {
+	image := envSetting(EnvPostgresImage, DefaultPostgresImage)
+	if len(image) > postgresMaxImageLength || !postgresImagePattern.MatchString(image) {
+		return "", fmt.Errorf("%w: %s=%q is not an image reference such as postgres:18 or postgres:18@sha256:<digest>",
+			errEnvValueInvalid, EnvPostgresImage, image)
+	}
+	return image, nil
+}
+
+// postgresNameSetting reads a database or role name setting.
+func postgresNameSetting(name, def string) (string, error) {
+	value := envSetting(name, def)
+	if err := validatePostgresName(value); err != nil {
+		return "", fmt.Errorf("%w: %s: %w", errEnvValueInvalid, name, err)
+	}
+	return value, nil
+}
+
+// validatePostgresName checks a database or role name: letters, digits, "_",
+// and "-", starting with a letter or "_", at most 63 characters.
+func validatePostgresName(value string) error {
+	if len(value) > postgresMaxNameLength || !postgresNamePattern.MatchString(value) {
+		return fmt.Errorf("%w: %q must be letters, digits, \"_\", and \"-\", start with a letter or \"_\", and be at most %d characters",
+			errPostgresIdentifier, value, postgresMaxNameLength)
+	}
+	return nil
+}
+
+// postgresExtensionsSetting reads MAGE_X_POSTGRES_EXTENSIONS, dropping duplicates.
+func postgresExtensionsSetting() ([]string, error) {
+	var extensions []string
+	seen := make(map[string]bool)
+	for _, field := range splitCommaList(os.Getenv(EnvPostgresExtensions)) {
+		if len(field) > postgresMaxNameLength || !postgresExtensionPattern.MatchString(field) {
+			return nil, fmt.Errorf("%w: %s: %q must be lowercase letters, digits, \"_\", and \"-\", start with a letter or \"_\", and be at most %d characters",
+				errEnvValueInvalid, EnvPostgresExtensions, field, postgresMaxNameLength)
+		}
+		if !seen[field] {
+			seen[field] = true
+			extensions = append(extensions, field)
+		}
+	}
+	return extensions, nil
+}
+
+// postgresInitSQLSetting reads MAGE_X_POSTGRES_INIT_SQL and checks that every
+// entry is a regular file inside root. The check goes through os.Root, so a
+// symlink that leads out of the repository is rejected too.
+func postgresInitSQLSetting(root string) (files []string, err error) {
+	fields := splitCommaList(os.Getenv(EnvPostgresInitSQL))
+	if len(fields) == 0 {
+		return nil, nil
+	}
+
+	repo, err := os.OpenRoot(root)
+	if err != nil {
+		return nil, fmt.Errorf("%s: open repository root %s: %w", EnvPostgresInitSQL, root, err)
+	}
+	defer func() {
+		if closeErr := repo.Close(); closeErr != nil && err == nil {
+			err = fmt.Errorf("%s: close repository root: %w", EnvPostgresInitSQL, closeErr)
+		}
+	}()
+
+	files = make([]string, 0, len(fields))
+	for _, field := range fields {
+		rel := filepath.ToSlash(filepath.Clean(filepath.FromSlash(field)))
+		if !filepath.IsLocal(filepath.FromSlash(rel)) {
+			return nil, fmt.Errorf("%w: %s: %q must be a path inside the repository, relative to %s",
+				errEnvValueInvalid, EnvPostgresInitSQL, field, root)
+		}
+		info, statErr := repo.Stat(filepath.FromSlash(rel))
+		switch {
+		case errors.Is(statErr, fs.ErrNotExist):
+			return nil, fmt.Errorf("%w: %s: %s does not exist (paths are relative to %s)",
+				errEnvValueInvalid, EnvPostgresInitSQL, rel, root)
+		case statErr != nil:
+			return nil, fmt.Errorf("%w: %s: %s: %w", errEnvValueInvalid, EnvPostgresInitSQL, rel, statErr)
+		case !info.Mode().IsRegular():
+			return nil, fmt.Errorf("%w: %s: %s is not a regular file", errEnvValueInvalid, EnvPostgresInitSQL, rel)
+		}
+		files = append(files, rel)
+	}
+	return files, nil
+}
+
+// postgresURLEnvSetting reads MAGE_X_POSTGRES_URL_ENV. The name must be one
+// ExportEnv accepts.
+func postgresURLEnvSetting() (string, error) {
+	name := envSetting(EnvPostgresURLEnv, DefaultPostgresURLEnv)
+	if err := validateExportName(name); err != nil {
+		return "", fmt.Errorf("%w: %s: %w", errEnvValueInvalid, EnvPostgresURLEnv, err)
+	}
+	return name, nil
+}
+
+// postgresHealthTimeoutSetting reads MAGE_X_POSTGRES_HEALTH_TIMEOUT, which
+// must be positive.
+func postgresHealthTimeoutSetting() (time.Duration, error) {
+	timeout, err := envSecondsOrDuration(EnvPostgresHealthTimeout, DefaultPostgresHealthTimeout)
+	if err != nil {
+		return 0, err
+	}
+	if timeout <= 0 {
+		return 0, fmt.Errorf("%w: %s must be greater than zero", errEnvValueInvalid, EnvPostgresHealthTimeout)
+	}
+	return timeout, nil
+}
+
+// postgresContainerSetting reads MAGE_X_POSTGRES_CONTAINER.
+func postgresContainerSetting() (string, error) {
+	container := envSetting(EnvPostgresContainer, "")
+	if container == "" {
+		return "", nil
+	}
+	if len(container) > postgresMaxContainerLength || !dockerContainerPattern.MatchString(container) {
+		return "", fmt.Errorf("%w: %s=%q is not a container name or id", errEnvValueInvalid, EnvPostgresContainer, container)
+	}
+	return container, nil
+}
+
+// splitCommaList splits a comma-separated setting, trimming entries and
+// dropping empty ones.
+func splitCommaList(s string) []string {
+	var fields []string
+	for _, field := range strings.Split(s, ",") {
+		if field = strings.TrimSpace(field); field != "" {
+			fields = append(fields, field)
+		}
+	}
+	return fields
+}
+
+// URL returns the connection URL of the configured database:
+// postgres://<user>:<password>@127.0.0.1:<port>/<database>?sslmode=disable,
+// with the user and password URL-escaped.
+func (c PostgresConfig) URL() string {
+	return c.URLForDB(c.Database)
+}
+
+// URLForDB returns the connection URL of database name on the configured
+// server, e.g. for a scratch database made with CreateDatabase.
+//
+// Parameters:
+// - name: The database name; it is placed in the URL path as given
+//
+// Returns:
+// - postgres://<user>:<password>@127.0.0.1:<port>/<name>?sslmode=disable, with
+// the user and password URL-escaped
+func (c PostgresConfig) URLForDB(name string) string {
+	return c.connectionURL(name, true)
+}
+
+// connectionURL builds the URL of database name, with or without the password.
+func (c PostgresConfig) connectionURL(name string, withPassword bool) string {
+	u := url.URL{
+		Scheme:   "postgres",
+		User:     url.User(c.User),
+		Host:     c.Address(),
+		Path:     "/" + name,
+		RawQuery: "sslmode=disable",
+	}
+	if withPassword {
+		u.User = url.UserPassword(c.User, c.Password)
+	}
+	return u.String()
+}
+
+// Address returns the server's host:port, e.g. 127.0.0.1:5432.
+func (c PostgresConfig) Address() string {
+	return net.JoinHostPort(PostgresHost, strconv.Itoa(c.Port))
+}
+
+// ContainerName returns the name of the container postgres:up runs for this
+// repository: "magex-pg-" and the first 12 hex digits of the sha256 of
+// RepoRoot, so each checkout gets its own stable container.
+func (c PostgresConfig) ContainerName() string {
+	sum := sha256.Sum256([]byte(c.RepoRoot))
+	return postgresContainerPrefix + hex.EncodeToString(sum[:])[:postgresContainerHashLength]
+}
+
+// fingerprint hashes every setting that shapes the postgres:up container and
+// its initial contents, including the init SQL files' contents, so a change
+// to any of them makes postgres:up recreate the container.
+func (c PostgresConfig) fingerprint() (string, error) {
+	var b strings.Builder
+	for _, part := range []string{
+		c.Image, c.Database, c.User, c.Password, strconv.Itoa(c.Port), c.InitDBArgs, strings.Join(c.Extensions, ","),
+	} {
+		b.WriteString(part)
+		b.WriteByte(0)
+	}
+	for _, rel := range c.InitSQL {
+		sum, err := fileSHA256(filepath.Join(c.RepoRoot, filepath.FromSlash(rel)))
+		if err != nil {
+			return "", fmt.Errorf("hash %s: %w", rel, err)
+		}
+		b.WriteString(rel + "=" + sum)
+		b.WriteByte(0)
+	}
+	sum := sha256.Sum256([]byte(b.String()))
+	return hex.EncodeToString(sum[:])[:postgresFingerprintLength], nil
+}
+
+// quotePostgresIdentifier double-quotes an identifier for SQL, doubling any
+// embedded quote.
+func quotePostgresIdentifier(name string) string {
+	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
+}
+
+// validatePostgresIdentifier checks a scratch database name for
+// CreateDatabase and DropDatabase.
+func validatePostgresIdentifier(name string) error {
+	if len(name) > postgresMaxNameLength || !postgresIdentifierPattern.MatchString(name) {
+		return fmt.Errorf("%w: %q must match ^[a-z_][a-z0-9_]*$ and be at most %d characters",
+			errPostgresIdentifier, name, postgresMaxNameLength)
+	}
+	return nil
+}
+
+// validateCommandArgs rejects arguments the shared command validator
+// considers unsafe. The postgres commands build argv themselves and never use
+// a shell; this is a second line of defense.
+func validateCommandArgs(name string, args []string) error {
+	for i, arg := range args {
+		if err := exec.ValidateCommandArg(arg); err != nil {
+			return fmt.Errorf("%w: %s argument %d %q: %w", errPostgresArgRejected, filepath.Base(name), i+1, arg, err)
+		}
+	}
+	return nil
+}
+
+// ExecSQL runs the SQL read from r against database db.
+//
+// This function performs the following steps:
+// - Picks the client like Setup: `docker exec -i <container> psql` when a
+// container is known (cfg.Container, else the running postgres:up
+// container), else psql on PATH against 127.0.0.1:<port>
+// - Runs psql with ON_ERROR_STOP=1, without reading ~/.psqlrc, and with the SQL
+// on stdin; the SQL is never placed in argv
+//
+// Parameters:
+// - ctx: Cancels psql
+// - cfg: The settings from LoadPostgresConfig
+// - db: The database to run in; empty means cfg.Database
+// - r: The SQL script
+//
+// Returns:
+// - nil when every statement succeeds
+// - An error for an invalid database name, a nil reader, no available client,
+// or the first failing statement (including psql's ERROR line)
+//
+// Side Effects:
+// - Changes the database; psql's output goes to stderr
+//
+// Notes:
+// - Statements run in autocommit mode unless the script opens a transaction
+func ExecSQL(ctx context.Context, cfg PostgresConfig, db string, r io.Reader) error {
+	return newPostgresOps().execSQLAuto(ctx, cfg, db, r)
+}
+
+// CreateDatabase creates the scratch database name on the configured server,
+// e.g. to apply migrations to a throwaway copy.
+//
+// Parameters:
+// - ctx: Cancels psql
+// - cfg: The settings from LoadPostgresConfig
+// - name: The new database; it must match ^[a-z_][a-z0-9_]*$ (at most 63
+// characters) and is double-quoted in SQL
+//
+// Returns:
+// - An error for an invalid name, an existing database, or a failed psql run
+//
+// Side Effects:
+// - Runs CREATE DATABASE "<name>" while connected to cfg.Database
+func CreateDatabase(ctx context.Context, cfg PostgresConfig, name string) error {
+	return newPostgresOps().createDatabase(ctx, cfg, name)
+}
+
+// DropDatabase drops the scratch database name if it exists, disconnecting
+// any sessions still using it.
+//
+// Parameters:
+// - ctx: Cancels psql
+// - cfg: The settings from LoadPostgresConfig
+// - name: The database to drop; it must match ^[a-z_][a-z0-9_]*$ and must not
+// be cfg.Database, postgres, template0, or template1
+//
+// Returns:
+// - nil when the database was dropped or did not exist
+// - An error for an invalid or protected name or a failed psql run
+//
+// Side Effects:
+// - Runs DROP DATABASE IF EXISTS "<name>" WITH (FORCE) while connected to cfg.Database
+func DropDatabase(ctx context.Context, cfg PostgresConfig, name string) error {
+	return newPostgresOps().dropDatabase(ctx, cfg, name)
+}
+
+// Up starts a disposable PostgreSQL container for this repository and prepares it.
+//
+// This function performs the following steps:
+// - Reuses the container when it already runs with the same settings;
+// otherwise removes a stopped or outdated one and runs
+// `docker run --detach` with the port published on 127.0.0.1 only, the data
+// directory on a tmpfs, and the magex owner label
+// - Waits until PostgreSQL accepts connections, creates the extensions, and
+// runs the init SQL files (only for a new container)
+// - Exports the database URL (see Setup)
+//
+// Returns:
+// - An error for invalid settings, missing Docker, a stopped daemon, a busy
+// port, or a failed readiness wait or SQL step; a new container whose setup
+// failed is removed again
+//
+// Side Effects:
+// - Starts a Docker container; progress goes to stderr, and locally the only
+// stdout line is `export <URL_ENV>='<url>'`, so `eval "$(magex postgres:up)"` works
+func (Postgres) Up() error {
+	cfg, err := LoadPostgresConfig()
+	if err != nil {
+		return err
+	}
+	return newPostgresOps().up(runtimectx.Context(), cfg, true)
+}
+
+// Down removes the container postgres:up started for this repository.
+//
+// Returns:
+// - nil when the container was removed or does not exist
+// - An error when Docker is unavailable or a container with that name was not
+// created by magex
+//
+// Side Effects:
+// - Runs `docker rm --force --volumes`
+//
+// Notes:
+// - It never touches MAGE_X_POSTGRES_CONTAINER, e.g. a CI service container
+func (Postgres) Down() error {
+	cfg, err := LoadPostgresConfig()
+	if err != nil {
+		return err
+	}
+	return newPostgresOps().down(runtimectx.Context(), cfg)
+}
+
+// Setup prepares an already running PostgreSQL server for tests.
+//
+// This function performs the following steps:
+// - Waits until it is ready, using `docker exec <container> pg_isready` when a
+// container is known (MAGE_X_POSTGRES_CONTAINER, else the running postgres:up
+// container), else pg_isready on PATH, else a TCP connect loop
+// - Creates the extensions and runs the init SQL files with psql, through
+// `docker exec -i <container> psql` or psql on PATH, SQL on stdin
+// - Exports the URL under MAGE_X_POSTGRES_URL_ENV with ExportEnv: appended to
+// GITHUB_ENV in GitHub Actions, printed as `export NAME='url'` elsewhere
+//
+// Returns:
+// - An error for invalid settings, a readiness timeout, a failed SQL step, or
+// SQL work with neither a container nor psql available
+//
+// Side Effects:
+// - Changes the database; progress goes to stderr
+func (Postgres) Setup() error {
+	cfg, err := LoadPostgresConfig()
+	if err != nil {
+		return err
+	}
+	return newPostgresOps().setupStandalone(runtimectx.Context(), cfg)
+}
+
+// Test runs the repository's tests against a disposable PostgreSQL container.
+//
+// This function performs the following steps:
+// - Runs Up (without exporting anything)
+// - Runs the current magex executable with the test target and the database
+// URL in its environment under MAGE_X_POSTGRES_URL_ENV
+// - Runs Down unless keep=true, also when the tests fail or are canceled
+//
+// Parameters:
+// - args: target=<test target> (default "test", e.g. target=test:race),
+// keep=true to leave the container running; any other argument is passed to
+// the test target unchanged
+//
+// Returns:
+// - nil when the tests pass; an error when they fail or setup fails
+//
+// Side Effects:
+// - Starts and removes a Docker container and runs the test suite
+func (Postgres) Test(args ...string) error {
+	opts, err := parsePostgresTestArgs(args)
+	if err != nil {
+		return err
+	}
+	cfg, err := LoadPostgresConfig()
+	if err != nil {
+		return err
+	}
+	return newPostgresOps().test(runtimectx.Context(), cfg, opts)
+}
+
+// postgresTestOptions are the parsed postgres:test arguments.
+type postgresTestOptions struct {
+	target string
+	keep   bool
+	args   []string
+}
+
+// parsePostgresTestArgs reads target= and keep from args and keeps the rest,
+// in order, for the test target.
+func parsePostgresTestArgs(args []string) (postgresTestOptions, error) {
+	opts := postgresTestOptions{target: postgresDefaultTestTarget}
+	for _, arg := range args {
+		key, value, hasValue := strings.Cut(arg, "=")
+		switch strings.TrimSpace(key) {
+		case "target":
+			target := strings.TrimSpace(value)
+			if !postgresTestTargetPattern.MatchString(target) {
+				return postgresTestOptions{}, fmt.Errorf("%w: target=%q must be test or test:<name>, e.g. target=test:race",
+					errPostgresTestArg, value)
+			}
+			opts.target = target
+		case "keep":
+			keep, err := parseBoolArg(value, hasValue)
+			if err != nil {
+				return postgresTestOptions{}, fmt.Errorf("%w: keep=%q: use keep=true or keep=false", errPostgresTestArg, value)
+			}
+			opts.keep = keep
+		default:
+			opts.args = append(opts.args, arg)
+		}
+	}
+	return opts, nil
+}
+
+// parseBoolArg parses a key=value boolean; a bare key means true.
+func parseBoolArg(value string, hasValue bool) (bool, error) {
+	if !hasValue {
+		return true, nil
+	}
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case trueValue, "1", "yes", "on":
+		return true, nil
+	case falseValue, "0", "no", "off":
+		return false, nil
+	default:
+		return false, errPostgresTestArg
+	}
+}

@@ -630,6 +630,58 @@ export MAGE_X_CI_CONTEXT=20     # Context lines (0-100)
 </details>
 
 <details>
+<summary>🐘 <strong>PostgreSQL Test Databases</strong></summary>
+
+Run tests against a disposable PostgreSQL database in Docker, the same way locally and in CI. Requires Docker; the PostgreSQL client tools are optional.
+
+```bash
+magex postgres:test                       # Start PostgreSQL, run `magex test` with DATABASE_URL set, then remove it
+magex postgres:test target=test:race      # Use another test target; other arguments go to the target
+magex postgres:test keep=true             # Leave the container running afterwards
+eval "$(magex postgres:up)"               # Start (or reuse) the container and set DATABASE_URL in this shell
+magex postgres:down                       # Remove the container
+magex postgres:setup                      # Prepare a server that is already running (e.g. a CI service container)
+```
+
+**Local workflow:** `magex postgres:test` is the one-step version. For a longer session, run
+`eval "$(magex postgres:up)"`, then your tests as often as you like, then `magex postgres:down`.
+`postgres:up` reuses a running container with the same settings, recreates one whose
+settings changed, and prints only the `export DATABASE_URL='...'` line on stdout (progress
+goes to stderr). Each repository gets its own container, `magex-pg-<hash of its path>`.
+
+**Safety:** the container publishes its port on `127.0.0.1` only and keeps its data on a
+tmpfs, so nothing persists. The default user, password, and database are all `test`: a
+fixed test credential, not a secret. The default image is pinned by digest
+(`postgres:18.7@sha256:…`); magex warns when `MAGE_X_POSTGRES_IMAGE` has no digest.
+
+**Extensions and seed SQL:**
+```bash
+export MAGE_X_POSTGRES_EXTENSIONS="pgcrypto,uuid-ossp"   # CREATE EXTENSION IF NOT EXISTS, in order
+export MAGE_X_POSTGRES_INIT_SQL="db/schema.sql,db/seed.sql" # Run in order on a new container
+export MAGE_X_POSTGRES_URL_ENV="DATABASE_URL"             # Variable your tests read
+```
+
+**GitHub Actions:** run PostgreSQL as a service container and let `postgres:setup` wait for it,
+create the extensions, run the init SQL inside it with `docker exec`, and export the URL to
+later steps through `GITHUB_ENV`:
+```yaml
+services:
+  postgres:
+    image: postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+    env: { POSTGRES_DB: test, POSTGRES_USER: test, POSTGRES_PASSWORD: test }
+    ports: ["5432:5432"]
+steps:
+  - run: magex postgres:setup
+    env:
+      MAGE_X_POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+  - run: magex test   # DATABASE_URL is set
+```
+
+All settings and their defaults are listed in [Configuration](docs/CONFIGURATION.md#postgresql-variables).
+
+</details>
+
+<details>
 <summary>✅ <strong>Code Validation & Formatting</strong></summary>
 
 ```bash

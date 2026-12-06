@@ -203,6 +203,14 @@ tags include `integration` in every `magex test:*` run:
 MAGE_X_NETWORK_TESTS=true go test -tags integration ./tests/network/
 ```
 
+Tests that start real Docker containers, such as the `postgres:up` and
+`postgres:down` round trip, live in `tests/docker` and need a running Docker
+daemon plus their own opt-in. The first run pulls the pinned PostgreSQL image:
+
+```bash
+MAGE_X_DOCKER_TESTS=true go test -tags integration ./tests/docker/
+```
+
 ### Benchmarks
 
 ```bash
