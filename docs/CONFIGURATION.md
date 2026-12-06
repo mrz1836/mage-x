@@ -13,6 +13,7 @@ This document provides a comprehensive guide to configuring MAGE-X for your Go p
 - [Security Configuration](#security-configuration)
 - [Deployment Configuration](#deployment-configuration)
 - [Environment Variables](#environment-variables)
+- [OpenAPI Checks](#openapi-checks)
 - [Advanced Configuration](#advanced-configuration)
 - [Configuration Validation](#configuration-validation)
 - [Best Practices](#best-practices)
@@ -735,6 +736,21 @@ export MAGE_X_GENERATE_TIMEOUT="10m"              # generate: limit per module; 
 > `PATH` for the generation command only, so the magex process and later steps are not
 > affected.
 
+### OpenAPI Check Variables
+```bash
+export MAGE_X_OPENAPI_SPECS="api/**/*.yaml,api/**/*.yml,api/**/*.json"  # globs that locate OpenAPI specs (default shown)
+export MAGE_X_OPENAPI_BASE="pr-base"                                     # comparison base: pr-base or last-tag (default pr-base)
+export MAGE_X_OPENAPI_ALLOW_BREAKING_PRE_V1="true"                       # allow breaking changes while the base info.version is below 1.0.0
+export MAGE_X_OPENAPI_ALLOW_BREAKING_ON_MAJOR="true"                     # allow breaking changes when info.version gains a major version
+export MAGE_X_OPENAPI_ALLOW_BREAKING_ON_PATH_VERSION="true"              # allow breaking changes when the path family gains a /vN version
+export MAGE_X_OPENAPI_IGNORE_FILE=""                                     # oasdiff ignore file (default: .oasdiff-ignore when it exists)
+export MAGE_X_OPENAPI_LINT_RULESET=""                                    # vacuum/Spectral ruleset (default: .vacuum.yaml, else .spectral.yaml, else recommended)
+export MAGE_X_OPENAPI_LINT_FAIL_SEVERITY="error"                         # error, warn, info, hint, or none (default error)
+```
+
+> See [OpenAPI Checks](#openapi-checks) for what each setting does and how the
+> breaking-change allow rules work.
+
 ### Legacy Environment Variables
 
 For backward compatibility, these variables are also supported:
@@ -812,6 +828,136 @@ a few constructs still behave differently in `magex`, so keep env-file values si
   text.
 - `KEY='a'b`: quotes must enclose the whole value (optionally followed by a comment);
   otherwise the value is read as unquoted, quotes included.
+
+## 🧩 OpenAPI Checks
+
+`magex openapi:breaking`, `magex openapi:changelog`, and `magex openapi:lint` check the
+OpenAPI 3.x and Swagger 2.0 documents in a repository with pinned versions of
+[oasdiff](https://github.com/oasdiff/oasdiff) and [vacuum](https://github.com/daveshanley/vacuum),
+which magex installs on first use (see [CI Check Tool Variables](#ci-check-tool-variables)).
+They are opt-in: nothing runs them unless you call them, locally or from CI. They behave
+the same in both places: findings are annotations (GitHub workflow commands in Actions,
+`file:line:col: level: [rule] message` lines elsewhere), every command appends a section
+to the job summary when `GITHUB_STEP_SUMMARY` is set, and a failed check exits with
+status 1.
+
+| Setting                                        | Default                                     | Description                                                                                                                                         |
+|------------------------------------------------|---------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------|
+| `MAGE_X_OPENAPI_SPECS`                         | `api/**/*.yaml,api/**/*.yml,api/**/*.json`  | Comma- or newline-separated globs relative to the repository root; `**` spans directories. Matches without a top-level `openapi` or `swagger` key are skipped. |
+| `MAGE_X_OPENAPI_BASE`                          | `pr-base`                                   | `pr-base` uses the detected change base (`MAGE_X_BASE_REF`, the pull request or push event, or `origin/HEAD`); `last-tag` uses the highest `vX.Y.Z` tag reachable from `HEAD`. |
+| `MAGE_X_OPENAPI_ALLOW_BREAKING_PRE_V1`         | `true`                                      | Allow breaking changes while the base spec's `info.version` is below `1.0.0`.                                                                      |
+| `MAGE_X_OPENAPI_ALLOW_BREAKING_ON_MAJOR`       | `true`                                      | Allow breaking changes when `info.version` gains a major version.                                                                                  |
+| `MAGE_X_OPENAPI_ALLOW_BREAKING_ON_PATH_VERSION` | `true`                                     | Allow breaking changes on a versioned path when its path family gains a higher version.                                                            |
+| `MAGE_X_OPENAPI_IGNORE_FILE`                   | empty: `.oasdiff-ignore` if it exists       | oasdiff ignore file, relative to the repository root; a path that does not exist is an error.                                                       |
+| `MAGE_X_OPENAPI_LINT_RULESET`                  | empty: `.vacuum.yaml`, else `.spectral.yaml` | vacuum or Spectral ruleset. With neither file (`.yml` and `.spectral.json` are also found), vacuum's recommended rules apply.                      |
+| `MAGE_X_OPENAPI_LINT_FAIL_SEVERITY`            | `error`                                     | Lowest vacuum severity that fails `openapi:lint`: `error`, `warn`, `info`, `hint`, or `none`.                                                      |
+| `MAGE_X_OASDIFF_VERSION`, `MAGE_X_VACUUM_VERSION` | `v1.42.0`, `v0.43.0`                     | Tool versions; see [CI Check Tool Variables](#ci-check-tool-variables).                                                                            |
+
+Booleans accept `true`/`false`, `1`/`0`, `yes`/`no`, and `on`/`off`; any other value is a
+configuration error. For local use, `openapi:breaking` and `openapi:changelog` accept
+`base=<ref>` (compare against that ref, or its merge-base with `HEAD`, instead of the
+configured base) and all three commands accept `spec=<path or glob>` (check only those
+specs).
+
+### Which specs are compared, and when
+
+- **Specs.** Every file the globs match that has a top-level `openapi` or `swagger` key
+  (YAML or JSON). Shared schema files and other YAML under `api/` are skipped as specs. A
+  file that does not parse but looks like a spec is still checked, so a syntax error
+  fails in the tool instead of reading as a removed spec. When the globs match no spec at
+  all, the command fails with a configuration error that names the setting.
+- **Base.** With `pr-base`, the base comes from `MAGE_X_BASE_REF`, the pull request or push
+  event, or `origin/HEAD` (see [`MAGE_X_BASE_REF`](#ci-check-tool-variables)); with
+  `last-tag` it is the latest release tag and `MAGE_X_BASE_REF` is not used. When there is
+  no base, the check passes with a notice that says so. When `HEAD` is the tagged commit,
+  `last-tag` finds nothing changed.
+- **Relevant changes.** The check runs only when a committed change since the base
+  (`git diff <base> HEAD`, deletions included) matches the spec globs or lies inside the
+  directory of a spec, where external `$ref` targets usually live. Otherwise it passes
+  with a notice. Shared files elsewhere count when the globs match them, for example
+  `MAGE_X_OPENAPI_SPECS="api/**/*.yaml,shared/schemas/*.yaml"`. With `spec=<path>` the
+  named specs are compared regardless, which also covers uncommitted edits.
+- **Comparison.** The base commit is checked out into a temporary git worktree, so
+  external `$ref`s resolve against the base tree, and every spec present at the base
+  and/or `HEAD` is compared. A spec that is new since the base passes with a notice. A
+  spec that was removed (or no longer has an `openapi` or `swagger` key) is a breaking
+  change, `api-spec-removed`, unless the pre-v1 rule allows it.
+- **oasdiff configuration.** oasdiff runs from the repository root, so a committed
+  `.oasdiff.yaml` applies (severity levels, deprecation days, path filters). magex always
+  sets the output format, disables composed mode and uploads, and passes the ignore file
+  itself, overriding those keys.
+
+### Breaking-change allow rules
+
+oasdiff rates each change as an error (breaking) or a warning (may break clients). A
+breaking change passes when **any enabled rule** matches it; it is then reported as a
+`warning` annotation that lists every rule that matched, for example
+`[allowed by major version bump (1.4.0 -> 2.0.0)]`. oasdiff warnings are reported as
+`warning` annotations and never fail the check. Every remaining breaking change is an
+`error` annotation on the spec (or on the external `$ref` file and line oasdiff reports),
+a row in the job summary table, and makes the command exit with status 1.
+
+1. **Pre-v1** (`MAGE_X_OPENAPI_ALLOW_BREAKING_PRE_V1`). The **base** spec's `info.version`
+   has major version 0. Versions are parsed leniently: `0.3`, `v0.3.1`, and `0.3.1-beta`
+   are all pre-v1. A version that does not parse (`latest`, `1.x`, or none at all) means
+   the rule does not apply, and a notice says so.
+2. **Major version bump** (`MAGE_X_OPENAPI_ALLOW_BREAKING_ON_MAJOR`). The `HEAD`
+   `info.version` has a higher major version than the base: `1.4.0` to `2.0.0` allows the
+   change, `1.4.0` to `1.5.0` does not.
+3. **Path version bump** (`MAGE_X_OPENAPI_ALLOW_BREAKING_ON_PATH_VERSION`), per path
+   family. A path's family is everything before its first segment that is `v` followed by
+   digits. A breaking change on a versioned path is allowed when the highest version of
+   its family at `HEAD` is higher than at the base. Unversioned paths never match.
+
+   | Path                 | Family     | Version     |
+   |----------------------|------------|-------------|
+   | `/v1/users`          | `/`        | 1           |
+   | `/v10/users`         | `/`        | 10          |
+   | `/admin/v1/users`    | `/admin/`  | 1           |
+   | `/api/v2beta/users`  | none       | unversioned |
+   | `/users`             | none       | unversioned |
+
+   For example, when the base has `/v1/users` and `/admin/v1/stats` and `HEAD` replaces
+   `/v1/users` with `/v2/users`, removing `/v1/users` is allowed (family `/` went from v1
+   to v2), but a breaking change to `/admin/v1/stats` is not (family `/admin/` is still
+   at v1).
+4. **Ignore file** (`MAGE_X_OPENAPI_IGNORE_FILE`, default `.oasdiff-ignore`). Changes the
+   oasdiff ignore file covers. oasdiff matches a line, case-insensitively, when it
+   contains the change's method, path, and description:
+
+   ```text
+   # .oasdiff-ignore
+   GET /admin/v1/stats api path removed without deprecation
+   GET /v1/users removed the required property `email` from the response with the `200` status
+   ```
+
+   magex runs oasdiff once without and once with the file, so ignored changes are still
+   reported, as warnings, instead of disappearing.
+
+A removed spec can only be allowed by the pre-v1 rule, since the other rules need a
+`HEAD` spec to compare with.
+
+### Results and exit codes
+
+| Situation                                                     | Output                                                                                  | Exit |
+|---------------------------------------------------------------|-----------------------------------------------------------------------------------------|------|
+| A breaking change no rule allows                              | `error` annotation per change, summary table, `breaking OpenAPI changes are not allowed` | 1    |
+| Every breaking change is allowed                              | `warning` annotation per change with `[allowed by ...]`                                  | 0    |
+| Only compatible changes                                       | No annotations; the summary says "No breaking changes."                                  | 0    |
+| No base, or no relevant change since the base                 | `notice` saying why the check was skipped                                                | 0    |
+| The globs match no spec                                       | Configuration error naming `MAGE_X_OPENAPI_SPECS` (or `spec=`)                           | 1    |
+| Invalid setting or parameter, or git, oasdiff, or vacuum fails | The error, also as an `error` annotation in GitHub Actions                              | 1    |
+
+**`openapi:changelog`** writes oasdiff's markdown changelog for every changed spec to the
+job summary in GitHub Actions and to stdout elsewhere. Unchanged specs are listed by name,
+and new or removed specs are noted. It never fails because of breaking changes, only on
+configuration or tool errors.
+
+**`openapi:lint`** runs vacuum on every spec the globs match, with the resolved ruleset.
+Findings at or above `MAGE_X_OPENAPI_LINT_FAIL_SEVERITY` are `error` annotations and fail
+the command; other `error` and `warn` findings are `warning` annotations, and `info` and
+`hint` findings are notices. The job summary has a per-spec count table and the failing
+findings. vacuum's update check is disabled.
 
 ## ⚙️ Advanced Configuration
 

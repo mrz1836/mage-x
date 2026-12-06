@@ -1,0 +1,601 @@
+package mage
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// errFakeToolStart is returned by fake tool runners that simulate a tool that
+// could not be started.
+var errFakeToolStart = errors.New("fake tool could not start")
+
+// isolateOpenapiEnv clears every setting the openapi commands read, including
+// the GitHub Actions variables, so the developer's or CI's environment cannot
+// change a test's outcome.
+func isolateOpenapiEnv(t *testing.T) {
+	t.Helper()
+	for _, name := range []string{
+		EnvOpenapiSpecs, EnvOpenapiBase, EnvOpenapiAllowBreakingPreV1, EnvOpenapiAllowBreakingOnMajor,
+		EnvOpenapiAllowBreakingOnPathVersion, EnvOpenapiIgnoreFile, EnvOpenapiLintRuleset,
+		EnvOpenapiLintFailSeverity, envGitHubActions, envGitHubStepSummary,
+	} {
+		t.Setenv(name, "")
+	}
+}
+
+// fakeOpenapiTools stands in for EnsureGoTool and the tool runner. It records
+// every install and run and answers runs from handler.
+type fakeOpenapiTools struct {
+	installs []string
+	calls    [][]string
+	dirs     []string
+	handler  func(bin string, args []string) (toolRun, error)
+}
+
+// ensure records the install and returns a fake absolute path.
+func (f *fakeOpenapiTools) ensure(_ context.Context, spec GoTool) (string, error) {
+	f.installs = append(f.installs, spec.Name)
+	return "/fake/bin/" + spec.Binary, nil
+}
+
+// run records the run and delegates to handler.
+func (f *fakeOpenapiTools) run(_ context.Context, dir, bin string, args []string) (toolRun, error) {
+	f.calls = append(f.calls, append([]string{bin}, args...))
+	f.dirs = append(f.dirs, dir)
+	if f.handler == nil {
+		return toolRun{stdout: []byte("[]")}, nil
+	}
+	return f.handler(bin, args)
+}
+
+// openapiTestHarness is a runner wired to fake tools, with its output captured.
+type openapiTestHarness struct {
+	runner  *openapiRunner
+	tools   *fakeOpenapiTools
+	out     *bytes.Buffer
+	summary string
+}
+
+// newOpenapiTestHarness returns a runner with fake tools. When actions is true
+// it behaves as in GitHub Actions and writes the job summary to h.summary.
+func newOpenapiTestHarness(t *testing.T, actions bool, handler func(bin string, args []string) (toolRun, error)) *openapiTestHarness {
+	t.Helper()
+	env := map[string]string{}
+	h := &openapiTestHarness{tools: &fakeOpenapiTools{handler: handler}}
+	if actions {
+		h.summary = filepath.Join(t.TempDir(), "summary.md")
+		env[envGitHubActions] = trueValue
+		env[envGitHubStepSummary] = h.summary
+	}
+	out, buf := testActionsOutput(env, nil)
+	h.out = buf
+	h.runner = &openapiRunner{ensureTool: h.tools.ensure, runTool: h.tools.run, out: out}
+	return h
+}
+
+// summaryText returns the job summary written so far.
+func (h *openapiTestHarness) summaryText(t *testing.T) string {
+	t.Helper()
+	data, err := os.ReadFile(h.summary)
+	if errors.Is(err, os.ErrNotExist) {
+		return ""
+	}
+	require.NoError(t, err)
+	return string(data)
+}
+
+// testOpenapiSpec renders a minimal OpenAPI 3 document with one GET per path.
+func testOpenapiSpec(version string, paths ...string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "openapi: 3.0.3\ninfo:\n  title: Test API\n  version: %q\npaths:\n", version)
+	if len(paths) == 0 {
+		b.WriteString("  {}\n")
+	}
+	for _, p := range paths {
+		fmt.Fprintf(&b, "  %s:\n    get:\n      responses:\n        \"200\":\n          description: ok\n", p)
+	}
+	return b.String()
+}
+
+// readOpenapiSample reads a real tool output sample from testdata/openapi. Call
+// it before a test changes the working directory.
+func readOpenapiSample(t *testing.T, name string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("testdata", "openapi", name)) //nolint:gosec // G304: fixed test fixture
+	require.NoError(t, err)
+	return data
+}
+
+func TestParseOpenapiDocument(t *testing.T) {
+	tests := []struct {
+		name        string
+		input       string
+		wantSpec    bool
+		wantVersion string
+		wantPaths   []string
+		wantErr     bool
+	}{
+		{
+			name:        "openapi 3 yaml",
+			input:       testOpenapiSpec("1.2.0", "/v1/users", "/admin/v1/stats"),
+			wantSpec:    true,
+			wantVersion: "1.2.0",
+			wantPaths:   []string{"/v1/users", "/admin/v1/stats"},
+		},
+		{
+			name:        "swagger 2 yaml",
+			input:       "swagger: \"2.0\"\ninfo:\n  title: t\n  version: v0.3.1\npaths:\n  /pets: {}\n",
+			wantSpec:    true,
+			wantVersion: "v0.3.1",
+			wantPaths:   []string{"/pets"},
+		},
+		{
+			name:        "tab indented json",
+			input:       "{\n\t\"openapi\": \"3.1.0\",\n\t\"info\": {\n\t\t\"version\": \"0.3\"\n\t},\n\t\"paths\": {\"/v2/a\": {}}\n}\n",
+			wantSpec:    true,
+			wantVersion: "0.3",
+			wantPaths:   []string{"/v2/a"},
+		},
+		{
+			name:        "numeric version keeps its text",
+			input:       "openapi: 3.0.3\ninfo:\n  version: 1.0\npaths: {}\n",
+			wantSpec:    true,
+			wantVersion: "1.0",
+			wantPaths:   []string{},
+		},
+		{
+			name:     "missing info",
+			input:    "openapi: 3.0.3\npaths: {}\n",
+			wantSpec: true,
+		},
+		{
+			name:  "plain yaml config",
+			input: "name: service\nreplicas: 3\n",
+		},
+		{
+			name:  "nested openapi key only",
+			input: "spec:\n  openapi: 3.0.3\n",
+		},
+		{
+			name:  "top-level list",
+			input: "- openapi\n- swagger\n",
+		},
+		{
+			name: "empty file",
+		},
+		{
+			name:    "invalid yaml",
+			input:   "openapi: 3.0.3\ninfo: [\n",
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			doc, isSpec, err := parseOpenapiDocument([]byte(tt.input))
+			if tt.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantSpec, isSpec)
+			assert.Equal(t, tt.wantVersion, doc.version)
+			if tt.wantPaths != nil {
+				assert.Equal(t, tt.wantPaths, doc.paths)
+			}
+		})
+	}
+}
+
+func TestDiscoverOpenapiSpecs(t *testing.T) {
+	root := t.TempDir()
+	files := map[string]string{
+		"api/openapi.yaml":        testOpenapiSpec("1.0.0", "/v1/a"),
+		"api/v2/openapi.json":     `{"openapi": "3.0.3", "info": {"version": "2.0.0"}, "paths": {}}`,
+		"api/schemas/user.yaml":   "type: object\nproperties:\n  id:\n    type: string\n",
+		"api/config.yml":          "name: service\n",
+		"api/broken.yaml":         "openapi: 3.0.3\ninfo: [\n",
+		"api/broken-other.yaml":   "name: [\n",
+		"docs/openapi.yaml":       testOpenapiSpec("1.0.0"),
+		"api/notes.txt":           "openapi: 3.0.3\n",
+		"api/nested/deep/x.yml":   "swagger: \"2.0\"\n",
+		"api/nested/deep/y.yamlx": "openapi: 3.0.3\n",
+	}
+	for name, content := range files {
+		full := filepath.Join(root, filepath.FromSlash(name))
+		require.NoError(t, os.MkdirAll(filepath.Dir(full), 0o750))
+		require.NoError(t, os.WriteFile(full, []byte(content), 0o600))
+	}
+
+	patterns, err := ParseGlobList(DefaultOpenapiSpecs)
+	require.NoError(t, err)
+	specs, err := discoverOpenapiSpecs(root, patterns)
+	require.NoError(t, err)
+
+	assert.Equal(t, []string{
+		"api/broken.yaml", "api/nested/deep/x.yml", "api/openapi.yaml", "api/v2/openapi.json",
+	}, slices.Sorted(maps.Keys(specs)))
+	assert.Equal(t, "1.0.0", specs["api/openapi.yaml"].version)
+	assert.Equal(t, "2.0.0", specs["api/v2/openapi.json"].version)
+	assert.Empty(t, specs["api/broken.yaml"].version, "an unparseable spec is kept without details")
+
+	t.Run("missing root", func(t *testing.T) {
+		_, err := discoverOpenapiSpecs(filepath.Join(root, "missing"), patterns)
+		require.Error(t, err)
+	})
+}
+
+func TestLoadOpenapiSpecSettings(t *testing.T) {
+	t.Run("default globs", func(t *testing.T) {
+		isolateOpenapiEnv(t)
+		cfg, err := loadOpenapiSpecSettings(map[string]string{})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"api/**/*.yaml", "api/**/*.yml", "api/**/*.json"}, cfg.patterns)
+		assert.False(t, cfg.explicit)
+		assert.Contains(t, cfg.source, EnvOpenapiSpecs)
+	})
+
+	t.Run("custom globs", func(t *testing.T) {
+		isolateOpenapiEnv(t)
+		t.Setenv(EnvOpenapiSpecs, "spec/openapi.yaml,\n services/*/api.json")
+		cfg, err := loadOpenapiSpecSettings(map[string]string{})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"spec/openapi.yaml", "services/*/api.json"}, cfg.patterns)
+	})
+
+	t.Run("invalid glob names the setting", func(t *testing.T) {
+		isolateOpenapiEnv(t)
+		t.Setenv(EnvOpenapiSpecs, "/etc/openapi.yaml")
+		_, err := loadOpenapiSpecSettings(map[string]string{})
+		require.ErrorIs(t, err, errOpenapiSetting)
+		assert.Contains(t, err.Error(), EnvOpenapiSpecs)
+	})
+
+	t.Run("list without globs", func(t *testing.T) {
+		isolateOpenapiEnv(t)
+		t.Setenv(EnvOpenapiSpecs, " , ,")
+		_, err := loadOpenapiSpecSettings(map[string]string{})
+		require.ErrorIs(t, err, errOpenapiSetting)
+	})
+
+	t.Run("spec parameter overrides the setting", func(t *testing.T) {
+		isolateOpenapiEnv(t)
+		t.Setenv(EnvOpenapiSpecs, "other/*.yaml")
+		cfg, err := loadOpenapiSpecSettings(map[string]string{openapiParamSpec: "api/openapi.yaml"})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"api/openapi.yaml"}, cfg.patterns)
+		assert.True(t, cfg.explicit)
+	})
+
+	t.Run("invalid spec parameter", func(t *testing.T) {
+		isolateOpenapiEnv(t)
+		_, err := loadOpenapiSpecSettings(map[string]string{openapiParamSpec: "../api.yaml"})
+		require.ErrorIs(t, err, errOpenapiParam)
+		_, err = loadOpenapiSpecSettings(map[string]string{openapiParamSpec: ""})
+		require.ErrorIs(t, err, errOpenapiParam)
+	})
+}
+
+func TestLoadOpenapiCompareSettings(t *testing.T) {
+	tests := []struct {
+		name     string
+		env      string
+		params   map[string]string
+		wantMode string
+		wantBase string
+		wantErr  error
+	}{
+		{name: "default is pr-base", wantMode: OpenapiBasePRBase},
+		{name: "last-tag", env: OpenapiBaseLastTag, wantMode: OpenapiBaseLastTag},
+		{name: "unknown mode", env: "tags", wantErr: errOpenapiSetting},
+		{name: "base parameter", params: map[string]string{openapiParamBase: "origin/main"}, wantMode: OpenapiBasePRBase, wantBase: "origin/main"},
+		{name: "option-like base parameter", params: map[string]string{openapiParamBase: "--output=x"}, wantErr: errOpenapiParam},
+		{name: "empty base parameter", params: map[string]string{openapiParamBase: ""}, wantErr: errOpenapiParam},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			isolateOpenapiEnv(t)
+			t.Setenv(EnvOpenapiBase, tt.env)
+			params := tt.params
+			if params == nil {
+				params = map[string]string{}
+			}
+			cfg, err := loadOpenapiCompareSettings(params)
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantMode, cfg.baseMode)
+			assert.Equal(t, tt.wantBase, cfg.baseParam)
+		})
+	}
+}
+
+func TestParseOpenapiParams(t *testing.T) {
+	params, err := parseOpenapiParams(openapiCmdBreaking, []string{"base=main", "spec=api/a.yaml"}, openapiParamBase, openapiParamSpec)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"base": "main", "spec": "api/a.yaml"}, params)
+
+	_, err = parseOpenapiParams(openapiCmdLint, []string{"base=main"}, openapiParamSpec)
+	require.ErrorIs(t, err, errOpenapiParam)
+	assert.Contains(t, err.Error(), `"base"`)
+
+	_, err = parseOpenapiParams(openapiCmdLint, []string{"verbose"}, openapiParamSpec)
+	require.ErrorIs(t, err, errOpenapiParam)
+}
+
+func TestRelevantOpenapiChanges(t *testing.T) {
+	patterns := []string{"api/**/*.yaml"}
+	specs := []string{"api/v1/openapi.yaml", "api/admin/openapi.yaml"}
+	changes := []FileChange{
+		{Path: "api/v1/openapi.yaml", Status: ChangeModified},
+		{Path: "api/v1/schemas/user.json", Status: ChangeModified},
+		{Path: "api/shared/common.yaml", Status: ChangeAdded},
+		{Path: "api/old/openapi.yaml", Status: ChangeDeleted},
+		{Path: "api/shared/README.md", Status: ChangeModified},
+		{Path: "cmd/main.go", Status: ChangeModified},
+	}
+
+	relevant := relevantOpenapiChanges(changes, patterns, specs)
+	paths := make([]string, 0, len(relevant))
+	for _, change := range relevant {
+		paths = append(paths, change.Path)
+	}
+	assert.Equal(t, []string{
+		"api/v1/openapi.yaml", "api/v1/schemas/user.json", "api/shared/common.yaml", "api/old/openapi.yaml",
+	}, paths)
+
+	t.Run("spec at the repository root makes every change relevant", func(t *testing.T) {
+		assert.Len(t, relevantOpenapiChanges(changes, []string{"openapi.yaml"}, []string{"openapi.yaml"}), len(changes))
+	})
+
+	t.Run("no changes", func(t *testing.T) {
+		assert.Empty(t, relevantOpenapiChanges(nil, patterns, specs))
+	})
+}
+
+func TestRepoRelativePath(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "api", "schemas"), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "api", "schemas", "user.yaml"), []byte("x"), 0o600))
+
+	tests := []struct {
+		name   string
+		path   string
+		want   string
+		wantOK bool
+	}{
+		{name: "relative", path: "api/openapi.yaml", want: "api/openapi.yaml", wantOK: true},
+		{name: "absolute inside", path: filepath.Join(root, "api", "schemas", "user.yaml"), want: "api/schemas/user.yaml", wantOK: true},
+		{name: "slash separated absolute", path: filepath.ToSlash(filepath.Join(root, "api", "x.yaml")), want: "api/x.yaml", wantOK: true},
+		{name: "outside", path: filepath.Join(filepath.Dir(root), "elsewhere.yaml")},
+		{name: "parent escape", path: "../elsewhere.yaml"},
+		{name: "root itself", path: root},
+		{name: "empty", path: " "},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := repoRelativePath(root, tt.path)
+			assert.Equal(t, tt.wantOK, ok)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+
+	t.Run("through a symlinked root", func(t *testing.T) {
+		link := filepath.Join(t.TempDir(), "link")
+		if err := os.Symlink(root, link); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		got, ok := repoRelativePath(link, filepath.Join(root, "api", "schemas", "user.yaml"))
+		assert.True(t, ok)
+		assert.Equal(t, "api/schemas/user.yaml", got)
+	})
+}
+
+func TestResolveRepoFile(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, ".spectral.yaml"), []byte("extends: []\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "rules.yaml"), []byte("rules: {}\n"), 0o600))
+	require.NoError(t, os.Mkdir(filepath.Join(root, "dir"), 0o750))
+
+	t.Run("explicit relative file", func(t *testing.T) {
+		got, err := resolveRepoFile(root, EnvOpenapiLintRuleset, "rules.yaml")
+		require.NoError(t, err)
+		assert.Equal(t, filepath.Join(root, "rules.yaml"), got)
+	})
+
+	t.Run("explicit absolute file", func(t *testing.T) {
+		abs := filepath.Join(root, "rules.yaml")
+		got, err := resolveRepoFile(root, EnvOpenapiLintRuleset, abs)
+		require.NoError(t, err)
+		assert.Equal(t, abs, got)
+	})
+
+	t.Run("explicit missing file names the setting", func(t *testing.T) {
+		_, err := resolveRepoFile(root, EnvOpenapiIgnoreFile, "missing-ignore.txt")
+		require.ErrorIs(t, err, errOpenapiSetting)
+		assert.Contains(t, err.Error(), EnvOpenapiIgnoreFile)
+	})
+
+	t.Run("explicit directory", func(t *testing.T) {
+		_, err := resolveRepoFile(root, EnvOpenapiIgnoreFile, "dir")
+		require.ErrorIs(t, err, errOpenapiSetting)
+	})
+
+	t.Run("first existing default", func(t *testing.T) {
+		got, err := resolveRepoFile(root, EnvOpenapiLintRuleset, "", openapiRulesetDefaults()...)
+		require.NoError(t, err)
+		assert.Equal(t, filepath.Join(root, ".spectral.yaml"), got)
+
+		require.NoError(t, os.WriteFile(filepath.Join(root, ".vacuum.yaml"), []byte("rules: {}\n"), 0o600))
+		got, err = resolveRepoFile(root, EnvOpenapiLintRuleset, "", openapiRulesetDefaults()...)
+		require.NoError(t, err)
+		assert.Equal(t, filepath.Join(root, ".vacuum.yaml"), got, ".vacuum.yaml takes precedence over .spectral.yaml")
+	})
+
+	t.Run("no default", func(t *testing.T) {
+		got, err := resolveRepoFile(root, EnvOpenapiIgnoreFile, "", DefaultOpenapiIgnoreFile)
+		require.NoError(t, err)
+		assert.Empty(t, got)
+	})
+}
+
+func TestRunOpenapiTool(t *testing.T) {
+	dir, _ := newGitTestRepo(t)
+
+	t.Run("success", func(t *testing.T) {
+		run, err := runOpenapiTool(t.Context(), dir, CmdGit, []string{"rev-parse", "--is-inside-work-tree"})
+		require.NoError(t, err)
+		assert.Equal(t, 0, run.exitCode)
+		assert.Equal(t, "true\n", string(run.stdout))
+	})
+
+	t.Run("non-zero exit is not an error", func(t *testing.T) {
+		run, err := runOpenapiTool(t.Context(), dir, CmdGit, []string{"rev-parse", "--verify", "no-such-ref"})
+		require.NoError(t, err)
+		assert.NotEqual(t, 0, run.exitCode)
+		assert.NotEmpty(t, run.stderr)
+	})
+
+	t.Run("missing binary is an error", func(t *testing.T) {
+		_, err := runOpenapiTool(t.Context(), dir, filepath.Join(dir, "no-such-tool"), nil)
+		require.Error(t, err)
+	})
+
+	t.Run("rejected argument", func(t *testing.T) {
+		_, err := runOpenapiTool(t.Context(), dir, CmdGit, []string{"status;rm"})
+		require.Error(t, err)
+	})
+}
+
+func TestResolveOpenapiBase(t *testing.T) {
+	t.Run("base parameter uses the merge-base", func(t *testing.T) {
+		dir, initial := newGitTestRepo(t)
+		runGit(t, dir, "checkout", "-q", "-b", "feature")
+		commitFiles(t, dir, "feature", map[string]string{"a.txt": "a\n"})
+
+		base, ok, _, err := resolveOpenapiBase(t.Context(), openapiCompareSettings{baseParam: "master"})
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.Equal(t, initial, base.Commit)
+		assert.Equal(t, baseRefFromParam, base.Source)
+	})
+
+	t.Run("unknown base parameter", func(t *testing.T) {
+		newGitTestRepo(t)
+		_, _, _, err := resolveOpenapiBase(t.Context(), openapiCompareSettings{baseParam: "no-such-branch"})
+		require.ErrorIs(t, err, errOpenapiParam)
+	})
+
+	t.Run("last-tag", func(t *testing.T) {
+		dir, initial := newGitTestRepo(t)
+		runGit(t, dir, "tag", "v1.2.0")
+		commitFiles(t, dir, "after tag", map[string]string{"a.txt": "a\n"})
+
+		base, ok, _, err := resolveOpenapiBase(t.Context(), openapiCompareSettings{baseMode: OpenapiBaseLastTag})
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.Equal(t, initial, base.Commit)
+		assert.Equal(t, "v1.2.0", base.Ref)
+		assert.Equal(t, baseRefFromLastTag, base.Source)
+	})
+
+	t.Run("last-tag without tags", func(t *testing.T) {
+		newGitTestRepo(t)
+		_, ok, reason, err := resolveOpenapiBase(t.Context(), openapiCompareSettings{baseMode: OpenapiBaseLastTag})
+		require.NoError(t, err)
+		assert.False(t, ok)
+		assert.Contains(t, reason, "no vX.Y.Z release tag")
+	})
+
+	t.Run("pr-base from MAGE_X_BASE_REF", func(t *testing.T) {
+		dir, initial := newGitTestRepo(t)
+		commitFiles(t, dir, "second", map[string]string{"a.txt": "a\n"})
+		t.Setenv(EnvBaseRef, initial)
+
+		base, ok, _, err := resolveOpenapiBase(t.Context(), openapiCompareSettings{baseMode: OpenapiBasePRBase})
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.Equal(t, initial, base.Commit)
+	})
+
+	t.Run("pr-base without a base", func(t *testing.T) {
+		newGitTestRepo(t)
+		_, ok, reason, err := resolveOpenapiBase(t.Context(), openapiCompareSettings{baseMode: OpenapiBasePRBase})
+		require.NoError(t, err)
+		assert.False(t, ok)
+		assert.Contains(t, reason, "no comparison base found")
+	})
+}
+
+func TestOpenapiNamespaceMethods(t *testing.T) {
+	isolateOpenapiEnv(t)
+	dir, _ := newGitTestRepo(t)
+	commitFiles(t, dir, "spec", map[string]string{"api/openapi.yaml": testOpenapiSpec("1.0.0", "/v1/a")})
+
+	t.Run("breaking and changelog skip without a base", func(t *testing.T) {
+		var errBreaking, errChangelog error
+		out := captureActionsStdout(t, func() {
+			errBreaking = Openapi{}.Breaking()
+			errChangelog = Openapi{}.Changelog()
+		})
+		require.NoError(t, errBreaking)
+		require.NoError(t, errChangelog)
+		assert.Contains(t, out, "notice: openapi:breaking skipped: no comparison base found")
+		assert.Contains(t, out, "notice: openapi:changelog skipped: no comparison base found")
+	})
+
+	t.Run("lint rejects an unknown parameter", func(t *testing.T) {
+		require.ErrorIs(t, Openapi{}.Lint("base=main"), errOpenapiParam)
+	})
+
+	t.Run("errors are annotated in actions", func(t *testing.T) {
+		t.Setenv(envGitHubActions, trueValue)
+		var err error
+		out := captureActionsStdout(t, func() { err = Openapi{}.Breaking("bse=main") })
+		require.ErrorIs(t, err, errOpenapiParam)
+		assert.Contains(t, out, "::error title=openapi%3Abreaking::invalid openapi parameter")
+	})
+}
+
+func TestOpenapiAnnotateFailure(t *testing.T) {
+	errGeneric := fmt.Errorf("%w: bad value", errOpenapiSetting)
+
+	t.Run("actions annotates configuration errors", func(t *testing.T) {
+		h := newOpenapiTestHarness(t, true, nil)
+		err := h.runner.annotateFailure(openapiCmdLint, errGeneric)
+		require.ErrorIs(t, err, errOpenapiSetting)
+		assert.Equal(t, "::error title=openapi%3Alint::invalid openapi setting: bad value\n", h.out.String())
+	})
+
+	t.Run("actions does not repeat check findings", func(t *testing.T) {
+		h := newOpenapiTestHarness(t, true, nil)
+		err := h.runner.annotateFailure(openapiCmdBreaking, fmt.Errorf("%w: 2 changes", errOpenapiBreaking))
+		require.ErrorIs(t, err, errOpenapiBreaking)
+		assert.Empty(t, h.out.String())
+	})
+
+	t.Run("locally the error is only returned", func(t *testing.T) {
+		h := newOpenapiTestHarness(t, false, nil)
+		require.ErrorIs(t, h.runner.annotateFailure(openapiCmdLint, errGeneric), errOpenapiSetting)
+		assert.Empty(t, h.out.String())
+	})
+
+	t.Run("success", func(t *testing.T) {
+		h := newOpenapiTestHarness(t, true, nil)
+		require.NoError(t, h.runner.annotateFailure(openapiCmdLint, nil))
+	})
+}

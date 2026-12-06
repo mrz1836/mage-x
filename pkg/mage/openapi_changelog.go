@@ -1,0 +1,178 @@
+package mage
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"strings"
+
+	"github.com/mrz1836/mage-x/pkg/utils"
+)
+
+// changelogHeadingShift is how many levels oasdiff's markdown headings move
+// down so they nest under the per-spec heading (### `api/openapi.yaml`).
+const changelogHeadingShift = 3
+
+// changelog implements Openapi.Changelog.
+func (r *openapiRunner) changelog(ctx context.Context, args []string) error {
+	params, err := parseOpenapiParams(openapiCmdChangelog, args, openapiParamBase, openapiParamSpec)
+	if err != nil {
+		return err
+	}
+	cfg, err := loadOpenapiCompareSettings(params)
+	if err != nil {
+		return err
+	}
+	root, err := gitRepoRoot(ctx)
+	if err != nil {
+		return err
+	}
+	cmp, skip, err := r.prepareComparison(ctx, openapiCmdChangelog, root, cfg)
+	if err != nil || skip {
+		return err
+	}
+	oasdiff, err := r.ensureTool(ctx, OasdiffTool())
+	if err != nil {
+		return err
+	}
+
+	utils.Info("Building the OpenAPI changelog since %s", cmp.base)
+	var sections, unchanged []string
+	err = WithWorktree(ctx, cmp.base.Commit, func(baseDir string) error {
+		baseSpecs, discoverErr := discoverOpenapiSpecs(baseDir, cfg.specs.patterns)
+		if discoverErr != nil {
+			return discoverErr
+		}
+		specs := sortedSpecUnion(baseSpecs, cmp.headSpecs)
+		if len(specs) == 0 {
+			return noOpenapiSpecsError(cfg.specs)
+		}
+
+		for _, spec := range specs {
+			_, inBase := baseSpecs[spec]
+			_, inHead := cmp.headSpecs[spec]
+			switch {
+			case inBase && inHead:
+				basePath := filepath.Join(baseDir, filepath.FromSlash(spec))
+				section, changed, specErr := r.specChangelog(ctx, oasdiff, root, basePath, spec)
+				if specErr != nil {
+					return specErr
+				}
+				if changed {
+					sections = append(sections, section)
+				} else {
+					unchanged = append(unchanged, spec)
+				}
+			case inHead:
+				sections = append(sections, changelogSpecHeading(spec)+"New since the base; there is no earlier version to compare.\n")
+			default:
+				sections = append(sections, changelogSpecHeading(spec)+"Removed since the base.\n")
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	markdown := changelogMarkdown(cmp.base, sections, unchanged)
+	if r.out.getenv(envGitHubStepSummary) != "" {
+		if err := r.out.appendStepSummary(markdown); err != nil {
+			return err
+		}
+		utils.Success("Wrote the OpenAPI changelog to the job summary")
+		return nil
+	}
+	if _, err := fmt.Fprint(r.out.out, markdown); err != nil {
+		return fmt.Errorf("write OpenAPI changelog: %w", err)
+	}
+	return nil
+}
+
+// specChangelog returns the markdown changelog section for one spec, and
+// whether oasdiff found any change. A JSON run decides that first, so
+// unchanged specs are listed briefly instead of with an empty changelog.
+func (r *openapiRunner) specChangelog(ctx context.Context, bin, root, basePath, spec string) (string, bool, error) {
+	headPath := filepath.FromSlash(spec)
+	common := []string{"--open=false", "--composed=false"}
+
+	run, err := r.runTool(ctx, root, bin, append([]string{"changelog", basePath, headPath, "--format", "json"}, common...))
+	if err != nil {
+		return "", false, fmt.Errorf("oasdiff changelog %s: %w", spec, err)
+	}
+	changes, err := parseOasdiffChanges(run, "changelog", spec)
+	if err != nil {
+		return "", false, err
+	}
+	if len(changes) == 0 {
+		return "", false, nil
+	}
+
+	run, err = r.runTool(ctx, root, bin, append([]string{"changelog", basePath, headPath, "--format", "markdown"}, common...))
+	if err != nil {
+		return "", false, fmt.Errorf("oasdiff changelog %s: %w", spec, err)
+	}
+	if run.exitCode != 0 && run.exitCode != oasdiffExitFailOn {
+		return "", false, toolFailure("oasdiff changelog", spec, run)
+	}
+	body := shiftMarkdownHeadings(string(run.stdout), changelogHeadingShift)
+	return changelogSpecHeading(spec) + body, true, nil
+}
+
+// changelogSpecHeading starts the section of one spec.
+func changelogSpecHeading(spec string) string {
+	return "### `" + spec + "`\n\n"
+}
+
+// changelogMarkdown assembles the changelog document.
+func changelogMarkdown(base BaseRef, sections, unchanged []string) string {
+	var b strings.Builder
+	b.WriteString("## OpenAPI changelog\n\n")
+	fmt.Fprintf(&b, "Changes since base `%s`.\n\n", base)
+	for _, section := range sections {
+		b.WriteString(strings.TrimRight(section, "\n") + "\n\n")
+	}
+	if len(sections) == 0 {
+		b.WriteString("No API changes.\n\n")
+	}
+	if len(unchanged) > 0 {
+		b.WriteString("Unchanged: ")
+		for i, spec := range unchanged {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			b.WriteString("`" + spec + "`")
+		}
+		b.WriteString(".\n")
+	}
+	return strings.TrimRight(b.String(), "\n") + "\n"
+}
+
+// shiftMarkdownHeadings moves every ATX heading outside code fences down by
+// levels (capped at level 6) and collapses runs of blank lines.
+func shiftMarkdownHeadings(markdown string, levels int) string {
+	lines := strings.Split(strings.ReplaceAll(markdown, "\r\n", "\n"), "\n")
+	out := make([]string, 0, len(lines))
+	inFence, blank := false, false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
+			inFence = !inFence
+		}
+		if !inFence && strings.HasPrefix(line, "#") {
+			level := len(line) - len(strings.TrimLeft(line, "#"))
+			newLevel := min(level+levels, 6)
+			line = strings.Repeat("#", newLevel) + line[level:]
+		}
+		if trimmed == "" && !inFence {
+			if blank {
+				continue
+			}
+			blank = true
+		} else {
+			blank = false
+		}
+		out = append(out, line)
+	}
+	return strings.Trim(strings.Join(out, "\n"), "\n") + "\n"
+}

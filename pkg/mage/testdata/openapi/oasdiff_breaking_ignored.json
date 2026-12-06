@@ -1,0 +1,97 @@
+[
+    {
+        "id": "response-property-type-changed",
+        "text": "the `items/age` response's property `type` changed from `integer` to `string` for status `200`",
+        "level": 3,
+        "operation": "GET",
+        "operationId": "listUsers",
+        "path": "/v1/users",
+        "section": "paths",
+        "baseSource": {
+            "file": "{{BASE}}/api/schemas/user.yaml",
+            "line": 13,
+            "column": 5
+        },
+        "revisionSource": {
+            "file": "api/schemas/user.yaml",
+            "line": 8,
+            "column": 5
+        },
+        "fingerprint": "6dc2a4796bd0"
+    },
+    {
+        "id": "response-required-property-removed",
+        "text": "removed the required property `items/email` from the response with the `200` status",
+        "level": 3,
+        "operation": "GET",
+        "operationId": "listUsers",
+        "path": "/v1/users",
+        "section": "paths",
+        "baseSource": {
+            "file": "{{BASE}}/api/schemas/user.yaml",
+            "line": 8,
+            "column": 3,
+            "endLine": 9,
+            "endColumn": 17
+        },
+        "fingerprint": "54c592ee926c"
+    },
+    {
+        "id": "response-property-type-changed",
+        "text": "the `age` response's property `type` changed from `integer` to `string` for status `200`",
+        "level": 3,
+        "operation": "GET",
+        "operationId": "fetchUser",
+        "path": "/v1/users/{id}",
+        "section": "paths",
+        "baseSource": {
+            "file": "{{BASE}}/api/schemas/user.yaml",
+            "line": 13,
+            "column": 5
+        },
+        "revisionSource": {
+            "file": "api/schemas/user.yaml",
+            "line": 8,
+            "column": 5
+        },
+        "fingerprint": "46172d98fffd"
+    },
+    {
+        "id": "response-required-property-removed",
+        "text": "removed the required property `email` from the response with the `200` status",
+        "level": 3,
+        "operation": "GET",
+        "operationId": "fetchUser",
+        "path": "/v1/users/{id}",
+        "section": "paths",
+        "baseSource": {
+            "file": "{{BASE}}/api/schemas/user.yaml",
+            "line": 8,
+            "column": 3,
+            "endLine": 9,
+            "endColumn": 17
+        },
+        "fingerprint": "4747f1b37d7a"
+    },
+    {
+        "id": "request-parameter-pattern-changed",
+        "text": "changed the pattern of the `query` request parameter `filter` from `^[a-z]+$` to `^[a-z0-9]+$`",
+        "comment": "This is a warning because adding or changing a pattern may restrict the accepted values and break existing clients. For pattern changes, it is difficult to automatically analyze if the new pattern is a superset of the previous pattern (e.g. changed from '[0-9]+' to '[0-9]*')",
+        "level": 2,
+        "operation": "GET",
+        "operationId": "listUsers",
+        "path": "/v1/users",
+        "section": "paths",
+        "baseSource": {
+            "file": "{{BASE}}/api/openapi.yaml",
+            "line": 14,
+            "column": 13
+        },
+        "revisionSource": {
+            "file": "api/openapi.yaml",
+            "line": 14,
+            "column": 13
+        },
+        "fingerprint": "70464327c915"
+    }
+]

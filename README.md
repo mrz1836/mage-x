@@ -656,6 +656,26 @@ magex format:check        # Check if files are properly formatted
 </details>
 
 <details>
+<summary>🧩 <strong>OpenAPI Checks</strong></summary>
+
+```bash
+magex openapi:breaking                        # Fail on breaking API changes since the base, unless an allow rule covers them
+magex openapi:breaking base=origin/main       # Compare against a specific ref
+magex openapi:breaking spec=api/openapi.yaml  # Check one spec, including uncommitted edits
+magex openapi:changelog                       # API changelog (job summary in GitHub Actions, stdout locally)
+magex openapi:lint                            # Lint specs with vacuum; fails on errors by default
+MAGE_X_OPENAPI_BASE=last-tag magex openapi:breaking  # Compare against the latest vX.Y.Z tag
+```
+
+Specs are found with `MAGE_X_OPENAPI_SPECS` (default `api/**/*.yaml,api/**/*.yml,api/**/*.json`),
+and oasdiff and vacuum are installed at pinned versions on first use. Breaking changes are
+allowed for pre-v1 specs, `info.version` major bumps, new `/vN` path versions, and entries in
+`.oasdiff-ignore`. See [OpenAPI Checks](docs/CONFIGURATION.md#openapi-checks) for every setting
+and the allow rules.
+
+</details>
+
+<details>
 <summary>📊 <strong>Analysis & Metrics</strong></summary>
 
 ```bash

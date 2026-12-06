@@ -1,0 +1,327 @@
+package mage
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/mrz1836/mage-x/pkg/utils"
+)
+
+// vacuum result severities, as in its Spectral-compatible JSON output.
+const (
+	vacuumSeverityError = 0
+	vacuumSeverityWarn  = 1
+	vacuumSeverityInfo  = 2
+	vacuumSeverityHint  = 3
+)
+
+// lintFailNone is the fail threshold of MAGE_X_OPENAPI_LINT_FAIL_SEVERITY=none:
+// no finding fails the check.
+const lintFailNone = -1
+
+// lintFindingsTableLimit caps the failing findings listed in the job summary;
+// the annotations and the log always carry all of them.
+const lintFindingsTableLimit = 50
+
+// vacuumExitFailed is vacuum's exit code when results meet its own fail
+// severity or minimum score. magex disables both, but a vacuum config file
+// could re-enable them; the JSON output is complete either way.
+const vacuumExitFailed = 1
+
+// vacuumResult is one entry of `vacuum lint --format json`.
+type vacuumResult struct {
+	Code     string      `json:"code"`
+	Message  string      `json:"message"`
+	Severity int         `json:"severity"`
+	Range    vacuumRange `json:"range"`
+	Source   string      `json:"source"`
+}
+
+// vacuumRange is where a result sits; lines and characters are 0-based.
+type vacuumRange struct {
+	Start vacuumPosition `json:"start"`
+}
+
+// vacuumPosition is a 0-based line and character.
+type vacuumPosition struct {
+	Line      int `json:"line"`
+	Character int `json:"character"`
+}
+
+// openapiRulesetDefaults are the ruleset files openapi:lint looks for at the
+// repository root, in order, when MAGE_X_OPENAPI_LINT_RULESET is empty.
+func openapiRulesetDefaults() []string {
+	return []string{".vacuum.yaml", ".vacuum.yml", ".spectral.yaml", ".spectral.yml", ".spectral.json"}
+}
+
+// parseLintFailSeverity validates MAGE_X_OPENAPI_LINT_FAIL_SEVERITY and returns
+// the highest vacuum severity number that fails, or lintFailNone.
+func parseLintFailSeverity(value string) (int, string, error) {
+	name := strings.ToLower(strings.TrimSpace(value))
+	switch name {
+	case "":
+		return vacuumSeverityError, DefaultOpenapiLintFailSeverity, nil
+	case "error":
+		return vacuumSeverityError, name, nil
+	case "warn":
+		return vacuumSeverityWarn, name, nil
+	case "info":
+		return vacuumSeverityInfo, name, nil
+	case "hint":
+		return vacuumSeverityHint, name, nil
+	case "none":
+		return lintFailNone, name, nil
+	default:
+		return 0, "", fmt.Errorf("%w: %s=%q must be one of error, warn, info, hint, or none",
+			errOpenapiSetting, EnvOpenapiLintFailSeverity, value)
+	}
+}
+
+// vacuumSeverityName names a vacuum severity. Unknown values are treated as
+// errors, so a format change cannot silently pass the check.
+func vacuumSeverityName(severity int) string {
+	switch severity {
+	case vacuumSeverityWarn:
+		return "warn"
+	case vacuumSeverityInfo:
+		return "info"
+	case vacuumSeverityHint:
+		return "hint"
+	default:
+		return "error"
+	}
+}
+
+// normalizedSeverity maps unknown severities to vacuumSeverityError.
+func normalizedSeverity(severity int) int {
+	if severity < vacuumSeverityError || severity > vacuumSeverityHint {
+		return vacuumSeverityError
+	}
+	return severity
+}
+
+// lintFinding is one vacuum result with its resolved location.
+type lintFinding struct {
+	spec   string
+	result vacuumResult
+	file   string
+	line   int
+	col    int
+	fails  bool
+}
+
+// annotation renders the finding. Findings that meet the fail severity are
+// errors; the rest are warnings (error and warn results) or notices.
+func (f lintFinding) annotation() (AnnotationLevel, Annotation) {
+	level := AnnotationNotice
+	switch {
+	case f.fails:
+		level = AnnotationError
+	case normalizedSeverity(f.result.Severity) <= vacuumSeverityWarn:
+		level = AnnotationWarning
+	}
+	msg := fmt.Sprintf("%s (%s)", f.result.Message, vacuumSeverityName(f.result.Severity))
+	if f.file != f.spec {
+		msg += " (spec " + f.spec + ")"
+	}
+	return level, Annotation{File: f.file, Line: f.line, Col: f.col, Title: f.result.Code, Message: msg}
+}
+
+// lintReport collects the results of openapi:lint.
+type lintReport struct {
+	ruleset  string
+	failName string
+	specs    []string
+	counts   map[string][vacuumSeverityHint + 1]int
+	findings []lintFinding
+}
+
+// lint implements Openapi.Lint.
+func (r *openapiRunner) lint(ctx context.Context, args []string) error {
+	params, err := parseOpenapiParams(openapiCmdLint, args, openapiParamSpec)
+	if err != nil {
+		return err
+	}
+	specCfg, err := loadOpenapiSpecSettings(params)
+	if err != nil {
+		return err
+	}
+	failThreshold, failName, err := parseLintFailSeverity(os.Getenv(EnvOpenapiLintFailSeverity))
+	if err != nil {
+		return err
+	}
+	root, err := gitRepoRoot(ctx)
+	if err != nil {
+		return err
+	}
+	ruleset, err := resolveRepoFile(root, EnvOpenapiLintRuleset, os.Getenv(EnvOpenapiLintRuleset), openapiRulesetDefaults()...)
+	if err != nil {
+		return err
+	}
+	specs, err := discoverOpenapiSpecs(root, specCfg.patterns)
+	if err != nil {
+		return err
+	}
+	if len(specs) == 0 {
+		return noOpenapiSpecsError(specCfg)
+	}
+	vacuum, err := r.ensureTool(ctx, VacuumTool())
+	if err != nil {
+		return err
+	}
+
+	report := lintReport{
+		ruleset:  "vacuum recommended rules",
+		failName: failName,
+		specs:    slices.Sorted(maps.Keys(specs)),
+		counts:   make(map[string][vacuumSeverityHint + 1]int, len(specs)),
+	}
+	if ruleset != "" {
+		report.ruleset = ruleset
+		if rel, ok := repoRelativePath(root, ruleset); ok {
+			report.ruleset = rel
+		}
+	}
+	utils.Info("Linting %s with vacuum (%s, fail severity %s)", countNoun(len(specs), "OpenAPI spec", "OpenAPI specs"),
+		report.ruleset, failName)
+
+	for _, spec := range report.specs {
+		results, err := r.vacuumLint(ctx, vacuum, root, spec, ruleset)
+		if err != nil {
+			return err
+		}
+		report.add(root, spec, results, failThreshold)
+	}
+	return r.reportLint(report)
+}
+
+// vacuumLint runs `vacuum lint` on one spec from root and returns its results.
+// vacuum's own failure exit and update check are disabled; magex applies the
+// fail severity itself.
+func (r *openapiRunner) vacuumLint(ctx context.Context, bin, root, spec, ruleset string) ([]vacuumResult, error) {
+	args := []string{
+		"lint", spec, "--format", "json", "--no-update-check",
+		"--fail-severity", "none", "--min-score", "0",
+	}
+	if ruleset != "" {
+		args = append(args, "--ruleset", ruleset)
+	}
+	run, err := r.runTool(ctx, root, bin, args)
+	if err != nil {
+		return nil, fmt.Errorf("vacuum lint %s: %w", spec, err)
+	}
+	if run.exitCode != 0 && run.exitCode != vacuumExitFailed {
+		return nil, toolFailure("vacuum lint", spec, run)
+	}
+	var results []vacuumResult
+	if err := json.Unmarshal(run.stdout, &results); err != nil {
+		if run.exitCode != 0 {
+			return nil, toolFailure("vacuum lint", spec, run)
+		}
+		return nil, fmt.Errorf("%w: vacuum lint %s: %w", errOpenapiToolOutput, spec, err)
+	}
+	return results, nil
+}
+
+// add records the results of one spec.
+func (report *lintReport) add(root, spec string, results []vacuumResult, failThreshold int) {
+	counts := report.counts[spec]
+	for _, result := range results {
+		severity := normalizedSeverity(result.Severity)
+		counts[severity]++
+
+		finding := lintFinding{
+			spec:   spec,
+			result: result,
+			file:   spec,
+			fails:  failThreshold != lintFailNone && severity <= failThreshold,
+		}
+		if rel, ok := repoRelativePath(root, result.Source); ok {
+			finding.file = rel
+			finding.line = result.Range.Start.Line + 1
+			finding.col = result.Range.Start.Character + 1
+		}
+		report.findings = append(report.findings, finding)
+	}
+	report.counts[spec] = counts
+}
+
+// reportLint prints the findings, writes the job summary, and returns an error
+// when a finding meets the fail severity.
+func (r *openapiRunner) reportLint(report lintReport) error {
+	type locationKey struct {
+		file, code, message string
+		line, col           int
+	}
+	seen := make(map[locationKey]bool, len(report.findings))
+	var failing []lintFinding
+	for _, finding := range report.findings {
+		// Specs that share a $ref'd fragment report its findings once per spec.
+		key := locationKey{finding.file, finding.result.Code, finding.result.Message, finding.line, finding.col}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		if finding.fails {
+			failing = append(failing, finding)
+		}
+		level, annotation := finding.annotation()
+		if err := r.out.emitAnnotation(level, annotation); err != nil {
+			return err
+		}
+	}
+
+	if err := r.out.appendStepSummary(report.summaryMarkdown(failing)); err != nil {
+		return err
+	}
+	if len(failing) > 0 {
+		return fmt.Errorf("%w: %s at or above severity %q (MAGE_X_OPENAPI_LINT_FAIL_SEVERITY)",
+			errOpenapiLintFindings, countNoun(len(failing), "finding", "findings"), report.failName)
+	}
+	utils.Success("OpenAPI lint passed for %s (%s below the fail severity)",
+		countNoun(len(report.specs), "spec", "specs"), countNoun(len(seen), "finding", "findings"))
+	return nil
+}
+
+// summaryMarkdown renders the job summary section for openapi:lint.
+func (report lintReport) summaryMarkdown(failing []lintFinding) string {
+	var b strings.Builder
+	b.WriteString("## OpenAPI lint\n\n")
+	fmt.Fprintf(&b, "Ruleset: %s. Fail severity: `%s`.\n\n", markdownCodeCell(report.ruleset), report.failName)
+	b.WriteString("| Spec | Errors | Warnings | Info | Hints |\n")
+	b.WriteString("| --- | ---: | ---: | ---: | ---: |\n")
+	for _, spec := range report.specs {
+		counts := report.counts[spec]
+		fmt.Fprintf(&b, "| %s | %d | %d | %d | %d |\n", markdownCodeCell(spec),
+			counts[vacuumSeverityError], counts[vacuumSeverityWarn], counts[vacuumSeverityInfo], counts[vacuumSeverityHint])
+	}
+	b.WriteString("\n")
+
+	if len(failing) == 0 {
+		fmt.Fprintf(&b, "**Result:** no findings at or above `%s`.\n", report.failName)
+		return b.String()
+	}
+	fmt.Fprintf(&b, "**Result:** %s at or above `%s`.\n\n",
+		countNoun(len(failing), "finding", "findings"), report.failName)
+	b.WriteString("| File | Line | Severity | Rule | Message |\n")
+	b.WriteString("| --- | ---: | --- | --- | --- |\n")
+	for i, finding := range failing {
+		if i == lintFindingsTableLimit {
+			fmt.Fprintf(&b, "\n%d more not shown; see the annotations.\n", len(failing)-lintFindingsTableLimit)
+			break
+		}
+		line := ""
+		if finding.line > 0 {
+			line = strconv.Itoa(finding.line)
+		}
+		fmt.Fprintf(&b, "| %s | %s | %s | %s | %s |\n", markdownCodeCell(finding.file), line,
+			vacuumSeverityName(finding.result.Severity), markdownCodeCell(finding.result.Code), markdownCell(finding.result.Message))
+	}
+	return b.String()
+}
