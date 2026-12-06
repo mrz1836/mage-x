@@ -632,6 +632,64 @@ func getPostgresCommands() []CommandDef {
 	}
 }
 
+func getMigrationsCommands() []CommandDef {
+	return []CommandDef{
+		{
+			Method: "lint",
+			Desc:   "Lint SQL migrations with squawk (files changed since the base by default)",
+			LongDesc: "Lint the migration files matching MAGE_X_MIGRATION_PATHS (default\n" +
+				"db/migrations/**/*.sql) with squawk, the PostgreSQL migration linter. magex\n" +
+				"downloads a sha256-pinned squawk into its tool cache on first use.\n\n" +
+				"By default only files added or modified since the comparison base are linted\n" +
+				"(MAGE_X_BASE_REF, else the pull request base, the push's previous commit, or\n" +
+				"origin/HEAD). Without a base every file is linted; with a base and no changed\n" +
+				"migration the check passes with a notice. Globs that match no files at all are\n" +
+				"a configuration error.\n\n" +
+				"Every violation is printed as file:line:col with its squawk/<rule> title,\n" +
+				"emitted as an error annotation in GitHub Actions, and listed in the step\n" +
+				"summary. Any violation fails the command.\n\n" +
+				"Parameters:\n" +
+				"  all=true  lint every migration file, not only the changed ones\n\n" +
+				"Settings (environment variables; see docs/CONFIGURATION.md):\n" +
+				"  MAGE_X_MIGRATION_PATHS, MAGE_X_MIGRATION_LINT_CHANGED_ONLY (default true),\n" +
+				"  MAGE_X_SQUAWK_CONFIG (default: squawk finds .squawk.toml), and\n" +
+				"  MAGE_X_SQUAWK_PG_VERSION (default: the MAGE_X_POSTGRES_IMAGE tag).",
+			Usage: "magex migrations:lint [all=true]",
+			Examples: []string{
+				"magex migrations:lint",
+				"magex migrations:lint all=true",
+				"MAGE_X_BASE_REF=origin/main magex migrations:lint",
+			},
+		},
+		{
+			Method: "apply",
+			Desc:   "Apply migrations to scratch PostgreSQL databases, fresh and as an upgrade",
+			LongDesc: "Check that the migrations apply, using MAGE_X_MIGRATE_COMMAND (required, e.g.\n" +
+				"go run ./cmd/migrate up). The command runs without a shell and receives the\n" +
+				"scratch database's URL in DATABASE_URL (MAGE_X_POSTGRES_URL_ENV).\n\n" +
+				"  fresh    recreate magex_migrate_fresh and run the command once\n" +
+				"  upgrade  recreate magex_migrate_upgrade, run the command from a temporary\n" +
+				"           worktree of the last release, then again at HEAD\n\n" +
+				"The upgrade starts from base=<ref>, else MAGE_X_MIGRATE_BASE_REF, else the\n" +
+				"latest vX.Y.Z tag reachable from the comparison base (or HEAD); without one it\n" +
+				"is skipped with a notice. Both scratch databases are dropped afterwards, also\n" +
+				"after a failure or interrupt. PostgreSQL must be running: magex postgres:up\n" +
+				"locally, or a service container in CI with magex postgres:setup.\n\n" +
+				"Parameters:\n" +
+				"  fresh-only=true  skip the upgrade check\n" +
+				"  base=<ref>       start the upgrade check from this branch, tag, or commit\n\n" +
+				"Settings: MAGE_X_MIGRATE_COMMAND, MAGE_X_MIGRATE_BASE_REF, MAGE_X_MIGRATE_TIMEOUT\n" +
+				"(default 10m per run), and the MAGE_X_POSTGRES_* connection settings.",
+			Usage: "magex migrations:apply [fresh-only=true] [base=<ref>]",
+			Examples: []string{
+				"MAGE_X_MIGRATE_COMMAND='go run ./cmd/migrate up' magex migrations:apply",
+				"magex migrations:apply fresh-only=true",
+				"magex migrations:apply base=v1.4.0",
+			},
+		},
+	}
+}
+
 // ============================================================================
 // Method Bindings - Type-Safe Function References
 // ============================================================================
@@ -953,6 +1011,13 @@ func postgresMethodBindings(p mage.Postgres) map[string]MethodBinding {
 	}
 }
 
+func migrationsMethodBindings(m mage.Migrations) map[string]MethodBinding {
+	return map[string]MethodBinding{
+		"lint":  {WithArgs: m.Lint},
+		"apply": {WithArgs: m.Apply},
+	}
+}
+
 // ============================================================================
 // Registration Functions
 // ============================================================================
@@ -998,6 +1063,7 @@ func RegisterAll(reg *registry.Registry) {
 	registerSpeckitCommands(reg)
 	registerOpenapiCommands(reg)
 	registerPostgresCommands(reg)
+	registerMigrationsCommands(reg)
 	registerTopLevelCommands(reg)
 }
 
@@ -1260,6 +1326,11 @@ func registerOpenapiCommands(reg *registry.Registry) {
 func registerPostgresCommands(reg *registry.Registry) {
 	p := mage.Postgres{}
 	registerNamespaceCommands(reg, "postgres", "Database", getPostgresCommands(), postgresMethodBindings(p))
+}
+
+func registerMigrationsCommands(reg *registry.Registry) {
+	m := mage.Migrations{}
+	registerNamespaceCommands(reg, "migrations", "Database", getMigrationsCommands(), migrationsMethodBindings(m))
 }
 
 func registerTopLevelCommands(reg *registry.Registry) {

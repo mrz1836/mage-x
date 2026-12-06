@@ -1,0 +1,420 @@
+package mage
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/magefile/mage/mg"
+
+	"github.com/mrz1836/mage-x/pkg/mage/runtimectx"
+)
+
+// Migration settings, read from the environment by the migrations:* commands.
+const (
+	EnvMigrationPaths           = "MAGE_X_MIGRATION_PATHS"
+	EnvMigrationLintChangedOnly = "MAGE_X_MIGRATION_LINT_CHANGED_ONLY"
+	EnvSquawkConfig             = "MAGE_X_SQUAWK_CONFIG"
+	EnvSquawkPGVersion          = "MAGE_X_SQUAWK_PG_VERSION"
+	EnvMigrateCommand           = "MAGE_X_MIGRATE_COMMAND"
+	EnvMigrateBaseRef           = "MAGE_X_MIGRATE_BASE_REF"
+	EnvMigrateTimeout           = "MAGE_X_MIGRATE_TIMEOUT"
+)
+
+// Migration defaults.
+const (
+	DefaultMigrationPaths = "db/migrations/**/*.sql"
+	DefaultMigrateTimeout = 10 * time.Minute
+)
+
+// Scratch databases migrations:apply creates on the configured server and
+// drops again when it finishes.
+const (
+	MigrateFreshDatabase   = "magex_migrate_fresh"
+	MigrateUpgradeDatabase = "magex_migrate_upgrade"
+)
+
+const (
+	// minPostgresMajor and maxPostgresMajor bound the major versions taken
+	// from an image tag. Anything outside is not a PostgreSQL version, such as
+	// the 2.17 of timescale/timescaledb:2.17.2-pg17.
+	minPostgresMajor = 9
+	maxPostgresMajor = 99
+
+	// migrateBaseParam is the migrations:apply parameter that overrides
+	// MAGE_X_MIGRATE_BASE_REF.
+	migrateBaseParam = "base"
+)
+
+// Static errors for the migrations namespace.
+var (
+	errMigrationsArg          = errors.New("invalid argument")
+	errMigrationsNoFiles      = errors.New("no migration files found")
+	errMigrationsSquawkFailed = errors.New("squawk failed")
+	errMigrationsViolations   = errors.New("squawk found problems in the migrations")
+	errMigrateCommandMissing  = errors.New("no migrate command is configured")
+	errMigratePostgresDown    = errors.New("PostgreSQL is not reachable")
+	errMigratePhaseFailed     = errors.New("migration check failed")
+	errMigrateBaseRefNotFound = errors.New("the upgrade starting point does not name a commit")
+)
+
+var (
+	// squawkPGVersionPattern matches what squawk's --pg-version accepts:
+	// MAJOR[.MINOR[.PATCH]].
+	squawkPGVersionPattern = regexp.MustCompile(`^[0-9]{1,3}(?:\.[0-9]{1,3}){0,2}$`)
+
+	// postgresTagVersionPattern matches an image tag that starts with a
+	// PostgreSQL version: 18, 18.7, 17.6-alpine, 16-bookworm.
+	postgresTagVersionPattern = regexp.MustCompile(`^([0-9]{1,3})(?:\.([0-9]{1,3})(?:\.[0-9]{1,3})?)?(?:-[A-Za-z0-9_.-]+)?$`)
+)
+
+// Migrations namespace for checks of SQL migration files: squawk lint, and
+// applying them to scratch PostgreSQL databases from scratch and as an upgrade
+// from the last release.
+type Migrations mg.Namespace
+
+// Lint checks SQL migration files with squawk, the PostgreSQL migration linter.
+//
+// This function performs the following steps:
+// - Expands MAGE_X_MIGRATION_PATHS; matching no files is a configuration error
+// - Picks the files: those added or modified since the comparison base (see
+// ResolveBaseRef) by default, every file with all=true or
+// MAGE_X_MIGRATION_LINT_CHANGED_ONLY=false or when no base is known; with a
+// base and nothing changed it passes with a notice
+// - Prints the files, then runs the pinned squawk with JSON output, the
+// MAGE_X_SQUAWK_CONFIG file, and --pg-version from MAGE_X_SQUAWK_PG_VERSION or
+// the MAGE_X_POSTGRES_IMAGE tag
+// - Prints every violation as file:line:col with its squawk/<rule> title, emits
+// it as an error annotation in GitHub Actions, and appends a table to the step
+// summary
+//
+// Parameters:
+// - args: all=true to lint every migration file
+//
+// Returns:
+// - nil when squawk finds nothing or nothing changed
+// - An error for invalid settings, no matching files, an unsupported platform,
+// a squawk failure, or any violation
+//
+// Side Effects:
+// - Downloads squawk into the user cache directory on first use; writes to
+// stdout and the GitHub Actions step summary
+func (Migrations) Lint(args ...string) error {
+	opts, err := parseMigrationsLintArgs(args)
+	if err != nil {
+		return err
+	}
+	root, err := os.Getwd()
+	if err != nil {
+		return fmt.Errorf("migrations:lint: locate the working directory: %w", err)
+	}
+	cfg, err := loadMigrationsLintConfig(root)
+	if err != nil {
+		return err
+	}
+	return newMigrationsLinter(root).lint(runtimectx.Context(), cfg, opts)
+}
+
+// Apply checks that the migrations apply to a PostgreSQL server, both to an
+// empty database and as an upgrade from the last release.
+//
+// This function performs the following steps:
+// - Checks that the PostgreSQL server from the MAGE_X_POSTGRES_* settings is
+// reachable
+// - Fresh: recreates the magex_migrate_fresh database and runs
+// MAGE_X_MIGRATE_COMMAND in the repository with the database URL in
+// MAGE_X_POSTGRES_URL_ENV (default DATABASE_URL)
+// - Upgrade: finds the starting point (base=, else MAGE_X_MIGRATE_BASE_REF, else
+// the latest vX.Y.Z tag reachable from the comparison base or HEAD), recreates
+// magex_migrate_upgrade, runs the command in a temporary worktree of that ref,
+// then in the repository against the same database; without a tag it passes
+// with a notice
+// - Drops both scratch databases, also after a failure or cancellation
+//
+// Parameters:
+// - args: fresh-only=true to skip the upgrade check; base=<ref> to choose its
+// starting point
+//
+// Returns:
+// - nil when every phase passes or is skipped
+// - An error for invalid settings, an unreachable server, or a failed phase,
+// naming the phase
+//
+// Side Effects:
+// - Creates and drops databases, runs the configured command (no shell), adds
+// and removes a git worktree, and writes to stdout and the step summary
+func (Migrations) Apply(args ...string) error {
+	opts, err := parseMigrationsApplyArgs(args)
+	if err != nil {
+		return err
+	}
+	cfg, err := loadMigrateApplyConfig(opts)
+	if err != nil {
+		return err
+	}
+	return newMigrationsApplier().apply(runtimectx.Context(), cfg)
+}
+
+// migrationsLintOptions are the parsed migrations:lint parameters.
+type migrationsLintOptions struct {
+	all bool
+}
+
+// parseMigrationsLintArgs reads all=<bool>; any other argument is an error.
+func parseMigrationsLintArgs(args []string) (migrationsLintOptions, error) {
+	var opts migrationsLintOptions
+	for _, arg := range args {
+		key, value, hasValue := strings.Cut(arg, "=")
+		if strings.TrimSpace(key) != "all" {
+			return migrationsLintOptions{}, fmt.Errorf("migrations:lint: %w %q; the only parameter is all=true", errMigrationsArg, arg)
+		}
+		all, err := parseBoolArg(value, hasValue)
+		if err != nil {
+			return migrationsLintOptions{}, fmt.Errorf("migrations:lint: %w all=%q; use all=true or all=false", errMigrationsArg, value)
+		}
+		opts.all = all
+	}
+	return opts, nil
+}
+
+// migrationsApplyOptions are the parsed migrations:apply parameters.
+type migrationsApplyOptions struct {
+	freshOnly bool
+	base      string
+}
+
+// parseMigrationsApplyArgs reads fresh-only=<bool> and base=<ref>; any other
+// argument is an error.
+func parseMigrationsApplyArgs(args []string) (migrationsApplyOptions, error) {
+	var opts migrationsApplyOptions
+	for _, arg := range args {
+		key, value, hasValue := strings.Cut(arg, "=")
+		switch strings.TrimSpace(key) {
+		case "fresh-only":
+			freshOnly, err := parseBoolArg(value, hasValue)
+			if err != nil {
+				return migrationsApplyOptions{}, fmt.Errorf("migrations:apply: %w fresh-only=%q; use fresh-only=true or fresh-only=false",
+					errMigrationsArg, value)
+			}
+			opts.freshOnly = freshOnly
+		case migrateBaseParam:
+			opts.base = strings.TrimSpace(value)
+			if opts.base == "" {
+				return migrationsApplyOptions{}, fmt.Errorf("migrations:apply: %w %q; base= needs a branch, tag, or commit, e.g. base=v1.2.0",
+					errMigrationsArg, arg)
+			}
+		default:
+			return migrationsApplyOptions{}, fmt.Errorf("migrations:apply: %w %q; the parameters are fresh-only=true and base=<ref>",
+				errMigrationsArg, arg)
+		}
+	}
+	return opts, nil
+}
+
+// migrationsLintConfig holds the validated migrations:lint settings.
+type migrationsLintConfig struct {
+	// paths is MAGE_X_MIGRATION_PATHS as given, for messages.
+	paths string
+
+	// patterns are the parsed globs, relative to the repository root.
+	patterns []string
+
+	// changedOnly limits linting to files changed since the comparison base.
+	changedOnly bool
+
+	// squawkConfig is the absolute path of MAGE_X_SQUAWK_CONFIG, or "" to let
+	// squawk find .squawk.toml itself.
+	squawkConfig string
+
+	// pgVersion.value is passed as --pg-version; an empty value omits the flag.
+	pgVersion squawkPGVersion
+
+	// warnings are printed before linting, e.g. an underivable pg version.
+	warnings []string
+}
+
+// squawkPGVersion is the PostgreSQL version squawk lints for and where it came from.
+type squawkPGVersion struct {
+	value  string
+	source string
+}
+
+// loadMigrationsLintConfig reads and validates the migrations:lint settings,
+// resolving MAGE_X_SQUAWK_CONFIG against root. It reports every invalid
+// setting at once.
+func loadMigrationsLintConfig(root string) (migrationsLintConfig, error) {
+	cfg := migrationsLintConfig{paths: envSetting(EnvMigrationPaths, DefaultMigrationPaths)}
+	var errs []error
+	collect := func(err error) {
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	patterns, err := ParseGlobList(cfg.paths)
+	switch {
+	case err != nil:
+		collect(fmt.Errorf("%w: %s: %w", errEnvValueInvalid, EnvMigrationPaths, err))
+	case len(patterns) == 0:
+		collect(fmt.Errorf("%w: %s=%q lists no globs; use for example %s", errEnvValueInvalid, EnvMigrationPaths, cfg.paths, DefaultMigrationPaths))
+	}
+	cfg.patterns = patterns
+
+	cfg.changedOnly, err = EnvBool(EnvMigrationLintChangedOnly, true)
+	collect(err)
+	cfg.squawkConfig, err = squawkConfigSetting(root)
+	collect(err)
+
+	var warning string
+	cfg.pgVersion, warning, err = squawkPGVersionSetting()
+	collect(err)
+	if warning != "" {
+		cfg.warnings = append(cfg.warnings, warning)
+	}
+
+	if len(errs) > 0 {
+		return migrationsLintConfig{}, fmt.Errorf("migrations:lint: %w", errors.Join(errs...))
+	}
+	return cfg, nil
+}
+
+// squawkConfigSetting reads MAGE_X_SQUAWK_CONFIG and returns its absolute
+// path. Unset means "" so squawk looks for .squawk.toml itself; a set path
+// that is not a regular file is an error.
+func squawkConfigSetting(root string) (string, error) {
+	raw := envSetting(EnvSquawkConfig, "")
+	if raw == "" {
+		return "", nil
+	}
+	path := filepath.FromSlash(raw)
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(root, path)
+	}
+
+	info, err := os.Stat(path)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return "", fmt.Errorf("%w: %s=%q: %s does not exist (relative paths start at %s)",
+			errEnvValueInvalid, EnvSquawkConfig, raw, path, root)
+	case err != nil:
+		return "", fmt.Errorf("%w: %s=%q: %w", errEnvValueInvalid, EnvSquawkConfig, raw, err)
+	case !info.Mode().IsRegular():
+		return "", fmt.Errorf("%w: %s=%q: %s is not a regular file", errEnvValueInvalid, EnvSquawkConfig, raw, path)
+	}
+	return path, nil
+}
+
+// squawkPGVersionSetting returns the version for squawk's --pg-version:
+// MAGE_X_SQUAWK_PG_VERSION when set (validated), else the version in the
+// MAGE_X_POSTGRES_IMAGE tag. When the tag has none it returns no version and a
+// warning, so squawk runs without the flag.
+func squawkPGVersionSetting() (squawkPGVersion, string, error) {
+	if explicit := envSetting(EnvSquawkPGVersion, ""); explicit != "" {
+		if !squawkPGVersionPattern.MatchString(explicit) {
+			return squawkPGVersion{}, "", fmt.Errorf("%w: %s=%q must be a PostgreSQL version such as 18 or 17.6",
+				errEnvValueInvalid, EnvSquawkPGVersion, explicit)
+		}
+		return squawkPGVersion{value: explicit, source: EnvSquawkPGVersion}, "", nil
+	}
+
+	image := envSetting(EnvPostgresImage, DefaultPostgresImage)
+	if version, ok := postgresVersionFromImage(image); ok {
+		return squawkPGVersion{value: version, source: "the " + EnvPostgresImage + " tag"}, "", nil
+	}
+	return squawkPGVersion{}, fmt.Sprintf("%s=%s has no PostgreSQL version in its tag; linting without --pg-version (set %s, e.g. 18.7, to choose one)",
+		EnvPostgresImage, image, EnvSquawkPGVersion), nil
+}
+
+// postgresVersionFromImage returns the MAJOR.MINOR version in the tag of an
+// image reference, e.g. 18.7 for postgres:18.7@sha256:<digest>, 18.0 for
+// postgres:18, and 17.6 for postgres:17.6-alpine. It reports false for a
+// reference without a tag (digest-only, or the implied latest) and for tags
+// that do not start with a PostgreSQL version, such as latest or alpine.
+func postgresVersionFromImage(image string) (string, bool) {
+	ref, _, _ := strings.Cut(image, "@")
+	name := ref[strings.LastIndex(ref, "/")+1:]
+	_, tag, hasTag := strings.Cut(name, ":")
+	if !hasTag {
+		return "", false
+	}
+	match := postgresTagVersionPattern.FindStringSubmatch(tag)
+	if match == nil {
+		return "", false
+	}
+	major, err := strconv.Atoi(match[1])
+	if err != nil || major < minPostgresMajor || major > maxPostgresMajor {
+		return "", false
+	}
+	minor := 0
+	if match[2] != "" {
+		if minor, err = strconv.Atoi(match[2]); err != nil {
+			return "", false
+		}
+	}
+	return strconv.Itoa(major) + "." + strconv.Itoa(minor), true
+}
+
+// migrateApplyConfig holds the validated migrations:apply settings.
+type migrateApplyConfig struct {
+	// command is MAGE_X_MIGRATE_COMMAND; it has passed ParseCommandLine.
+	command string
+
+	// timeout bounds each run of command.
+	timeout time.Duration
+
+	// baseRef is the explicit upgrade starting point, or "" to use the latest
+	// release tag; baseRefSetting names where it came from for messages.
+	baseRef        string
+	baseRefSetting string
+
+	// freshOnly skips the upgrade check.
+	freshOnly bool
+}
+
+// loadMigrateApplyConfig reads and validates the migrations:apply settings and
+// parameters. It reports every invalid setting at once.
+func loadMigrateApplyConfig(opts migrationsApplyOptions) (migrateApplyConfig, error) {
+	cfg := migrateApplyConfig{
+		command:        strings.TrimSpace(os.Getenv(EnvMigrateCommand)),
+		freshOnly:      opts.freshOnly,
+		baseRef:        opts.base,
+		baseRefSetting: migrateBaseParam,
+	}
+	if cfg.baseRef == "" {
+		cfg.baseRef, cfg.baseRefSetting = envSetting(EnvMigrateBaseRef, ""), EnvMigrateBaseRef
+	}
+
+	var errs []error
+	if cfg.command == "" {
+		errs = append(errs, fmt.Errorf("%w: set %s to the command that applies every pending migration to the database whose URL is in %s, for example %s=\"go run ./cmd/migrate up\"",
+			errMigrateCommandMissing, EnvMigrateCommand, envSetting(EnvPostgresURLEnv, DefaultPostgresURLEnv), EnvMigrateCommand))
+	} else if _, err := ParseCommandLine(cfg.command); err != nil {
+		errs = append(errs, fmt.Errorf("%w: %s: %w", errEnvValueInvalid, EnvMigrateCommand, err))
+	}
+
+	timeout, err := envSecondsOrDuration(EnvMigrateTimeout, DefaultMigrateTimeout)
+	switch {
+	case err != nil:
+		errs = append(errs, err)
+	case timeout <= 0:
+		errs = append(errs, fmt.Errorf("%w: %s must be greater than zero", errEnvValueInvalid, EnvMigrateTimeout))
+	}
+	cfg.timeout = timeout
+
+	if cfg.baseRef != "" {
+		if err = validateGitRef(cfg.baseRef); err != nil {
+			errs = append(errs, fmt.Errorf("%w: %s: %w", errEnvValueInvalid, cfg.baseRefSetting, err))
+		}
+	}
+
+	if len(errs) > 0 {
+		return migrateApplyConfig{}, fmt.Errorf("migrations:apply: %w", errors.Join(errs...))
+	}
+	return cfg, nil
+}

@@ -714,6 +714,42 @@ All settings and their defaults are listed in [Configuration](docs/CONFIGURATION
 </details>
 
 <details>
+<summary>🗄️ <strong>Database Migrations</strong></summary>
+
+Check SQL migrations the same way locally and in CI: lint them with [squawk](https://squawkhq.com), and apply them to scratch PostgreSQL databases.
+
+```bash
+magex migrations:lint                     # Lint migrations added or modified since the base branch
+magex migrations:lint all=true            # Lint every migration file
+magex migrations:apply                    # Apply to an empty database, then as an upgrade from the last release
+magex migrations:apply fresh-only=true    # Skip the upgrade check
+magex migrations:apply base=v1.4.0        # Start the upgrade check from a specific ref
+```
+
+**Lint:** `migrations:lint` expands `MAGE_X_MIGRATION_PATHS` (default `db/migrations/**/*.sql`),
+picks the files added or modified since the comparison base (every file when there is no
+base, or with `all=true`), prints them, and runs a sha256-pinned `squawk` that magex downloads
+on first use. Each violation is printed as `file:line:col` with its `squawk/<rule>` title,
+becomes an error annotation in GitHub Actions, and is listed in the job summary. Rules come
+from your `.squawk.toml`; the PostgreSQL version comes from the `MAGE_X_POSTGRES_IMAGE` tag.
+
+**Apply:** `migrations:apply` needs `MAGE_X_MIGRATE_COMMAND`, the command that applies every
+pending migration to the database in `DATABASE_URL`:
+```bash
+export MAGE_X_MIGRATE_COMMAND="go run ./cmd/migrate up"
+magex postgres:up && magex migrations:apply
+```
+It recreates `magex_migrate_fresh` and runs the command once (fresh), then recreates
+`magex_migrate_upgrade`, runs the command from a temporary worktree of the latest `vX.Y.Z`
+tag, and runs it again at `HEAD` (upgrade). This catches migrations that only work on an
+empty database, and edits to migrations that were already released. Both databases are
+dropped afterwards, even when a phase fails or the run is interrupted.
+
+All settings, and how to write a migrate command, are in [Configuration](docs/CONFIGURATION.md#migration-variables).
+
+</details>
+
+<details>
 <summary>✅ <strong>Code Validation & Formatting</strong></summary>
 
 ```bash

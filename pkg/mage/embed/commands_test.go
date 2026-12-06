@@ -695,6 +695,8 @@ func TestCommandWithArgsValidation(t *testing.T) {
 		"openapi:changelog": true,
 		"openapi:lint":      true,
 		"postgres:test":     true,
+		"migrations:lint":   true,
+		"migrations:apply":  true,
 		"bench":             true, // top-level bench command
 	}
 
@@ -793,7 +795,7 @@ func TestAllNamespaceImplementationsRegistered(t *testing.T) {
 		"build", "test", "lint", "format", "deps", "git", "release",
 		"docs", "tools", "generate", "update", "mod", "metrics",
 		"bench", "vet", "configure", "help", "version", "install",
-		"yaml", "bmad", "aws", "speckit", "openapi", "postgres",
+		"yaml", "bmad", "aws", "speckit", "openapi", "postgres", "migrations",
 	}
 
 	mockReg := NewMockRegistry()
@@ -1457,6 +1459,7 @@ func TestDataTableIntegrity(t *testing.T) {
 		{"speckitCommands", getSpeckitCommands(), 3},
 		{"openapiCommands", getOpenapiCommands(), 3},
 		{"postgresCommands", getPostgresCommands(), 4},
+		{"migrationsCommands", getMigrationsCommands(), 2},
 	}
 
 	for _, tc := range testCases {
@@ -1574,6 +1577,7 @@ func TestMethodBindingFactories(t *testing.T) {
 			{"speckit", func() map[string]MethodBinding { return speckitMethodBindings(mage.Speckit{}) }},
 			{"openapi", func() map[string]MethodBinding { return openapiMethodBindings(mage.Openapi{}) }},
 			{"postgres", func() map[string]MethodBinding { return postgresMethodBindings(mage.Postgres{}) }},
+			{"migrations", func() map[string]MethodBinding { return migrationsMethodBindings(mage.Migrations{}) }},
 		}
 
 		for _, f := range factories {
@@ -1689,6 +1693,7 @@ func TestBindingsMatchDataTables(t *testing.T) {
 		{"speckit", getSpeckitCommands(), speckitMethodBindings(mage.Speckit{})},
 		{"openapi", getOpenapiCommands(), openapiMethodBindings(mage.Openapi{})},
 		{"postgres", getPostgresCommands(), postgresMethodBindings(mage.Postgres{})},
+		{"migrations", getMigrationsCommands(), migrationsMethodBindings(mage.Migrations{})},
 	}
 
 	for _, tc := range testCases {
@@ -1748,15 +1753,15 @@ func TestTotalCommandCount(t *testing.T) {
 	// version:check/version:update moved out of the version data table into
 	// explicit deprecated registrations, which kept the namespace count the
 	// same; generate:check added one, the openapi namespace adds breaking,
-	// changelog, and lint, and the postgres namespace adds up, down, setup, and
-	// test. Top-level grew by one: the new `update` verb (its `upgrade` alias is
-	// not a separate command).
-	assert.Equal(t, 184, namespaceCommands,
-		"Should have 184 namespace commands (data tables + deps:audit + test:run + explicit version:check/update)")
+	// changelog, and lint, the postgres namespace adds up, down, setup, and
+	// test, and the migrations namespace adds lint and apply. Top-level grew by
+	// one: the new `update` verb (its `upgrade` alias is not a separate command).
+	assert.Equal(t, 186, namespaceCommands,
+		"Should have 186 namespace commands (data tables + deps:audit + test:run + explicit version:check/update)")
 	assert.Equal(t, 8, topLevelCommands,
 		"Should have 8 top-level commands (incl. the new update verb)")
-	assert.Len(t, commands, 192,
-		"Should have 192 total commands")
+	assert.Len(t, commands, 194,
+		"Should have 194 total commands")
 }
 
 // TestMissingBindingPanics verifies commands without bindings cause panic
@@ -2087,6 +2092,7 @@ func TestGetterFunctionsExpectedCounts(t *testing.T) {
 		{"getSpeckitCommands", getSpeckitCommands, 3},
 		{"getOpenapiCommands", getOpenapiCommands, 3},
 		{"getPostgresCommands", getPostgresCommands, 4},
+		{"getMigrationsCommands", getMigrationsCommands, 2},
 	}
 
 	for _, tc := range testCases {
@@ -2133,6 +2139,7 @@ func TestGetterFunctionsNoDuplicateMethods(t *testing.T) {
 		{"getSpeckitCommands", getSpeckitCommands},
 		{"getOpenapiCommands", getOpenapiCommands},
 		{"getPostgresCommands", getPostgresCommands},
+		{"getMigrationsCommands", getMigrationsCommands},
 	}
 
 	for _, tc := range testCases {
@@ -2227,6 +2234,7 @@ func TestTotalCommandsFromGetters(t *testing.T) {
 		getSpeckitCommands,
 		getOpenapiCommands,
 		getPostgresCommands,
+		getMigrationsCommands,
 	}
 
 	total := 0
@@ -2234,12 +2242,12 @@ func TestTotalCommandsFromGetters(t *testing.T) {
 		total += len(getter())
 	}
 
-	// Expected: 171 commands from data tables. test:run is registered separately
+	// Expected: 173 commands from data tables. test:run is registered separately
 	// via an explicit builder (Options + test:specific alias), and version:check
 	// / version:update moved out of the version table into explicit deprecated
 	// registrations, so the version getter now returns 4 instead of 6.
-	assert.Equal(t, 171, total,
-		"Total commands from all getters should equal 171")
+	assert.Equal(t, 173, total,
+		"Total commands from all getters should equal 173")
 }
 
 // BenchmarkGetterFunctions benchmarks the getter function calls
