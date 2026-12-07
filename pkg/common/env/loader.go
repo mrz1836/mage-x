@@ -149,7 +149,8 @@ func findEnvDir(basePath string) string {
 // are literal, as in POSIX shells and dotenv, while double-quoted and unquoted values expand.
 //
 // A quoted value may be followed by whitespace and an inline comment. Neither quote style
-// processes escape sequences.
+// processes escape sequences: a backslash-escaped quote does not end a double-quoted value,
+// but the backslash is kept.
 func processValue(value string) (string, bool) {
 	value = strings.TrimSpace(value)
 
@@ -158,7 +159,7 @@ func processValue(value string) (string, bool) {
 		expand := quote == '"'
 
 		// A closing quote followed by whitespace and "#" ends the value and starts a comment
-		if end := strings.IndexByte(value[1:], quote) + 1; end > 0 {
+		if end := closingQuote(value); end > 0 {
 			rest := value[end+1:]
 			if trimmed := strings.TrimLeft(rest, " \t"); trimmed != rest && strings.HasPrefix(trimmed, "#") {
 				return value[1:end], expand
@@ -180,6 +181,23 @@ func processValue(value string) (string, bool) {
 	}
 
 	return value, true
+}
+
+// closingQuote returns the index of the quote that closes the quoted value starting at
+// value[0], or -1 if there is none. Inside double quotes a backslash escapes the next
+// character, as in POSIX shells, so \" does not close the value; single quotes have no
+// escapes.
+func closingQuote(value string) int {
+	quote := value[0]
+	for i := 1; i < len(value); i++ {
+		switch {
+		case quote == '"' && value[i] == '\\':
+			i++ // Skip the escaped character
+		case value[i] == quote:
+			return i
+		}
+	}
+	return -1
 }
 
 // loadEnvFile loads a single env file, parsing variable expansions

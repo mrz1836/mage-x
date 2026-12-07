@@ -117,6 +117,32 @@ func TestProcessValue(t *testing.T) {
 			expected: "value",
 		},
 		{
+			name:     "escaped_quote_and_hash_inside_double_quotes",
+			input:    `"foo \" # bar"`,
+			expected: `foo \" # bar`,
+		},
+		{
+			name:     "escaped_quotes_inside_double_quotes",
+			input:    `"say \"hi\""`,
+			expected: `say \"hi\"`,
+		},
+		{
+			name:     "escaped_quote_inside_double_quotes_inline_comment",
+			input:    `"foo \" bar" # comment`,
+			expected: `foo \" bar`,
+		},
+		{
+			name:     "escaped_backslash_before_closing_double_quote",
+			input:    `"value\\" # comment`,
+			expected: `value\\`,
+		},
+		{
+			name:     "backslash_does_not_escape_in_single_quotes",
+			input:    `'value\' # comment`,
+			expected: `value\`,
+			literal:  true,
+		},
+		{
 			name:     "apostrophe_inside_single_quotes",
 			input:    `'it's'`,
 			expected: "it's",
@@ -1287,6 +1313,11 @@ func TestLoadEnvFileQuotingAndExpansion(t *testing.T) {
 			name:     "double_quoted_inline_comment_expands",
 			content:  `LQ_VALUE="${LQ_REF}" # expanded at load time`,
 			expected: map[string]string{"LQ_VALUE": "ref"},
+		},
+		{
+			name:     "double_quoted_escaped_quote_and_hash_expands",
+			content:  `LQ_VALUE="foo \" # ${LQ_REF}"`,
+			expected: map[string]string{"LQ_VALUE": `foo \" # ref`},
 		},
 		{
 			name:     "unterminated_single_quote_expands",
