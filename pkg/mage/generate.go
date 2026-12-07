@@ -2,11 +2,14 @@
 package mage
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/magefile/mage/mg"
 
@@ -16,67 +19,163 @@ import (
 
 // Static errors for err113 compliance
 var (
-	ErrProtocNotFound          = errors.New("protoc not found. Please install protocol buffer compiler")
+	ErrProtocNotFound = errors.New("protoc not found. Please install protocol buffer compiler")
+
+	// ErrGeneratedFilesNeedRegen is returned by Generate.Check when running the
+	// generation command changes, adds, or deletes files.
 	ErrGeneratedFilesNeedRegen = errors.New("generated files need to be regenerated")
 )
 
 // Generate namespace for code generation tasks
 type Generate mg.Namespace
 
-// Default runs go generate in the base of the repo
+// Default runs `go generate ./...` in every Go module of the repository.
+//
+// This function performs the following steps:
+// - Discovers the Go modules under the current directory and drops the ones
+// excluded from processing (test.exclude_modules or MAGE_X_TEST_EXCLUDE_MODULES),
+// like test and lint do, and the ones under testdata or a directory starting
+// with "_" or ".", which Go tooling ignores
+// - Scans each remaining module for //go:generate directives the way
+// `go generate ./...` run there would find them, and returns early when
+// none has any
+// - Runs `go generate [-v] [-tags <build tags>] ./...` in each module that
+// has a directive, with the build tags from build.tags or MAGE_X_BUILD_TAGS and the
+// verbose setting (build.verbose, MAGE_X_VERBOSE, or magex -v) that lint,
+// vet, and build:generate use. Each run is limited by
+// MAGE_X_GENERATE_TIMEOUT (default 10m; 0 means no limit)
+//
+// Returns:
+// - nil when there is nothing to generate or every module succeeds
+// - An error for an invalid MAGE_X_GENERATE_TIMEOUT, or naming each module
+// where go generate failed
+//
+// Side Effects:
+// - Runs the commands of every //go:generate directive, which usually write files
+//
+// Notes:
+// - ./... stops at nested modules, so running it once per module is what
+// covers a multi-module repository
 func (Generate) Default() error {
-	utils.Header("Running Code Generation")
+	// The runner reads the timeout leniently; reject a typo here instead.
+	if _, err := EnvDuration(envGenerateTimeout, defaultGenerateTimeout); err != nil {
+		return err
+	}
 
-	// Check for generate directives
-	hasGenerate, files := checkForGenerateDirectives()
-	if !hasGenerate {
+	ctx, err := prepareModuleCommand(ModuleCommandConfig{
+		Header:    "Running Code Generation",
+		Operation: "code generation",
+	})
+	if err != nil {
+		return fmt.Errorf("failed to prepare code generation: %w", err)
+	}
+	if ctx == nil {
+		return nil
+	}
+	modules := generateModules(ctx.Modules)
+	if len(modules) == 0 {
+		utils.Warn("No modules to run code generation in")
+		return nil
+	}
+
+	// Only modules with a directive need go generate; scanning per module
+	// also keeps excluded and ignored modules out of the scan.
+	var targets []ModuleInfo
+	var files []string
+	for _, module := range modules {
+		if found := generateDirectiveFiles(module); len(found) > 0 {
+			targets = append(targets, module)
+			files = append(files, found...)
+		}
+	}
+	if len(files) == 0 {
 		utils.Info("No //go:generate directives found")
 		return nil
 	}
 
-	utils.Info("Found generate directives in %d files", len(files))
+	utils.Info("Found generate directives in %s", countFiles(len(files)))
 	for _, file := range files {
 		utils.Info("  - %s", file)
 	}
 
-	// Run go generate
-	utils.Info("Running go generate...")
-
-	args := []string{"generate", "-v"}
-
-	// Add build tags if specified
-	if tags := os.Getenv("MAGE_X_BUILD_TAGS"); tags != "" {
-		args = append(args, "-tags", tags)
-	}
-
-	if err := GetRunner().RunCmd("go", args...); err != nil {
+	args := goGenerateArgs(ctx.Config)
+	err = forEachModule(targets, ModuleIteratorOptions{
+		Operation: "Code generation",
+		Verb:      "completed",
+	}, func(module ModuleInfo) error {
+		utils.Info("Running: go %s", strings.Join(args, " "))
+		return runCommandInModule(module, "go", args...)
+	})
+	if err != nil {
 		return fmt.Errorf("go generate failed: %w", err)
 	}
-
-	utils.Success("Code generation complete")
 	return nil
 }
 
-// All runs go generate on all packages
+// generateModules drops the modules inside a directory that Go tooling
+// ignores, so the //go:generate lines of test fixtures and example modules
+// under testdata, _examples, or .github do not run.
+func generateModules(modules []ModuleInfo) []ModuleInfo {
+	kept := make([]ModuleInfo, 0, len(modules))
+	for _, module := range modules {
+		if module.Relative != "." && hasIgnoredGoDir(module.Relative) {
+			utils.Info("Skipping module %s (Go tooling ignores testdata and directories starting with _ or .)",
+				module.Relative)
+			continue
+		}
+		kept = append(kept, module)
+	}
+	return kept
+}
+
+// hasIgnoredGoDir reports whether a relative path has an element that Go
+// tooling ignores in ./... patterns.
+func hasIgnoredGoDir(rel string) bool {
+	for _, element := range strings.Split(filepath.ToSlash(rel), "/") {
+		if isIgnoredGoDir(element) {
+			return true
+		}
+	}
+	return false
+}
+
+// isIgnoredGoDir reports whether a directory name is one that Go tooling
+// ignores: testdata, vendor, or a name starting with "_" or ".".
+func isIgnoredGoDir(name string) bool {
+	return name == "testdata" || name == "vendor" ||
+		(name != "." && name != ".." && (strings.HasPrefix(name, "_") || strings.HasPrefix(name, ".")))
+}
+
+// All runs go generate across every module of the repository. It is the same
+// as Default and is kept for existing generate:all users.
 func (Generate) All() error {
-	utils.Header("Running Code Generation (All Packages)")
+	return Generate{}.Default()
+}
 
-	// Run go generate on all packages
-	utils.Info("Running go generate on all packages...")
-
-	args := []string{"generate", "-v", "./..."}
-
-	// Add build tags if specified
-	if tags := os.Getenv("MAGE_X_BUILD_TAGS"); tags != "" {
-		args = append(args, "-tags", tags)
+// goGenerateTimeout returns the limit for one `go generate` run:
+// MAGE_X_GENERATE_TIMEOUT, or the 10-minute default when it is unset or
+// invalid. Zero means no limit. Generate.Default rejects an invalid value
+// before anything runs, so the fallback only affects other callers such as
+// build:generate.
+func goGenerateTimeout() time.Duration {
+	timeout, err := EnvDuration(envGenerateTimeout, defaultGenerateTimeout)
+	if err != nil {
+		return defaultGenerateTimeout
 	}
+	return timeout
+}
 
-	if err := GetRunner().RunCmd("go", args...); err != nil {
-		return fmt.Errorf("go generate failed: %w", err)
+// goGenerateArgs returns the go generate arguments for one module: -v in
+// verbose mode, the configured build tags, and every package of the module.
+func goGenerateArgs(config *Config) []string {
+	args := []string{"generate"}
+	if config.Build.Verbose {
+		args = append(args, "-v")
 	}
-
-	utils.Success("Code generation complete for all packages")
-	return nil
+	if len(config.Build.Tags) > 0 {
+		args = append(args, "-tags", strings.Join(config.Build.Tags, ","))
+	}
+	return append(args, "./...")
 }
 
 // Mocks generates mock files
@@ -239,50 +338,6 @@ func (Generate) Clean() error {
 	return nil
 }
 
-// Check verifies generated files are up to date
-func (Generate) Check() error {
-	utils.Header("Checking Generated Files")
-
-	// Create a temporary directory for comparison
-	tempDir, err := os.MkdirTemp("", "generate-check-*")
-	if err != nil {
-		return fmt.Errorf("failed to create temp directory: %w", err)
-	}
-	defer func() {
-		if removeErr := os.RemoveAll(tempDir); removeErr != nil {
-			utils.Warn("Failed to remove temp directory: %v", removeErr)
-		}
-	}()
-
-	// Copy current generated files
-	utils.Info("Backing up current generated files...")
-	backupGeneratedFiles()
-
-	// Run generation
-	utils.Info("Running code generation...")
-	if genErr := (Generate{}).All(); genErr != nil {
-		return fmt.Errorf("generation failed: %w", genErr)
-	}
-
-	// Compare files
-	utils.Info("Comparing generated files...")
-	different, err := compareGeneratedFiles(tempDir)
-	if err != nil {
-		return fmt.Errorf("failed to compare files: %w", err)
-	}
-
-	if len(different) > 0 {
-		utils.Error("Generated files are out of date:")
-		for _, file := range different {
-			fmt.Printf("  - %s\n", file)
-		}
-		return ErrGeneratedFilesNeedRegen
-	}
-
-	utils.Success("All generated files are up to date")
-	return nil
-}
-
 // Helper types and functions
 
 // Interface represents a Go interface for code generation
@@ -292,47 +347,82 @@ type Interface struct {
 	File    string
 }
 
-// checkForGenerateDirectives checks for //go:generate directives
-func checkForGenerateDirectives() (hasGenerate bool, files []string) {
-	hasGenerate = false
-
-	err := filepath.Walk(".", func(path string, info os.FileInfo, err error) error {
+// generateDirectiveFiles returns the Go files of module that hold a
+// //go:generate directive, as `go generate ./...` run in the module would
+// find them: it skips nested modules (each is scanned on its own when it is
+// generated) and the directories Go tooling ignores (vendor, testdata, and
+// names starting with "_" or "."). Paths are the module's relative path
+// joined with the file's path inside the module.
+func generateDirectiveFiles(module ModuleInfo) []string {
+	var files []string
+	fileOps := fileops.New()
+	err := filepath.WalkDir(module.Path, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			// Log error but continue walking to find other generate directives
 			utils.Debug("generate check: skipping path %s due to error: %v", path, err)
 			return nil
 		}
-		if info.IsDir() {
-			return nil
-		}
-
-		// Skip vendor and common directories
-		if strings.Contains(path, "vendor/") || strings.Contains(path, ".git/") {
-			return nil
-		}
-
-		if strings.HasSuffix(path, ".go") {
-			fileOps := fileops.New()
-			content, err := fileOps.File.ReadFile(path)
-			if err != nil {
-				// Log error but continue to check other files
-				utils.Debug("generate check: failed to read file %s: %v", path, err)
+		if entry.IsDir() {
+			if path == module.Path {
 				return nil
 			}
-
-			if strings.Contains(string(content), "//go:generate") {
-				hasGenerate = true
-				files = append(files, path)
+			if isIgnoredGoDir(entry.Name()) || fileOps.File.Exists(filepath.Join(path, "go.mod")) {
+				return filepath.SkipDir
 			}
+			return nil
+		}
+		if !strings.HasSuffix(path, ".go") {
+			return nil
 		}
 
+		content, err := fileOps.File.ReadFile(path)
+		if err != nil {
+			// Log error but continue to check other files
+			utils.Debug("generate check: failed to read file %s: %v", path, err)
+			return nil
+		}
+		if hasGenerateDirective(content) {
+			rel, relErr := filepath.Rel(module.Path, path)
+			if relErr != nil {
+				rel = path
+			}
+			files = append(files, filepath.Join(module.Relative, rel))
+		}
 		return nil
 	})
 	if err != nil {
-		utils.Warn("Error walking directory for generate directives: %v", err)
+		utils.Warn("Error walking %s for generate directives: %v", module.Path, err)
 	}
+	return files
+}
 
-	return hasGenerate, files
+// goGenerateDirectivePrefixes are the line prefixes go generate recognizes
+// as a directive: "//go:generate" at the start of a line, followed by a space
+// or a tab (see `go help generate`).
+func goGenerateDirectivePrefixes() [][]byte {
+	return [][]byte{[]byte("//go:generate "), []byte("//go:generate\t")}
+}
+
+// hasGenerateDirective reports whether content has a line that go generate
+// treats as a directive. Like go generate, it does not parse Go, so a
+// matching line inside a multi-line string counts too; text such as
+// "//go:generate" inside a comment or after code on a line does not.
+func hasGenerateDirective(content []byte) bool {
+	prefixes := goGenerateDirectivePrefixes()
+	for len(content) > 0 {
+		line := content
+		if end := bytes.IndexByte(content, '\n'); end >= 0 {
+			line, content = content[:end], content[end+1:]
+		} else {
+			content = nil
+		}
+		for _, prefix := range prefixes {
+			if bytes.HasPrefix(line, prefix) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // findInterfaces finds interfaces in the codebase
@@ -389,31 +479,6 @@ func checkForGRPCService() bool {
 	}
 
 	return false
-}
-
-// backupGeneratedFiles backs up generated files for comparison
-func backupGeneratedFiles() {
-	patterns := []string{"*.pb.go", "*_gen.go", "*_generated.go"}
-
-	for _, pattern := range patterns {
-		_, err := filepath.Glob(pattern)
-		if err != nil {
-			continue
-		}
-
-		// Copy files matching pattern to temp directory preserving directory structure
-		// Implementation pending
-	}
-}
-
-// compareGeneratedFiles compares generated files with backup
-func compareGeneratedFiles(_ string) ([]string, error) {
-	var different []string
-
-	// Implementation would compare files in tempDir with current files
-	// and return list of files that are different
-
-	return different, nil
 }
 
 // Additional methods for Generate namespace required by tests
