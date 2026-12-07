@@ -962,7 +962,11 @@ and the comparison base comes from `MAGE_X_BASE_REF` or the CI event as describe
 > **`migrations:lint`** works in these steps:
 >
 > 1. It expands `MAGE_X_MIGRATION_PATHS`. When the globs match no file, it fails: an
->    enabled check that lints nothing is almost always a wrong path.
+>    enabled check that lints nothing is almost always a wrong path. Globs treat `\` as
+>    a directory separator, like `/` (so Windows-style globs work), so on Linux and
+>    macOS a file whose name contains a backslash is never matched; rename such files.
+>    Nothing inside `.git` is ever matched, and a glob that reaches into `.git` is an
+>    error.
 > 2. It picks the files to lint. By default these are the files added or modified
 >    between the comparison base and `HEAD`; deleted files are ignored, and a renamed
 >    file counts as added. Only commits are compared, so commit a new migration (or use
