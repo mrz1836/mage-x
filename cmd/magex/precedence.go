@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/magefile/mage/mg"
+
 	"github.com/mrz1836/mage-x/pkg/common/env"
 	"github.com/mrz1836/mage-x/pkg/mage/registry"
 )
@@ -32,21 +34,28 @@ const (
 var ErrMageNotFound = errors.New("mage is not installed (not found on PATH)")
 
 // overrideTool is a program that running a repo target in place of a built-in
-// command needs on PATH.
+// command needs.
 type overrideTool struct {
-	name    string // executable looked up on PATH
+	name    string // executable to look up: a name on PATH, or a path
 	missing error  // sentinel error reported when it is not found
 	install string // how to install it
 }
 
 // overrideTools lists what running a repo target needs: mage, which builds and
-// runs the magefile, and the go toolchain mage compiles it with. Delegation
-// falls back to `go run` without mage, but that cannot run a standard magefile,
-// which has no main function, so an override requires mage itself.
+// runs the magefile, and the go command mage compiles it with, which is the
+// one MAGEFILE_GOCMD names when it is set, as mage reads it (mg.GoCmd).
+//
+// Delegation falls back to `go run` without mage, but that cannot run a
+// standard magefile, which has no main function, so an override requires mage
+// itself.
 func overrideTools() []overrideTool {
+	goTool := overrideTool{name: mg.GoCmd(), missing: ErrGoCommandNotFound, install: goInstallHint}
+	if os.Getenv(mg.GoCmdEnv) != "" {
+		goTool.install = fmt.Sprintf("%s, or point %s at an installed go", goInstallHint, mg.GoCmdEnv)
+	}
 	return []overrideTool{
 		{name: "mage", missing: ErrMageNotFound, install: mageInstallHint},
-		{name: "go", missing: ErrGoCommandNotFound, install: goInstallHint},
+		goTool,
 	}
 }
 
@@ -62,39 +71,82 @@ func preferBuiltins() bool {
 // isBuiltin reports whether magex handles name itself: as a registered command,
 // one of its aliases, or a namespace whose help magex shows.
 func isBuiltin(reg *registry.Registry, name string) bool {
-	if _, ok := reg.Get(name); ok {
-		return true
-	}
-	return isNamespace(reg, name)
+	return builtinNames(reg, name) != nil
 }
 
-// overridesBuiltin reports whether a repo target runs in place of the built-in
+// builtinNames returns every name of the built-in command or namespace that
+// name refers to, name itself first, so that all spellings of one command can
+// be matched: for each registered command name resolves to, its full name and
+// its aliases. name can resolve to two commands, as "build" does: Get returns
+// the top-level build command, which shadows "build" as an alias of
+// build:default. Returns nil when name is not a built-in.
+func builtinNames(reg *registry.Registry, name string) []string {
+	names := []string{name}
+	add := func(n string) {
+		if n = strings.ToLower(n); !slices.Contains(names, n) {
+			names = append(names, n)
+		}
+	}
+	addCommand := func(cmd *registry.Command) {
+		add(cmd.FullName())
+		for _, alias := range cmd.Aliases {
+			add(alias)
+		}
+	}
+
+	cmd, isCommand := reg.Get(name)
+	if isCommand {
+		addCommand(cmd)
+	}
+	if target, isAlias := reg.AliasTarget(name); isAlias {
+		if aliased, ok := reg.Get(target); ok {
+			addCommand(aliased)
+		}
+	}
+	if !isCommand && !isNamespace(reg, name) {
+		return nil
+	}
+	return names
+}
+
+// repoOverride returns the repo target that runs in place of the built-in
 // command named command, which normalizeCommandName has already normalized.
 //
 // A repo target overrides a built-in when all of these hold:
 //   - MAGE_X_PREFER_BUILTINS is not true
 //   - command is a built-in command, alias, or namespace
 //   - the repository has a magefile.go or magefiles/ directory
-//   - discovery found a target whose normalized name equals command, such as
-//     Deps.Update for deps:update or a top-level Generate for generate
+//   - discovery found a target whose normalized name is a name of that
+//     built-in (see builtinNames): command itself first, then full names and
+//     aliases, so `magex build` and `magex build:default` both run a repo
+//     Build.Default, and both run a top-level Build target
 //
 // Notes:
 //   - The lookup reads the index discovery built when run started, by parsing
-//     the magefile without compiling it, so it adds no discovery pass.
+//     the files mage would build without compiling them, so it adds no
+//     discovery pass.
 //   - A repository without a magefile pays for one environment lookup, one
 //     registry lookup, and the stat calls of HasMagefile.
 //   - Commands that are not built-ins are left to handleCommandError, which
 //     already delegates them to the repo when no built-in exists.
-func overridesBuiltin(reg *registry.Registry, discovery *CommandDiscovery, command string) bool {
-	if preferBuiltins() || !isBuiltin(reg, command) || !HasMagefile() {
-		return false
+func repoOverride(reg *registry.Registry, discovery *CommandDiscovery, command string) (*DiscoveredCommand, bool) {
+	if preferBuiltins() {
+		return nil, false
 	}
-	_, found := discovery.GetCommand(command)
-	return found
+	names := builtinNames(reg, command)
+	if names == nil || !HasMagefile() {
+		return nil, false
+	}
+	for _, name := range names {
+		if target, found := discovery.GetCommand(name); found {
+			return target, true
+		}
+	}
+	return nil, false
 }
 
-// overriddenBuiltins returns, sorted, the names of the built-in commands that
-// the repo targets in customCommands override, or nil when
+// overriddenBuiltins returns, sorted, the names of the repo targets in
+// customCommands that override a built-in command, or nil when
 // MAGE_X_PREFER_BUILTINS is true.
 func overriddenBuiltins(reg *registry.Registry, customCommands []DiscoveredCommand) []string {
 	if preferBuiltins() {
@@ -113,55 +165,66 @@ func overriddenBuiltins(reg *registry.Registry, customCommands []DiscoveredComma
 	return names
 }
 
-// overrideWarning returns the line that says a repo target runs in place of the
-// built-in command named command, and how to run the built-in instead.
-func overrideWarning(command string) string {
+// overrideWarning returns the line that says the repo target named target runs
+// in place of a built-in command, and how to run the built-in instead.
+func overrideWarning(target string) string {
 	return fmt.Sprintf("⚠️  magex: repo target %q overrides the built-in command (set %s=true to run the built-in)",
-		command, EnvPreferBuiltins)
+		target, EnvPreferBuiltins)
+}
+
+// preferBuiltinsHint tells the user how to run the built-in command named
+// command instead of the repo target. Env files magex loads override the
+// process environment, so setting the variable in one always works, while
+// prefixing the command works only when no env file sets it.
+func preferBuiltinsHint(command string) string {
+	return fmt.Sprintf("Or run the built-in instead: set %[1]s=true in .github/env/99-local.env or another env file magex loads (such as .env);\n"+
+		"   prefixing the command (%[1]s=true magex %[2]s) works only when no env file sets %[1]s",
+		EnvPreferBuiltins, command)
 }
 
 // checkOverrideTools verifies that every tool needed to run the repo target
-// overriding the built-in command named command is on PATH.
+// named target, which overrides the built-in command of that name, can be
+// found.
 //
 // Parameters:
-// - command: the normalized command name, used in the error message
-// - lookPath: finds an executable on PATH; exec.LookPath outside tests
+// - target: the repo target's normalized name, used in the error message
+// - lookPath: finds an executable on PATH, or checks a path; exec.LookPath outside tests
 //
 // Returns:
 //   - nil when every tool is found, otherwise an error wrapping the missing
 //     tool's sentinel (ErrMageNotFound or ErrGoCommandNotFound) that says how to
 //     install it and how to run the built-in instead
-func checkOverrideTools(command string, lookPath func(file string) (string, error)) error {
+func checkOverrideTools(target string, lookPath func(file string) (string, error)) error {
 	for _, tool := range overrideTools() {
 		if _, err := lookPath(tool.name); err != nil {
 			return fmt.Errorf("repo target %q overrides the built-in command but cannot run: %w\n"+
 				"   Install %s: %s\n"+
-				"   Or run the built-in instead: %s=true magex %s",
-				command, tool.missing, tool.name, tool.install, EnvPreferBuiltins, command)
+				"   %s",
+				target, tool.missing, tool.name, tool.install, preferBuiltinsHint(target))
 		}
 	}
 	return nil
 }
 
-// runRepoOverride runs the repo target that overrides the built-in command
-// named command, and returns the exit code.
+// runRepoOverride runs target, a repo target that overrides a built-in
+// command, and returns the exit code.
 //
 // This function performs the following steps:
-//   - Checks that mage and go are on PATH, failing with an actionable error if not
+//   - Checks that mage and the go command are available, failing with an actionable error if not
 //   - Prints the override warning as one line on stderr, keeping stdout clean
 //   - Delegates to the repo target through tryCustomCommand, with -t and the arguments
 //
 // Notes:
 //   - It never falls back to the built-in: a repo target that cannot run fails,
 //     and the error says how to choose the built-in instead.
-func runRepoOverride(ctx context.Context, command string, commandArgs []string, discovery *CommandDiscovery, timeout time.Duration) int {
-	if err := checkOverrideTools(command, exec.LookPath); err != nil {
+func runRepoOverride(ctx context.Context, target *DiscoveredCommand, commandArgs []string, discovery *CommandDiscovery, timeout time.Duration) int {
+	if err := checkOverrideTools(target.Name, exec.LookPath); err != nil {
 		fmt.Fprintf(os.Stderr, "❌ %v\n", err)
 		return 1
 	}
-	fmt.Fprintln(os.Stderr, overrideWarning(command))
+	fmt.Fprintln(os.Stderr, overrideWarning(target.Name))
 
-	exitCode, err := tryCustomCommand(ctx, command, commandArgs, discovery, timeout)
+	exitCode, err := tryCustomCommand(ctx, target.Name, commandArgs, discovery, timeout)
 	return customCommandExitCode(exitCode, err)
 }
 
@@ -178,14 +241,19 @@ func printOverriddenBuiltins(reg *registry.Registry, customCommands []Discovered
 }
 
 // showHelp displays the unified help for name, or the general help when name
-// is empty, and adds the override warning when a repo target runs in place of
-// the built-in command the help describes.
+// is empty. When a repo target runs in place of the built-in command the help
+// describes, it first says so, and that the built-in help below won't run.
 func showHelp(reg *registry.Registry, discovery *CommandDiscovery, name string) {
+	if name != "" {
+		if target, overridden := repoOverride(reg, discovery, normalizeCommandName(name)); overridden {
+			fmt.Printf("%s\n", overrideWarning(target.Name))
+			runs := "   magex runs the repo target " + target.OriginalName
+			if target.Description != "" {
+				runs += ": " + target.Description
+			}
+			fmt.Printf("%s\n", runs)
+			fmt.Printf("   The help below describes the built-in command, which does not run while the repo target overrides it.\n")
+		}
+	}
 	showUnifiedHelp(name)
-	if name == "" {
-		return
-	}
-	if command := normalizeCommandName(name); overridesBuiltin(reg, discovery, command) {
-		fmt.Printf("\n%s\n", overrideWarning(command))
-	}
 }

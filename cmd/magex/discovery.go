@@ -74,7 +74,7 @@ func (d *CommandDiscovery) Discover() error {
 		}
 
 		// Keep targets that share a built-in command's name: run executes them in
-		// place of the built-in unless MAGE_X_PREFER_BUILTINS=true (see overridesBuiltin)
+		// place of the built-in unless MAGE_X_PREFER_BUILTINS=true (see repoOverride)
 		if d.registry == nil {
 			d.commands = append(d.commands, discovered)
 			continue
@@ -88,11 +88,13 @@ func (d *CommandDiscovery) Discover() error {
 			continue
 		}
 
+		// Announced on stderr: discovery runs before every command, and its
+		// output must not end up in what a piped command prints
 		if d.verbose && isBuiltin(d.registry, discovered.Name) {
 			if preferBuiltins() {
-				fmt.Printf("Repo target '%s' is shadowed by the built-in command (%s=true)\n", discovered.Name, EnvPreferBuiltins)
+				fmt.Fprintf(os.Stderr, "Repo target '%s' is shadowed by the built-in command (%s=true)\n", discovered.Name, EnvPreferBuiltins)
 			} else {
-				fmt.Printf("Repo target '%s' overrides the built-in command (set %s=true to run the built-in)\n", discovered.Name, EnvPreferBuiltins)
+				fmt.Fprintf(os.Stderr, "Repo target '%s' overrides the built-in command (set %s=true to run the built-in)\n", discovered.Name, EnvPreferBuiltins)
 			}
 		}
 

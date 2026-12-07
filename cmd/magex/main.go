@@ -366,8 +366,8 @@ func run(ctx context.Context, args []string) int {
 	// A repo target with the same name as a built-in command runs in its place,
 	// unless MAGE_X_PREFER_BUILTINS=true. Otherwise the built-in runs, and a
 	// command magex doesn't know falls through to the repo's magefile.
-	if overridesBuiltin(reg, discovery, command) {
-		exitCode = runRepoOverride(ctx, command, commandArgs, discovery, delegateTimeout)
+	if target, overridden := repoOverride(reg, discovery, command); overridden {
+		exitCode = runRepoOverride(ctx, target, commandArgs, discovery, delegateTimeout)
 	} else if err := reg.Execute(command, commandArgs...); err != nil {
 		exitCode = handleCommandError(ctx, reg, command, commandArgs, discovery, delegateTimeout, err)
 	}

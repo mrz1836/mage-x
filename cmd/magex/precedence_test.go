@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -19,10 +20,11 @@ import (
 
 // overrideFixtureMagefile is a magefile whose targets share names with
 // built-in commands: namespace methods (Deps.Update for deps:update,
-// Metrics.LOC for metrics:loc), a top-level target named like a built-in alias
-// (Generate for generate), one named like a built-in namespace (Aws for aws),
-// and a target no built-in shares (Deploy). Discovery only parses it, so the mg
-// import needn't resolve.
+// Metrics.LOC for metrics:loc, Build.Default for build:default, whose alias is
+// build), a top-level target named like a built-in alias (Generate for
+// generate, an alias of generate:default), one named like a built-in namespace
+// (Aws for aws), and a target no built-in shares (Deploy). Discovery only
+// parses it, so the mg import needn't resolve.
 const overrideFixtureMagefile = `/` + `/go:build mage
 
 package main
@@ -40,6 +42,12 @@ type Metrics mg.Namespace
 
 // LOC counts lines of code the repo's way.
 func (Metrics) LOC() error { return nil }
+
+// Build groups the repo's build targets.
+type Build mg.Namespace
+
+// Default builds the repo's way.
+func (Build) Default() error { return nil }
 
 // Generate runs the repo's code generation.
 func Generate() error { return nil }
@@ -180,54 +188,134 @@ func TestPreferBuiltins(t *testing.T) {
 	}
 }
 
-func TestOverridesBuiltin(t *testing.T) {
+// discoverIn changes into dir and returns the built-in registry with a
+// discovery that has run there, as run sets them up.
+func discoverIn(t *testing.T, dir string) (*registry.Registry, *CommandDiscovery) {
+	t.Helper()
+	t.Setenv("MAGE_X_VERBOSE", "")
+	t.Setenv("MAGEX_VERBOSE", "")
+	t.Chdir(dir)
+	reg := builtinRegistry()
+	discovery := NewCommandDiscovery(reg)
+	require.NoError(t, discovery.Discover())
+	return reg, discovery
+}
+
+// TestRepoOverride checks which repo target, if any, runs in place of a
+// built-in command; wantTarget is empty when the built-in runs.
+func TestRepoOverride(t *testing.T) {
 	tests := []struct {
-		name    string
-		layout  magefileLayout
-		prefer  string
-		command string
-		want    bool
+		name       string
+		layout     magefileLayout
+		prefer     string
+		command    string
+		wantTarget string
 	}{
-		{name: "namespace target overrides built-in", layout: layoutFile, command: "deps:update", want: true},
-		{name: "mage-style dotted name", layout: layoutFile, command: "Deps.Update", want: true},
-		{name: "dashed name", layout: layoutFile, command: "deps-update", want: true},
-		{name: "upper case name", layout: layoutFile, command: "DEPS:UPDATE", want: true},
-		{name: "top-level target overrides built-in alias", layout: layoutFile, command: "generate", want: true},
-		{name: "top-level target overrides built-in namespace", layout: layoutFile, command: "aws", want: true},
-		{name: "magefiles directory", layout: layoutDir, command: "deps:update", want: true},
-		{name: "built-in without repo target", layout: layoutFile, command: "deps:tidy", want: false},
-		{name: "alias resolves to an overridden name but is not one", layout: layoutFile, command: "tidy", want: false},
-		{name: "repo target that is not a built-in", layout: layoutFile, command: "deploy", want: false},
-		{name: "unknown command", layout: layoutFile, command: "no-such-command", want: false},
-		{name: "prefer builtins true", layout: layoutFile, prefer: "true", command: "deps:update", want: false},
-		{name: "prefer builtins 1", layout: layoutFile, prefer: "1", command: "generate", want: false},
-		{name: "prefer builtins yes", layout: layoutFile, prefer: "yes", command: "deps:update", want: false},
-		{name: "prefer builtins false", layout: layoutFile, prefer: "false", command: "deps:update", want: true},
-		{name: "prefer builtins garbage", layout: layoutFile, prefer: "maybe", command: "deps:update", want: true},
+		{name: "namespace target overrides built-in", layout: layoutFile, command: "deps:update", wantTarget: "deps:update"},
+		{name: "mage-style dotted name", layout: layoutFile, command: "Deps.Update", wantTarget: "deps:update"},
+		{name: "dashed name", layout: layoutFile, command: "deps-update", wantTarget: "deps:update"},
+		{name: "upper case name", layout: layoutFile, command: "DEPS:UPDATE", wantTarget: "deps:update"},
+		{name: "top-level target overrides built-in alias", layout: layoutFile, command: "generate", wantTarget: "generate"},
+		{name: "full name of a command whose alias a top-level target overrides", layout: layoutFile, command: "generate:default", wantTarget: "generate"},
+		{name: "namespace target overrides built-in full name", layout: layoutFile, command: "build:default", wantTarget: "build:default"},
+		{name: "alias of a command a namespace target overrides", layout: layoutFile, command: "build", wantTarget: "build:default"},
+		{name: "top-level target overrides built-in namespace", layout: layoutFile, command: "aws", wantTarget: "aws"},
+		{name: "magefiles directory", layout: layoutDir, command: "deps:update", wantTarget: "deps:update"},
+		{name: "built-in without repo target", layout: layoutFile, command: "deps:tidy"},
+		{name: "alias of a command without repo target", layout: layoutFile, command: "tidy"},
+		{name: "repo target that is not a built-in", layout: layoutFile, command: "deploy"},
+		{name: "unknown command", layout: layoutFile, command: "no-such-command"},
+		{name: "prefer builtins true", layout: layoutFile, prefer: "true", command: "deps:update"},
+		{name: "prefer builtins 1", layout: layoutFile, prefer: "1", command: "generate"},
+		{name: "prefer builtins yes", layout: layoutFile, prefer: "yes", command: "build"},
+		{name: "prefer builtins false", layout: layoutFile, prefer: "false", command: "deps:update", wantTarget: "deps:update"},
+		{name: "prefer builtins garbage", layout: layoutFile, prefer: "maybe", command: "deps:update", wantTarget: "deps:update"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Setenv(EnvPreferBuiltins, tt.prefer)
-			t.Setenv("MAGE_X_VERBOSE", "")
-			t.Setenv("MAGEX_VERBOSE", "")
 			dir := t.TempDir()
-			t.Chdir(dir)
 			writeOverrideFixture(t, dir, tt.layout)
+			reg, discovery := discoverIn(t, dir)
 
-			reg := builtinRegistry()
-			discovery := NewCommandDiscovery(reg)
-			require.NoError(t, discovery.Discover())
-
-			assert.Equal(t, tt.want, overridesBuiltin(reg, discovery, normalizeCommandName(tt.command)))
+			target, overridden := repoOverride(reg, discovery, normalizeCommandName(tt.command))
+			if tt.wantTarget == "" {
+				assert.False(t, overridden, "the built-in should run")
+				return
+			}
+			require.True(t, overridden, "a repo target should run")
+			assert.Equal(t, tt.wantTarget, target.Name)
 		})
 	}
 }
 
-// TestOverridesBuiltinNoMagefile checks that without a magefile nothing is
+// TestRepoOverrideFollowsMageFileSelection checks that a target overrides a
+// built-in only when it is in a file mage builds, so magex never warns about a
+// target mage then can't find, nor runs the built-in over one mage would run.
+func TestRepoOverrideFollowsMageFileSelection(t *testing.T) {
+	const tag = "/" + "/go:build "
+	deploy := "package main\n\n// Deploy deploys.\nfunc Deploy() error { return nil }\n"
+	generate := "package main\n\n// Generate generates.\nfunc Generate() error { return nil }\n"
+
+	tests := []struct {
+		name  string
+		goos  string
+		files map[string]string
+		want  bool
+	}{
+		{
+			name:  "mage-tagged root file next to magefile.go",
+			files: map[string]string{"magefile.go": tag + "mage\n\n" + deploy, "gen_mage.go": tag + "mage\n\n" + generate},
+			want:  true,
+		},
+		{
+			name:  "untagged root magefile.go",
+			files: map[string]string{"magefile.go": generate},
+		},
+		{
+			name:  "ignored root file",
+			files: map[string]string{"magefile.go": tag + "mage\n\n" + deploy, "gen.go": tag + "ignore\n\n" + generate},
+		},
+		{
+			name:  "magefiles file for another GOOS",
+			goos:  "darwin",
+			files: map[string]string{"magefiles/magefile.go": deploy, "magefiles/gen_windows.go": tag + "windows\n\n" + generate},
+		},
+		{
+			name:  "magefiles file for this GOOS",
+			goos:  "windows",
+			files: map[string]string{"magefiles/magefile.go": deploy, "magefiles/gen_windows.go": tag + "windows\n\n" + generate},
+			want:  true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(EnvPreferBuiltins, "")
+			goos := tt.goos
+			if goos == "" {
+				goos = "linux"
+			}
+			t.Setenv("GOOS", goos)
+			dir := t.TempDir()
+			for name, content := range tt.files {
+				path := filepath.Join(dir, name)
+				require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o750))
+				require.NoError(t, os.WriteFile(path, []byte(content), secureFilePerm))
+			}
+			reg, discovery := discoverIn(t, dir)
+
+			_, overridden := repoOverride(reg, discovery, "generate")
+			assert.Equal(t, tt.want, overridden)
+		})
+	}
+}
+
+// TestRepoOverrideNoMagefile checks that without a magefile nothing is
 // overridden, even when discovery holds a matching target, so a repository
 // with only built-in commands never consults discovery.
-func TestOverridesBuiltinNoMagefile(t *testing.T) {
+func TestRepoOverrideNoMagefile(t *testing.T) {
 	t.Setenv(EnvPreferBuiltins, "")
 	t.Chdir(t.TempDir())
 
@@ -235,7 +323,29 @@ func TestOverridesBuiltinNoMagefile(t *testing.T) {
 		{Name: "deps:update", OriginalName: "Deps:Update", IsNamespace: true, Namespace: "Deps", Method: "Update"},
 	})
 
-	assert.False(t, overridesBuiltin(builtinRegistry(), discovery, "deps:update"))
+	_, overridden := repoOverride(builtinRegistry(), discovery, "deps:update")
+	assert.False(t, overridden)
+}
+
+// TestDiscoverAnnouncesOverridesOnStderr checks that verbose discovery, which
+// runs before every command, announces overrides on stderr, leaving stdout to
+// the command.
+func TestDiscoverAnnouncesOverridesOnStderr(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	writeOverrideFixture(t, dir, layoutFile)
+	t.Setenv(EnvPreferBuiltins, "")
+
+	discovery := NewCommandDiscovery(builtinRegistry())
+	discovery.verbose = true
+	var err error
+	stdout, stderr := captureOutput(t, func() {
+		err = discovery.Discover()
+	})
+
+	require.NoError(t, err)
+	assert.Contains(t, stderr, "Repo target 'deps:update' overrides the built-in command")
+	assert.NotContains(t, stdout, "overrides the built-in command")
 }
 
 func TestOverriddenBuiltins(t *testing.T) {
@@ -274,38 +384,56 @@ func TestOverrideWarning(t *testing.T) {
 }
 
 func TestCheckOverrideTools(t *testing.T) {
+	const customGo = "/opt/go-custom/bin/go"
+	preferHint := []string{
+		"Or run the built-in instead: set MAGE_X_PREFER_BUILTINS=true in .github/env/99-local.env or another env file magex loads",
+		"prefixing the command (MAGE_X_PREFER_BUILTINS=true magex deps:update) works only when no env file sets MAGE_X_PREFER_BUILTINS",
+	}
+
 	tests := []struct {
 		name     string
-		missing  string
+		gocmd    string
+		missing  []string
 		wantErr  error
 		contains []string
 	}{
 		{name: "all tools found"},
 		{
 			name:    "mage missing",
-			missing: "mage",
+			missing: []string{"mage"},
 			wantErr: ErrMageNotFound,
-			contains: []string{
+			contains: append([]string{
 				`repo target "deps:update" overrides the built-in command but cannot run`,
 				"Install mage: go install github.com/magefile/mage@latest",
-				"Or run the built-in instead: MAGE_X_PREFER_BUILTINS=true magex deps:update",
-			},
+			}, preferHint...),
 		},
 		{
-			name:    "go missing",
-			missing: "go",
+			name:     "go missing",
+			missing:  []string{"go"},
+			wantErr:  ErrGoCommandNotFound,
+			contains: append([]string{"Install go: https://go.dev/doc/install"}, preferHint...),
+		},
+		{
+			name:    "MAGEFILE_GOCMD found, go not on PATH",
+			gocmd:   customGo,
+			missing: []string{"go"},
+		},
+		{
+			name:    "MAGEFILE_GOCMD missing",
+			gocmd:   customGo,
+			missing: []string{customGo},
 			wantErr: ErrGoCommandNotFound,
 			contains: []string{
-				"Install go: https://go.dev/doc/install",
-				"MAGE_X_PREFER_BUILTINS=true magex deps:update",
+				"Install " + customGo + ": https://go.dev/doc/install, or point MAGEFILE_GOCMD at an installed go",
 			},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("MAGEFILE_GOCMD", tt.gocmd)
 			lookPath := func(file string) (string, error) {
-				if file == tt.missing {
+				if slices.Contains(tt.missing, file) {
 					return "", exec.ErrNotFound
 				}
 				return "/usr/local/bin/" + file, nil
@@ -368,6 +496,30 @@ func TestRunRepoTargetOverridesBuiltin(t *testing.T) {
 	}
 }
 
+// TestRunRepoTargetOverridesBuiltinAlias checks end to end that every
+// spelling of a built-in command runs the repo target overriding it: the
+// fixture's Build.Default overrides build:default, whose alias is build.
+func TestRunRepoTargetOverridesBuiltinAlias(t *testing.T) {
+	for _, command := range []string{"build", "build:default", "Build.Default"} {
+		t.Run(command, func(t *testing.T) {
+			dir := useOverrideFixture(t)
+			quietRunEnv(t)
+
+			var exitCode int
+			stdout, stderr := captureOutput(t, func() {
+				exitCode = run(t.Context(), []string{"magex", command})
+			})
+
+			require.Equal(t, 0, exitCode, "stderr: %s", stderr)
+			record, err := os.ReadFile(filepath.Join(dir, fakeMageRecordFile)) //nolint:gosec // test-controlled path
+			require.NoError(t, err, "mage should run the repo target")
+			assert.Equal(t, "build:default\n\n", string(record))
+			assert.Equal(t, 1, strings.Count(stderr, overrideWarning("build:default")), "exactly one warning on stderr, got: %q", stderr)
+			assert.Equal(t, "repo target build:default ran\n", stdout)
+		})
+	}
+}
+
 // TestRunRepoTargetOverrideWithoutMage checks that an override fails with an
 // actionable error, rather than running the built-in, when mage is missing.
 func TestRunRepoTargetOverrideWithoutMage(t *testing.T) {
@@ -378,6 +530,7 @@ func TestRunRepoTargetOverrideWithoutMage(t *testing.T) {
 	t.Chdir(dir)
 	writeOverrideFixture(t, dir, layoutFile)
 	quietRunEnv(t)
+	t.Setenv("MAGEFILE_GOCMD", "")
 
 	// PATH holds a go but no mage; nothing is executed before the check fails
 	binDir := t.TempDir()
@@ -392,27 +545,33 @@ func TestRunRepoTargetOverrideWithoutMage(t *testing.T) {
 	assert.Equal(t, 1, exitCode)
 	assert.Contains(t, stderr, ErrMageNotFound.Error())
 	assert.Contains(t, stderr, mageInstallHint)
+	assert.Contains(t, stderr, "set MAGE_X_PREFER_BUILTINS=true in .github/env/99-local.env")
 	assert.Contains(t, stderr, "MAGE_X_PREFER_BUILTINS=true magex metrics:loc")
 	assert.Empty(t, stdout, "the built-in must not run in place of the repo target")
 }
 
 // TestRunListMarksOverriddenBuiltins checks that listings and command help say
-// which built-in commands a repo target overrides.
+// which built-in commands a repo target overrides, and that command help says
+// so before the built-in help, which describes a command that won't run.
 func TestRunListMarksOverriddenBuiltins(t *testing.T) {
-	const listNote = "Repo targets override these built-in commands: aws, deps:update, generate, metrics:loc"
+	const listNote = "Repo targets override these built-in commands: aws, build:default, deps:update, generate, metrics:loc"
+	// The built-in help starts with "Command Help: <name>" or "Namespace Help: <name>"
+	const builtinHelp = "Help: "
 
 	tests := []struct {
 		name   string
 		args   []string
 		prefer string
 		want   string
+		help   bool
 	}{
 		{name: "simple list", args: []string{"-l"}, want: listNote},
 		{name: "verbose list", args: []string{"--list"}, want: listNote},
 		{name: "namespace list", args: []string{"-n"}, want: listNote},
-		{name: "command help", args: []string{"-h", "deps:update"}, want: overrideWarning("deps:update")},
-		{name: "help command", args: []string{"help", "deps:update"}, want: overrideWarning("deps:update")},
-		{name: "help flag after command", args: []string{"deps:update", "--help"}, want: overrideWarning("deps:update")},
+		{name: "command help", args: []string{"-h", "deps:update"}, want: overrideWarning("deps:update"), help: true},
+		{name: "help command", args: []string{"help", "deps:update"}, want: overrideWarning("deps:update"), help: true},
+		{name: "help flag after command", args: []string{"deps:update", "--help"}, want: overrideWarning("deps:update"), help: true},
+		{name: "help for an alias", args: []string{"-h", "build"}, want: overrideWarning("build:default"), help: true},
 		{name: "simple list preferring builtins", args: []string{"-l"}, prefer: "true"},
 		{name: "command help preferring builtins", args: []string{"-h", "deps:update"}, prefer: "true"},
 	}
@@ -436,7 +595,13 @@ func TestRunListMarksOverriddenBuiltins(t *testing.T) {
 				assert.NotContains(t, stdout, "magex: repo target")
 				return
 			}
-			assert.Contains(t, stdout, tt.want)
+			require.Contains(t, stdout, tt.want)
+			if tt.help {
+				help := strings.Index(stdout, builtinHelp)
+				require.GreaterOrEqual(t, help, 0, "the built-in help is still shown")
+				assert.Less(t, strings.Index(stdout, tt.want), help, "the override notice comes before the built-in help")
+				assert.Contains(t, stdout, "The help below describes the built-in command, which does not run")
+			}
 		})
 	}
 }
