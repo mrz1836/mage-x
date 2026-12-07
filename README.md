@@ -643,14 +643,23 @@ magex postgres:down                       # Remove the container
 magex postgres:setup                      # Prepare a server that is already running (e.g. a CI service container)
 ```
 
-**Local workflow:** `magex postgres:test` is the one-step version. For a longer session, run
-`eval "$(magex postgres:up)"`, then your tests as often as you like, then `magex postgres:down`.
-`postgres:up` reuses a running container with the same settings, recreates one whose
-settings changed, and prints only the `export DATABASE_URL='...'` line on stdout (progress
-goes to stderr). Each repository gets its own container, `magex-pg-<hash of its path>`.
+**Local workflow:** `magex postgres:test` is the one-step version; it exits with status 1 when
+the tests fail, and it removes only a container it started (one you started with
+`postgres:up` stays). For a longer session, run `eval "$(magex postgres:up)"`, then your tests
+as often as you like, then `magex postgres:down`. `postgres:up` reuses a running container with
+the same settings, recreates one whose settings changed, and prints only the
+`export DATABASE_URL='...'` line on stdout (progress goes to stderr). That line is for POSIX
+shells; don't add `-v`, which prints a banner on stdout, and on Windows use `postgres:test`.
+Each repository gets its own container, `magex-pg-<hash of its path>`.
 
-**Safety:** the container publishes its port on `127.0.0.1` only and keeps its data on a
-tmpfs, so nothing persists. The default user, password, and database are all `test`: a
+**Env files:** magex loads `.env` and `.github/env/*.env` at startup, and those values replace
+the environment. If one of them sets `DATABASE_URL`, `postgres:up` and `postgres:setup` warn,
+because a later `magex test` would see that value; `postgres:test` is not affected. To keep a
+variable from being replaced, list it in `MAGE_X_ENV_PRESERVE`, e.g.
+`MAGE_X_ENV_PRESERVE=DATABASE_URL magex test`.
+
+**Safety:** the container publishes its port on `127.0.0.1` only and keeps its data on tmpfs
+mounts, so nothing persists. The default user, password, and database are all `test`: a
 fixed test credential, not a secret. The default image is pinned by digest
 (`postgres:18.7@sha256:…`); magex warns when `MAGE_X_POSTGRES_IMAGE` has no digest.
 
@@ -660,6 +669,9 @@ export MAGE_X_POSTGRES_EXTENSIONS="pgcrypto,uuid-ossp"   # CREATE EXTENSION IF N
 export MAGE_X_POSTGRES_INIT_SQL="db/schema.sql,db/seed.sql" # Run in order on a new container
 export MAGE_X_POSTGRES_URL_ENV="DATABASE_URL"             # Variable your tests read
 ```
+
+Init SQL files are psql scripts, trusted like the rest of the repository's code: psql
+meta-commands such as `\!` run programs wherever psql runs.
 
 **GitHub Actions:** run PostgreSQL as a service container and let `postgres:setup` wait for it,
 create the extensions, run the init SQL inside it with `docker exec`, and export the URL to

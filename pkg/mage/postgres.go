@@ -105,7 +105,10 @@ var (
 	errPostgresProtectedDB      = errors.New("refusing to drop a database magex depends on")
 	errPostgresSQLReaderNil     = errors.New("SQL reader is nil")
 	errPostgresTestArg          = errors.New("invalid postgres:test argument")
+	errPostgresTestNested       = errors.New("postgres:test must not run inside postgres:test")
 	errPostgresArgRejected      = errors.New("command argument rejected")
+	errPostgresNameConflict     = errors.New("another container took the postgres:up name")
+	errPostgresProbe            = errors.New("no PostgreSQL server answered")
 )
 
 var (
@@ -510,7 +513,7 @@ func (c PostgresConfig) fingerprint() (string, error) {
 		b.WriteByte(0)
 	}
 	for _, rel := range c.InitSQL {
-		sum, err := fileSHA256(filepath.Join(c.RepoRoot, filepath.FromSlash(rel)))
+		sum, err := hashFileInRoot(c.RepoRoot, rel)
 		if err != nil {
 			return "", fmt.Errorf("hash %s: %w", rel, err)
 		}
@@ -519,6 +522,26 @@ func (c PostgresConfig) fingerprint() (string, error) {
 	}
 	sum := sha256.Sum256([]byte(b.String()))
 	return hex.EncodeToString(sum[:])[:postgresFingerprintLength], nil
+}
+
+// hashFileInRoot returns the hex sha256 of the slash-separated path rel under
+// root, read through os.Root like the init SQL itself, so it cannot follow a
+// symlink out of root.
+func hashFileInRoot(root, rel string) (sum string, err error) {
+	f, err := os.OpenInRoot(root, filepath.FromSlash(rel))
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		if closeErr := f.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	hash := sha256.New()
+	if _, err = io.Copy(hash, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
 // quotePostgresIdentifier double-quotes an identifier for SQL, doubling any
@@ -549,20 +572,20 @@ func validateCommandArgs(name string, args []string) error {
 	return nil
 }
 
-// ExecSQL runs the SQL read from r against database db.
+// ExecSQL runs the psql script read from r against database db.
 //
 // This function performs the following steps:
 // - Picks the client like Setup: `docker exec -i <container> psql` when a
-// container is known (cfg.Container, else the running postgres:up
-// container), else psql on PATH against 127.0.0.1:<port>
-// - Runs psql with ON_ERROR_STOP=1, without reading ~/.psqlrc, and with the SQL
-// on stdin; the SQL is never placed in argv
+// container is known (cfg.Container, else the running postgres:up container
+// when it matches cfg), else psql on PATH against 127.0.0.1:<port>
+// - Runs psql with ON_ERROR_STOP=1 and without reading ~/.psqlrc, feeding the
+// script on stdin, which avoids quoting and argv length limits
 //
 // Parameters:
 // - ctx: Cancels psql
 // - cfg: The settings from LoadPostgresConfig
 // - db: The database to run in; empty means cfg.Database
-// - r: The SQL script
+// - r: The script, which must be trusted like the repository's code
 //
 // Returns:
 // - nil when every statement succeeds
@@ -573,6 +596,9 @@ func validateCommandArgs(name string, args []string) error {
 // - Changes the database; psql's output goes to stderr
 //
 // Notes:
+// - The script is a psql script, not just SQL: meta-commands such as \!,
+// \copy ... PROGRAM, and \o |command run programs wherever psql runs (in the
+// container, or on this machine for host psql). Never pass untrusted input.
 // - Statements run in autocommit mode unless the script opens a transaction
 func ExecSQL(ctx context.Context, cfg PostgresConfig, db string, r io.Reader) error {
 	return newPostgresOps().execSQLAuto(ctx, cfg, db, r)
@@ -618,28 +644,31 @@ func DropDatabase(ctx context.Context, cfg PostgresConfig, name string) error {
 // Up starts a disposable PostgreSQL container for this repository and prepares it.
 //
 // This function performs the following steps:
-// - Reuses the container when it already runs with the same settings;
-// otherwise removes a stopped or outdated one and runs
-// `docker run --detach` with the port published on 127.0.0.1 only, the data
-// directory on a tmpfs, and the magex owner label
+// - Reuses the container when it runs, unpaused, with the same settings;
+// otherwise removes a stopped, paused, or outdated one
+// - Pulls the image if needed, then `docker create` and `docker start` it with
+// the port published on 127.0.0.1 only, a tmpfs on /var/lib/postgresql and on
+// every VOLUME the image declares, and the magex owner label
 // - Waits until PostgreSQL accepts connections, creates the extensions, and
 // runs the init SQL files (only for a new container)
 // - Exports the database URL (see Setup)
 //
 // Returns:
 // - An error for invalid settings, missing Docker, a stopped daemon, a busy
-// port, or a failed readiness wait or SQL step; a new container whose setup
-// failed is removed again
+// port, or a failed readiness wait or SQL step; a new container whose start
+// or setup failed is removed again, by id
 //
 // Side Effects:
 // - Starts a Docker container; progress goes to stderr, and locally the only
-// stdout line is `export <URL_ENV>='<url>'`, so `eval "$(magex postgres:up)"` works
+// stdout line is `export <URL_ENV>='<url>'`, so `eval "$(magex postgres:up)"`
+// works in a POSIX shell
 func (Postgres) Up() error {
 	cfg, err := LoadPostgresConfig()
 	if err != nil {
 		return err
 	}
-	return newPostgresOps().up(runtimectx.Context(), cfg, true)
+	_, err = newPostgresOps().up(runtimectx.Context(), cfg, true)
+	return err
 }
 
 // Down removes the container postgres:up started for this repository.
@@ -665,11 +694,13 @@ func (Postgres) Down() error {
 // Setup prepares an already running PostgreSQL server for tests.
 //
 // This function performs the following steps:
-// - Waits until it is ready, using `docker exec <container> pg_isready` when a
-// container is known (MAGE_X_POSTGRES_CONTAINER, else the running postgres:up
-// container), else pg_isready on PATH, else a TCP connect loop
+// - Waits until it is ready, over TCP: `docker exec <container> pg_isready -h
+// 127.0.0.1 -p 5432` and then a probe of 127.0.0.1:<port> when a container is
+// known (MAGE_X_POSTGRES_CONTAINER, else the running postgres:up container
+// when it matches the settings), else pg_isready on PATH, else a PostgreSQL
+// SSLRequest probe of 127.0.0.1:<port>
 // - Creates the extensions and runs the init SQL files with psql, through
-// `docker exec -i <container> psql` or psql on PATH, SQL on stdin
+// `docker exec -i <container> psql` or psql on PATH
 // - Exports the URL under MAGE_X_POSTGRES_URL_ENV with ExportEnv: appended to
 // GITHUB_ENV in GitHub Actions, printed as `export NAME='url'` elsewhere
 //
@@ -679,6 +710,12 @@ func (Postgres) Down() error {
 //
 // Side Effects:
 // - Changes the database; progress goes to stderr
+//
+// Notes:
+// - The init SQL files are psql scripts trusted like the repository's code:
+// psql meta-commands such as \! run programs wherever psql runs
+// - It warns when an env file magex loads at startup also sets the URL
+// variable, because that value replaces the exported one in later magex runs
 func (Postgres) Setup() error {
 	cfg, err := LoadPostgresConfig()
 	if err != nil {
@@ -691,9 +728,12 @@ func (Postgres) Setup() error {
 //
 // This function performs the following steps:
 // - Runs Up (without exporting anything)
-// - Runs the current magex executable with the test target and the database
-// URL in its environment under MAGE_X_POSTGRES_URL_ENV
-// - Runs Down unless keep=true, also when the tests fail or are canceled
+// - Runs magex (the running binary when it is magex, else magex from PATH)
+// with the test target, the database URL under MAGE_X_POSTGRES_URL_ENV, that
+// name added to MAGE_X_ENV_PRESERVE so the child's env files cannot replace
+// it, and MAGE_X_POSTGRES_TEST_RUNNING=true to stop recursion
+// - Removes the container if this run created it, unless keep=true, also when
+// the tests fail or are canceled; a container it reused is left running
 //
 // Parameters:
 // - args: target=<test target> (default "test", e.g. target=test:race),
@@ -701,7 +741,8 @@ func (Postgres) Setup() error {
 // the test target unchanged
 //
 // Returns:
-// - nil when the tests pass; an error when they fail or setup fails
+// - nil when the tests pass; an error (exit status 1) when they fail or
+// setup fails
 //
 // Side Effects:
 // - Starts and removes a Docker container and runs the test suite

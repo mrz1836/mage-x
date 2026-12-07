@@ -512,14 +512,86 @@ func TestRunPostgresCommandReportsCancellation(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 }
 
-func TestDialTCPAndSleepContext(t *testing.T) {
+// pgProbeServer starts a loopback server that reads one SSLRequest per
+// connection and answers with reply; an empty reply closes the connection
+// without answering, like Docker's port proxy with nothing behind it.
+func pgProbeServer(t *testing.T, reply string) (string, <-chan string) {
+	t.Helper()
 	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	address := listener.Addr().String()
-	require.NoError(t, dialTCP(t.Context(), address, time.Second))
-	require.NoError(t, listener.Close())
-	require.Error(t, dialTCP(t.Context(), address, time.Second))
+	t.Cleanup(func() { assert.NoError(t, listener.Close()) })
 
+	received := make(chan string, 8)
+	go func() {
+		for {
+			conn, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			pgProbeServe(conn, reply, received)
+		}
+	}()
+	return listener.Addr().String(), received
+}
+
+// pgProbeServe answers one probe connection. Write and close errors only
+// change what the probe under test sees, which the tests assert on.
+func pgProbeServe(conn net.Conn, reply string, received chan<- string) {
+	defer func() {
+		if closeErr := conn.Close(); closeErr != nil {
+			return
+		}
+	}()
+	request := make([]byte, len(postgresSSLRequest))
+	if _, err := io.ReadFull(conn, request); err != nil {
+		return
+	}
+	received <- string(request)
+	if reply == "" {
+		return
+	}
+	if _, err := io.WriteString(conn, reply); err != nil {
+		return
+	}
+}
+
+func TestProbePostgres(t *testing.T) {
+	for _, reply := range []string{"N", "S"} {
+		t.Run("server answers "+reply, func(t *testing.T) {
+			address, received := pgProbeServer(t, reply)
+
+			require.NoError(t, probePostgres(t.Context(), address, time.Second))
+			assert.Equal(t, "\x00\x00\x00\x08\x04\xd2\x16\x2f", <-received, "sends an SSLRequest")
+		})
+	}
+
+	t.Run("proxy accepts and closes", func(t *testing.T) {
+		address, _ := pgProbeServer(t, "")
+
+		err := probePostgres(t.Context(), address, time.Second)
+		require.ErrorIs(t, err, errPostgresProbe)
+		assert.Contains(t, err.Error(), "no reply to an SSLRequest")
+	})
+
+	t.Run("not postgres", func(t *testing.T) {
+		address, _ := pgProbeServer(t, "HTTP/1.1 400 Bad Request\r\n")
+
+		err := probePostgres(t.Context(), address, time.Second)
+		require.ErrorIs(t, err, errPostgresProbe)
+		assert.Contains(t, err.Error(), "unexpected reply 'H'")
+	})
+
+	t.Run("nothing listening", func(t *testing.T) {
+		listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		address := listener.Addr().String()
+		require.NoError(t, listener.Close())
+
+		require.Error(t, probePostgres(t.Context(), address, time.Second))
+	})
+}
+
+func TestSleepContext(t *testing.T) {
 	require.NoError(t, sleepContext(t.Context(), time.Millisecond))
 	require.NoError(t, sleepContext(t.Context(), 0))
 	ctx, cancel := context.WithCancel(t.Context())

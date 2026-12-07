@@ -25,8 +25,13 @@ import (
 	"github.com/mrz1836/mage-x/pkg/mage"
 )
 
-// envDockerTests opts in to tests that start Docker containers.
-const envDockerTests = "MAGE_X_DOCKER_TESTS"
+const (
+	// envDockerTests opts in to tests that start Docker containers.
+	envDockerTests = "MAGE_X_DOCKER_TESTS"
+
+	// envDockerTestImage optionally replaces the default PostgreSQL image.
+	envDockerTestImage = "MAGE_X_DOCKER_TEST_POSTGRES_IMAGE"
+)
 
 // requireDockerTests skips the test unless Docker tests are enabled and the
 // docker command is available.
@@ -83,7 +88,9 @@ func TestPostgresUpSetupDownWithRealDocker(t *testing.T) {
 	port := strconv.Itoa(freePort(t))
 
 	settings := map[string]string{
-		mage.EnvPostgresImage:         "",
+		// MAGE_X_DOCKER_TEST_POSTGRES_IMAGE runs the test against another image,
+		// e.g. postgres:17, which declares VOLUME /var/lib/postgresql/data.
+		mage.EnvPostgresImage:         os.Getenv(envDockerTestImage),
 		mage.EnvPostgresDB:            "",
 		mage.EnvPostgresUser:          "",
 		mage.EnvPostgresPassword:      "",
@@ -119,9 +126,15 @@ func TestPostgresUpSetupDownWithRealDocker(t *testing.T) {
 
 	require.NoError(t, mage.Postgres{}.Up())
 
-	// Published on loopback only, data on a tmpfs, owned by magex.
+	// Published on loopback only, data on tmpfs mounts with no disk-backed
+	// volume for any VOLUME the image declares, owned by magex.
 	assert.Equal(t, "127.0.0.1:"+port, docker(t, "port", name, "5432/tcp"))
 	assert.Contains(t, docker(t, "container", "inspect", "--format", "{{json .HostConfig.Tmpfs}}", name), `"/var/lib/postgresql"`)
+	volumes := docker(t, "image", "inspect", "--format", "{{range $path, $_ := .Config.Volumes}}{{$path}} {{end}}", cfg.Image)
+	for _, volume := range strings.Fields(volumes) {
+		assert.Contains(t, docker(t, "container", "inspect", "--format", "{{json .HostConfig.Tmpfs}}", name), `"`+volume+`"`)
+	}
+	assert.NotContains(t, docker(t, "container", "inspect", "--format", "{{json .Mounts}}", name), `"Type":"volume"`)
 	assert.Equal(t, "magex", docker(t, "container", "inspect", "--format", `{{index .Config.Labels "magex.owner"}}`, name))
 
 	// The extension exists and works, and the init SQL ran.

@@ -788,8 +788,17 @@ export MAGE_X_POSTGRES_PORT="55432"            # when 5432 is taken by a local s
 > and password URL-escaped. `postgres:up` and `postgres:setup` export it under
 > `MAGE_X_POSTGRES_URL_ENV`: in GitHub Actions they append it to `GITHUB_ENV` for later
 > steps; elsewhere they print `export DATABASE_URL='...'` as the only line on stdout,
-> with all progress on stderr, so `eval "$(magex postgres:up)"` sets it in your shell.
-> `postgres:test` passes it straight to the test run instead.
+> with all progress on stderr, so `eval "$(magex postgres:up)"` sets it in a POSIX shell.
+> Don't add `-v` to that command (it prints a banner on stdout); on Windows, use
+> `postgres:test`. `postgres:test` passes the URL straight to the test run instead.
+>
+> **Env files.** magex loads `.env`, `.env.local`, and `.github/env/*.env` at startup,
+> and their values replace the process environment. When one of them sets
+> `MAGE_X_POSTGRES_URL_ENV` to another value, `postgres:up` and `postgres:setup` warn,
+> because a later `magex test` (locally, or in a later CI step) would see the file's
+> value instead of the exported one. Use `postgres:test`, list the variable in
+> `MAGE_X_ENV_PRESERVE` (below), or remove it from the file. `postgres:test` lists it
+> in `MAGE_X_ENV_PRESERVE` for the test run itself.
 >
 > **Names.** The database and user may contain letters, digits, `_`, and `-` and must
 > start with a letter or `_` (at most 63 characters). Extension names are lowercase
@@ -799,42 +808,84 @@ export MAGE_X_POSTGRES_PORT="55432"            # when 5432 is taken by a local s
 
 > **Local workflow.** Run `magex postgres:test` to start PostgreSQL, run `magex test`
 > with the URL set, and remove the container afterwards, even when the tests fail or
-> are interrupted; the exit status is the tests'. `target=test:race` (any `test` or
-> `test:<name>` target) changes the test target, `keep=true` leaves the container
-> running, and every other argument goes to the test target. For a longer session run
-> `eval "$(magex postgres:up)"`, run your tests, and finish with `magex postgres:down`.
+> are interrupted. It exits with status 1 when the tests or the setup fail.
+> `target=test:race` (any `test` or `test:<name>` target) changes the test target,
+> `keep=true` leaves the container running, and every other argument goes to the test
+> target. `postgres:test` removes only a container it created: when it reuses one, for
+> example from a running `postgres:up` session, it leaves it running. It runs the magex
+> binary itself when that is what is running, else `magex` from `PATH`, and it refuses
+> to run inside another `postgres:test` (`MAGE_X_POSTGRES_TEST_RUNNING`). For a longer
+> session run `eval "$(magex postgres:up)"`, run your tests, and finish with
+> `magex postgres:down`.
 >
 > **The `postgres:up` container** is named `magex-pg-<first 12 hex digits of the
 > sha256 of the repository path>`, where the repository is the directory magex runs
 > in, and is labeled `magex.owner=magex`. It publishes PostgreSQL on `127.0.0.1` only
-> and keeps the data on a tmpfs at `/var/lib/postgresql`, so nothing is written to disk
-> and nothing is reachable from the network. `postgres:up` reuses the container when it
-> is running with the same settings: the image, database, user, password, port,
-> `MAGE_X_POSTGRES_INITDB_ARGS`, extensions, and the contents of the init SQL files.
-> When any of those changed, or the container stopped, it removes the container and
-> starts a fresh one. On reuse it does not run the init SQL again. A new container
-> whose setup fails is removed, so the next `postgres:up` starts clean. `postgres:up`
-> and `postgres:down` refuse to touch a container with that name that magex did not
-> create, and `postgres:down` never removes `MAGE_X_POSTGRES_CONTAINER`.
+> and puts a tmpfs on `/var/lib/postgresql` and on every `VOLUME` the image declares
+> (PostgreSQL 18 declares `/var/lib/postgresql`; 17 and older declare
+> `/var/lib/postgresql/data`), so no disk-backed volume is created, nothing is written
+> to disk, and nothing is reachable from the network. `postgres:up` pulls the image if
+> needed, then runs `docker create` and `docker start`; whatever it cleans up after a
+> failed start or setup, it removes by container id. It reuses the container when it
+> is running, not paused, with the same settings: the image, database, user, password,
+> port, `MAGE_X_POSTGRES_INITDB_ARGS`, extensions, and the contents of the init SQL
+> files. When any of those changed, or the container stopped or is paused, it removes
+> the container and starts a fresh one. On reuse it does not run the init SQL again. A
+> new container whose start or setup fails is removed, so the next `postgres:up` starts
+> clean. When two runs start the same container at once, the second uses the first
+> one's container if the settings match and reports an error otherwise; it never
+> removes it. `postgres:up` and `postgres:down` refuse to touch a container with that
+> name that magex did not create, and `postgres:down` never removes
+> `MAGE_X_POSTGRES_CONTAINER`.
 >
 > **`postgres:setup`** prepares a server that is already running:
 >
-> 1. It waits until PostgreSQL accepts connections, with up to
->    `MAGE_X_POSTGRES_HEALTH_RETRIES` checks: `docker exec <container> pg_isready` when
->    a container is known (`MAGE_X_POSTGRES_CONTAINER`, else a running `postgres:up`
->    container), else `pg_isready` from `PATH`, else a TCP connection to
->    `127.0.0.1:<port>`. On timeout the error shows the last check's output and, for a
+> 1. It waits until PostgreSQL accepts TCP connections, with up to
+>    `MAGE_X_POSTGRES_HEALTH_RETRIES` checks. When a container is known
+>    (`MAGE_X_POSTGRES_CONTAINER`, else a running `postgres:up` container with the
+>    current settings), each check runs `docker exec <container> pg_isready -h
+>    127.0.0.1 -p 5432` and then probes `127.0.0.1:<port>` from this machine, which
+>    catches a missing `ports:` mapping or a Docker daemon on another host. Otherwise it
+>    runs `pg_isready` from `PATH` against `127.0.0.1:<port>`, or, without it, sends a
+>    PostgreSQL SSLRequest to `127.0.0.1:<port>` and waits for the server's one-byte
+>    answer (a bare TCP connect would succeed against Docker's port proxy before
+>    PostgreSQL listens). On timeout the error shows the last check's output and, for a
 >    container, the end of its logs.
 > 2. It creates the extensions and runs the init SQL files with `psql` and
->    `ON_ERROR_STOP=1`, sending the SQL on stdin: `docker exec -i <container> psql` when
->    a container is known, else `psql` from `PATH`. With extensions or init SQL to run
->    and neither available, it fails before waiting and says how to fix it.
+>    `ON_ERROR_STOP=1`: `docker exec -i <container> psql` when a container is known,
+>    else `psql` from `PATH`. With extensions or init SQL to run and neither available,
+>    it fails before waiting and says how to fix it.
 > 3. It exports the URL as described above.
+>
+> **Trust.** Init SQL files, like the scripts the `ExecSQL` helper runs for other
+> checks, are psql scripts, not plain SQL: psql meta-commands such as `\!`,
+> `\copy ... PROGRAM`, and `\o |command` run programs wherever psql runs (inside the
+> container, or on your machine for host psql). Treat them like the repository's code
+> and never point these settings at untrusted files. Feeding the script on stdin only
+> avoids quoting and length limits; it is not a sandbox.
 >
 > In GitHub Actions, set `MAGE_X_POSTGRES_CONTAINER: ${{ job.services.postgres.id }}`
 > on the `magex postgres:setup` step, give the service container the same
 > `POSTGRES_DB`, `POSTGRES_USER`, and `POSTGRES_PASSWORD` as the settings above, and
 > set `MAGE_X_POSTGRES_PORT` to the host port the service publishes.
+
+### Env File Preservation
+```bash
+export MAGE_X_ENV_PRESERVE="DATABASE_URL,MAGE_X_POSTGRES_PORT"   # never replaced by env files (default: none)
+```
+
+> **`MAGE_X_ENV_PRESERVE`** is a comma-separated list of environment variables that
+> the env files magex loads at startup (`.env`, `.env.local`, `.github/env/*.env`, and
+> the other legacy files) must not replace. A listed variable that is already set when
+> magex starts keeps its value; one that is not set is loaded from the files as usual,
+> and every other variable keeps the normal precedence, where the files win. The list
+> is read only from the environment: an env file cannot set or extend it.
+> `postgres:test` adds its URL variable to the list for the tests it runs. To pin a
+> setting for one command:
+>
+> ```bash
+> MAGE_X_ENV_PRESERVE=MAGE_X_POSTGRES_PORT MAGE_X_POSTGRES_PORT=55432 magex postgres:up
+> ```
 
 ### Legacy Environment Variables
 

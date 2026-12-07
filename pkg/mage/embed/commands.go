@@ -561,12 +561,16 @@ func getPostgresCommands() []CommandDef {
 			Method: "up",
 			Desc:   "Start a disposable PostgreSQL container for tests and print its URL",
 			LongDesc: "Start a PostgreSQL container for this repository (named magex-pg-<hash of the\n" +
-				"repository path>), published on 127.0.0.1 only, with its data on a tmpfs.\n\n" +
-				"A running container with the same settings is reused; a stopped or outdated one\n" +
-				"is recreated. postgres:up then waits until PostgreSQL is ready, creates the\n" +
-				"extensions, runs the init SQL files (new containers only), and exports the URL\n" +
-				"like postgres:setup. Progress goes to stderr; locally the only stdout line is\n" +
-				"export DATABASE_URL='...', so eval \"$(magex postgres:up)\" sets it in your shell.\n\n" +
+				"repository path>), published on 127.0.0.1 only, with a tmpfs on\n" +
+				"/var/lib/postgresql and on every VOLUME the image declares, so nothing is\n" +
+				"written to disk.\n\n" +
+				"A running container with the same settings is reused; a stopped, paused, or\n" +
+				"outdated one is recreated. postgres:up then waits until PostgreSQL is ready,\n" +
+				"creates the extensions, runs the init SQL files (new containers only), and\n" +
+				"exports the URL like postgres:setup. Progress goes to stderr; locally the only\n" +
+				"stdout line is export DATABASE_URL='...', so eval \"$(magex postgres:up)\" sets\n" +
+				"it in a POSIX shell (do not add -v, which prints a banner on stdout; on Windows\n" +
+				"use postgres:test).\n\n" +
 				postgresSettingsHelp,
 			Usage:    "magex postgres:up",
 			Examples: []string{"magex postgres:up", "eval \"$(magex postgres:up)\"", "MAGE_X_POSTGRES_PORT=55432 magex postgres:up"},
@@ -583,13 +587,17 @@ func getPostgresCommands() []CommandDef {
 			Desc:   "Wait for PostgreSQL, create extensions, run init SQL, and export its URL",
 			LongDesc: "Prepare an already running PostgreSQL server, such as a GitHub Actions service\n" +
 				"container:\n" +
-				"  1. Wait until it is ready: docker exec <container> pg_isready when a container\n" +
-				"     is known (MAGE_X_POSTGRES_CONTAINER, else a running postgres:up container),\n" +
-				"     else pg_isready on PATH, else a TCP connect loop.\n" +
+				"  1. Wait until it is ready over TCP: docker exec <container> pg_isready, then a\n" +
+				"     probe of 127.0.0.1:<port> from this machine, when a container is known\n" +
+				"     (MAGE_X_POSTGRES_CONTAINER, else a matching postgres:up container); else\n" +
+				"     pg_isready on PATH; else a PostgreSQL SSLRequest probe of 127.0.0.1:<port>.\n" +
 				"  2. Create MAGE_X_POSTGRES_EXTENSIONS and run MAGE_X_POSTGRES_INIT_SQL with psql\n" +
-				"     (docker exec -i <container> psql, else psql on PATH), SQL on stdin.\n" +
+				"     (docker exec -i <container> psql, else psql on PATH). Init SQL files are\n" +
+				"     psql scripts trusted like the repository's code: meta-commands such as \\!\n" +
+				"     run programs wherever psql runs.\n" +
 				"  3. Export the URL under MAGE_X_POSTGRES_URL_ENV: appended to GITHUB_ENV in\n" +
-				"     GitHub Actions, printed as export NAME='url' elsewhere.\n\n" +
+				"     GitHub Actions, printed as export NAME='url' elsewhere. It warns when an\n" +
+				"     env file magex loads at startup sets the same variable.\n\n" +
 				"In a workflow, set MAGE_X_POSTGRES_CONTAINER: ${{ job.services.postgres.id }}.\n\n" +
 				postgresSettingsHelp,
 			Usage:    "magex postgres:setup",
@@ -599,8 +607,11 @@ func getPostgresCommands() []CommandDef {
 			Method: "test",
 			Desc:   "Run tests against a disposable PostgreSQL container, then remove it",
 			LongDesc: "Run postgres:up, then the magex test target with the database URL in its\n" +
-				"environment, then postgres:down, which also runs when the tests fail or are\n" +
-				"interrupted. The exit status is the tests'.\n\n" +
+				"environment (listed in MAGE_X_ENV_PRESERVE, so the repository's env files\n" +
+				"cannot replace it), then remove the container if this run created it, also\n" +
+				"when the tests fail or are interrupted. A container it reused, e.g. from\n" +
+				"postgres:up, is left running. The exit status is 1 when the tests or the\n" +
+				"setup fail.\n\n" +
 				"Parameters:\n" +
 				"  target=<test target>  test (default) or test:<name>, e.g. target=test:race\n" +
 				"  keep=true             leave the container running afterwards\n" +

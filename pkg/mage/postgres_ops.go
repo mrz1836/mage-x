@@ -11,19 +11,24 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/mrz1836/mage-x/pkg/common/env"
 )
 
 const (
 	// postgresContainerPort is the port PostgreSQL listens on inside a container.
 	postgresContainerPort = "5432"
 
-	// postgresDataDir is the image's VOLUME. The 18.x image keeps PGDATA in
-	// /var/lib/postgresql/18/docker and older majors in /var/lib/postgresql/data,
-	// so a tmpfs here holds the data of every major version.
+	// postgresDataDir is the volume root of the postgres images: PostgreSQL 18
+	// declares it as the VOLUME and keeps PGDATA in /var/lib/postgresql/18/docker.
+	// Older majors declare /var/lib/postgresql/data instead, so postgres:up
+	// puts a tmpfs here and on every VOLUME the image declares.
 	postgresDataDir = "/var/lib/postgresql"
 
 	// postgresOwnerLabel marks containers postgres:up created; postgres:down and
@@ -42,29 +47,26 @@ const (
 	// detached from the caller's so it still happens after a cancel.
 	postgresCleanupTimeout = 2 * time.Minute
 
-	// postgresHealthGrace is added to a readiness check's own timeout before the
-	// process is stopped, so pg_isready can report its result first.
-	postgresHealthGrace = 2 * time.Second
-
 	// postgresWaitDelay is how long a canceled command gets to exit after
 	// SIGINT before it is killed, matching pkg/exec.
 	postgresWaitDelay = 5 * time.Second
 
-	// postgresConnectTimeoutSeconds bounds a host psql connection attempt.
-	postgresConnectTimeoutSeconds = "10"
-
-	// postgresLogTailLines is how many container log lines a readiness
-	// failure includes.
-	postgresLogTailLines = "20"
-
 	// postgresLogPrefix starts every progress line.
 	postgresLogPrefix = "postgres: "
+
+	// postgresConflictInspectAttempts and postgresConflictInspectInterval
+	// bound the wait for a container another postgres:up is creating.
+	postgresConflictInspectAttempts = 40
+	postgresConflictInspectInterval = 250 * time.Millisecond
+
+	// envPostgresTestRunning is set in the environment of the tests
+	// postgres:test runs, so a test target that runs postgres:test again fails
+	// instead of recursing.
+	envPostgresTestRunning = "MAGE_X_POSTGRES_TEST_RUNNING"
 )
 
-// Environment variables of PostgreSQL's client tools and the postgres image.
+// Environment variables of the postgres image.
 const (
-	envPGPassword              = "PGPASSWORD"
-	envPGConnectTimeout        = "PGCONNECT_TIMEOUT"
 	envPostgresImageDB         = "POSTGRES_DB"
 	envPostgresImageUser       = "POSTGRES_USER"
 	envPostgresImagePassword   = "POSTGRES_PASSWORD" //nolint:gosec // G101: an environment variable name, not a credential
@@ -93,13 +95,16 @@ type pgCommand struct {
 // commands. newPostgresOps wires the real ones; tests construct it with
 // fakes, so the commands need no package-level state.
 type postgresOps struct {
-	run        func(ctx context.Context, cmd pgCommand) error
-	lookPath   func(file string) (string, error)
-	dial       func(ctx context.Context, address string, timeout time.Duration) error
-	sleep      func(ctx context.Context, d time.Duration) error
-	executable func() (string, error)
-	getenv     func(string) string
-	random     io.Reader
+	run      func(ctx context.Context, cmd pgCommand) error
+	lookPath func(file string) (string, error)
+	probe    func(ctx context.Context, address string, timeout time.Duration) error
+	sleep    func(ctx context.Context, d time.Duration) error
+	magex    func() (string, error)
+	getenv   func(string) string
+	random   io.Reader
+
+	// loadedFrom reports the env file magex loaded a variable from at startup.
+	loadedFrom func(name string) (string, bool)
 
 	// stdout receives only the export line; everything else goes to stderr.
 	stdout io.Writer
@@ -111,11 +116,12 @@ func newPostgresOps() *postgresOps {
 	return &postgresOps{
 		run:        runPostgresCommand,
 		lookPath:   exec.LookPath,
-		dial:       dialTCP,
+		probe:      probePostgres,
 		sleep:      sleepContext,
-		executable: os.Executable,
+		magex:      magexExecutable,
 		getenv:     os.Getenv,
 		random:     rand.Reader,
+		loadedFrom: env.LoadedFrom,
 		stdout:     os.Stdout,
 		stderr:     os.Stderr,
 	}
@@ -124,7 +130,9 @@ func newPostgresOps() *postgresOps {
 // postgresContainerState is what postgres:up needs to know about its container.
 type postgresContainerState struct {
 	exists  bool
+	id      string
 	running bool
+	paused  bool
 	status  string
 	labels  map[string]string
 }
@@ -134,33 +142,46 @@ func (s postgresContainerState) ownedByMagex() bool {
 	return s.labels[postgresOwnerLabel] == postgresOwnerValue
 }
 
-// postgresSQLClient says where psql runs: inside container, or the host's psql.
-type postgresSQLClient struct {
-	container string
-	psql      string
+// usable reports whether the container is a running, unpaused magex
+// container created with fingerprint.
+func (s postgresContainerState) usable(fingerprint string) bool {
+	return s.exists && s.running && !s.paused && s.ownedByMagex() && s.labels[postgresConfigLabel] == fingerprint
 }
 
-// postgresSetupOptions adjust the setup steps.
-type postgresSetupOptions struct {
-	// skipInitSQL skips the init SQL files, which already ran when a reused
-	// container was created.
-	skipInitSQL bool
+// ref returns the container id, or name when the id is unknown.
+func (s postgresContainerState) ref(name string) string {
+	if s.id != "" {
+		return s.id
+	}
+	return name
+}
 
-	// export exports the URL; postgres:test passes it to the tests directly.
-	export bool
+// postgresUpResult says what postgres:up did.
+type postgresUpResult struct {
+	// created is true when this run created the container, false when it
+	// reused one.
+	created bool
+
+	// id is the id of the container this run created.
+	id string
 }
 
 // dockerOptions adjust a docker invocation.
 type dockerOptions struct {
-	env     []string
-	stream  bool
+	env []string
+
+	// stream copies stderr (and, with streamStdout, stdout) to the progress
+	// stream, e.g. for image pulls.
+	stream       bool
+	streamStdout bool
+
 	timeout time.Duration
 }
 
 // up implements postgres:up and the first step of postgres:test.
-func (p *postgresOps) up(ctx context.Context, cfg PostgresConfig, export bool) error {
+func (p *postgresOps) up(ctx context.Context, cfg PostgresConfig, export bool) (postgresUpResult, error) {
 	if err := p.requireDocker(); err != nil {
-		return err
+		return postgresUpResult{}, err
 	}
 	if cfg.Container != "" {
 		p.warn(EnvPostgresContainer + " is set, but postgres:up ignores it and manages its own container")
@@ -171,33 +192,38 @@ func (p *postgresOps) up(ctx context.Context, cfg PostgresConfig, export bool) e
 	}
 	fingerprint, err := cfg.fingerprint()
 	if err != nil {
-		return fmt.Errorf("postgres:up: %w", err)
+		return postgresUpResult{}, fmt.Errorf("postgres:up: %w", err)
 	}
 
 	name := cfg.ContainerName()
 	reuse, err := p.reuseOrRemove(ctx, cfg, name, fingerprint)
 	if err != nil {
-		return err
+		return postgresUpResult{}, err
 	}
 	if reuse {
-		return p.setup(ctx, cfg, name, postgresSetupOptions{skipInitSQL: true, export: export})
+		return postgresUpResult{}, p.setup(ctx, cfg, name, postgresSetupOptions{skipInitSQL: true, export: export})
 	}
 
-	if err = p.startContainer(ctx, cfg, name, fingerprint); err != nil {
-		return err
+	id, err := p.startContainer(ctx, cfg, name, fingerprint)
+	if errors.Is(err, errPostgresNameConflict) {
+		return postgresUpResult{}, p.joinConcurrentContainer(ctx, cfg, name, fingerprint, export)
 	}
+	if err != nil {
+		return postgresUpResult{}, err
+	}
+	result := postgresUpResult{created: true, id: id}
 	if err = p.setup(ctx, cfg, name, postgresSetupOptions{export: export}); err != nil {
 		// Leave no half-initialized container behind: a later postgres:up would
 		// reuse it and skip the init SQL that failed here.
 		p.logf("Removing container %s because setup failed", name)
-		return errors.Join(err, p.removeContainerDetached(ctx, name))
+		return result, errors.Join(err, p.removeContainerDetached(ctx, id))
 	}
-	return nil
+	return result, nil
 }
 
 // reuseOrRemove inspects the container. It reports true when a running
-// container with the same settings can be reused, and removes a stopped or
-// outdated one. It refuses to touch a container magex did not create.
+// container with the same settings can be reused, and removes a stopped,
+// paused, or outdated one. It refuses to touch a container magex did not create.
 func (p *postgresOps) reuseOrRemove(ctx context.Context, cfg PostgresConfig, name, fingerprint string) (bool, error) {
 	state, err := p.inspectContainer(ctx, name)
 	if err != nil || !state.exists {
@@ -206,59 +232,138 @@ func (p *postgresOps) reuseOrRemove(ctx context.Context, cfg PostgresConfig, nam
 	if !state.ownedByMagex() {
 		return false, fmt.Errorf("%w: %s; remove it with `docker rm -f %s` if it is not needed", errPostgresForeignContainer, name, name)
 	}
-	if state.running && state.labels[postgresConfigLabel] == fingerprint {
+	if state.usable(fingerprint) {
 		p.logf("Reusing running container %s on %s", name, cfg.Address())
 		return true, nil
 	}
 
-	reason := "its settings changed"
-	if !state.running {
+	var reason string
+	switch {
+	case state.paused:
+		reason = "it is paused"
+	case !state.running:
 		reason = "it is not running (" + state.status + ")"
+	default:
+		reason = "its settings changed"
 	}
 	p.logf("Recreating container %s because %s", name, reason)
-	return false, p.removeContainer(ctx, name)
+	return false, p.removeContainer(ctx, state.ref(name))
 }
 
-// startContainer runs the postgres:up container.
-func (p *postgresOps) startContainer(ctx context.Context, cfg PostgresConfig, name, fingerprint string) error {
-	p.logf("Starting container %s from %s on %s", name, cfg.Image, cfg.Address())
-	_, stderr, err := p.docker(ctx, dockerOptions{env: postgresContainerEnv(cfg), stream: true}, postgresRunArgs(cfg, name, fingerprint)...)
-	if err == nil {
-		return nil
+// joinConcurrentContainer handles a name conflict on docker create: another
+// postgres:up created the container after this one looked. A container with
+// the same settings is used as it is (its creator runs the init SQL); anything
+// else is reported, never removed.
+func (p *postgresOps) joinConcurrentContainer(ctx context.Context, cfg PostgresConfig, name, fingerprint string, export bool) error {
+	// Docker reserves the name before the other run's container can be
+	// inspected, so give it a moment to appear.
+	var state postgresContainerState
+	for attempt := 1; ; attempt++ {
+		var err error
+		if state, err = p.inspectContainer(ctx, name); err != nil {
+			return err
+		}
+		if state.exists || attempt == postgresConflictInspectAttempts {
+			break
+		}
+		if err = p.sleep(ctx, postgresConflictInspectInterval); err != nil {
+			return fmt.Errorf("wait for container %s: %w", name, err)
+		}
+	}
+	if !state.exists || !state.ownedByMagex() || state.labels[postgresConfigLabel] != fingerprint {
+		return fmt.Errorf("%w: %s appeared while postgres:up was starting it, with other settings or not created by magex; run magex postgres:down and try again",
+			errPostgresNameConflict, name)
+	}
+	p.logf("Another magex run just created container %s; using it", name)
+	return p.setup(ctx, cfg, name, postgresSetupOptions{skipInitSQL: true, export: export})
+}
+
+// startContainer pulls the image if needed, creates the container, and starts
+// it, returning its id. A container whose start fails is removed by id.
+func (p *postgresOps) startContainer(ctx context.Context, cfg PostgresConfig, name, fingerprint string) (string, error) {
+	tmpfs, err := p.tmpfsPaths(ctx, cfg.Image)
+	if err != nil {
+		return "", err
 	}
 
-	runErr := dockerError("run", err, stderr)
-	if errors.Is(runErr, errPostgresDockerDaemon) {
-		return runErr
+	p.logf("Starting container %s from %s on %s", name, cfg.Image, cfg.Address())
+	stdout, stderr, err := p.docker(ctx, dockerOptions{env: postgresContainerEnv(cfg), stream: true},
+		postgresCreateArgs(cfg, name, fingerprint, tmpfs)...)
+	if err != nil {
+		if isNameConflict(stderr) {
+			return "", fmt.Errorf("%w: %s", errPostgresNameConflict, name)
+		}
+		return "", dockerError("create", err, stderr)
 	}
+	id := lastLine(stdout)
+	if !dockerContainerPattern.MatchString(id) {
+		return "", fmt.Errorf("%w: docker create printed %q instead of a container id", errPostgresInspect, id)
+	}
+
+	_, stderr, err = p.docker(ctx, dockerOptions{timeout: postgresDockerQuickTimeout}, "start", id)
+	if err == nil {
+		return id, nil
+	}
+	startErr := dockerError("start", err, stderr)
 	if isPortInUse(stderr) {
-		runErr = fmt.Errorf("%w: %s is taken, probably by another PostgreSQL server or container; stop it or set %s to a free port",
+		startErr = fmt.Errorf("%w: %s is taken, probably by another PostgreSQL server or container; stop it or set %s to a free port",
 			errPostgresPortInUse, cfg.Address(), EnvPostgresPort)
 	}
-	// docker run creates the container before starting it, so a failed start
-	// (a busy port, for example) leaves a stopped container behind.
-	return errors.Join(runErr, p.removeContainerDetached(ctx, name))
+	return "", errors.Join(startErr, p.removeContainerDetached(ctx, id))
 }
 
-// postgresRunArgs returns the docker run arguments for the postgres:up container.
-func postgresRunArgs(cfg PostgresConfig, name, fingerprint string) []string {
+// tmpfsPaths returns the paths to mount a tmpfs on: postgresDataDir and every
+// VOLUME the image declares, which would otherwise get a disk-backed
+// anonymous volume. It pulls the image when it is not present yet.
+func (p *postgresOps) tmpfsPaths(ctx context.Context, image string) ([]string, error) {
+	inspectArgs := []string{"image", "inspect", "--format", "{{json .Config.Volumes}}", image}
+	stdout, stderr, err := p.docker(ctx, dockerOptions{timeout: postgresDockerQuickTimeout}, inspectArgs...)
+	if err != nil && isNoSuchImage(stderr) {
+		p.logf("Pulling %s", image)
+		if _, pullStderr, pullErr := p.docker(ctx, dockerOptions{stream: true, streamStdout: true}, "pull", image); pullErr != nil {
+			return nil, dockerError("pull "+image, pullErr, pullStderr)
+		}
+		stdout, stderr, err = p.docker(ctx, dockerOptions{timeout: postgresDockerQuickTimeout}, inspectArgs...)
+	}
+	if err != nil {
+		return nil, dockerError("image inspect "+image, err, stderr)
+	}
+
+	var volumes map[string]json.RawMessage
+	if err = json.Unmarshal([]byte(strings.TrimSpace(stdout)), &volumes); err != nil {
+		return nil, fmt.Errorf("%w: volumes of %s: %w", errPostgresInspect, image, err)
+	}
+	paths := []string{postgresDataDir}
+	for volume := range volumes {
+		// The path becomes a --tmpfs argument, where ":" would start mount options.
+		if !path.IsAbs(volume) || path.Clean(volume) != volume || strings.ContainsAny(volume, ":,") {
+			return nil, fmt.Errorf("%w: %s declares the volume %q, which cannot hold a tmpfs", errPostgresInspect, image, volume)
+		}
+		paths = append(paths, volume)
+	}
+	slices.Sort(paths)
+	return slices.Compact(paths), nil
+}
+
+// postgresCreateArgs returns the docker create arguments for the postgres:up container.
+func postgresCreateArgs(cfg PostgresConfig, name, fingerprint string, tmpfs []string) []string {
 	args := []string{
-		"run", "--detach",
+		"create",
 		"--name", name,
 		"--label", postgresOwnerLabel + "=" + postgresOwnerValue,
 		"--label", postgresConfigLabel + "=" + fingerprint,
 		// Loopback only: the database has a fixed password and must never be
 		// reachable from the network.
 		"--publish", net.JoinHostPort(PostgresHost, strconv.Itoa(cfg.Port)) + ":" + postgresContainerPort,
-		// The data is disposable; keeping it in memory makes tests faster and
-		// leaves nothing on disk.
-		"--tmpfs", postgresDataDir,
-		// A name-only --env makes docker copy the value from its own
-		// environment, so the password never appears in argv.
-		"--env", envPostgresImageDB,
-		"--env", envPostgresImageUser,
-		"--env", envPostgresImagePassword,
 	}
+	// The data is disposable; keeping it in memory makes tests faster and
+	// leaves nothing on disk.
+	for _, dir := range tmpfs {
+		args = append(args, "--tmpfs", dir)
+	}
+	// A name-only --env makes docker copy the value from its own environment,
+	// so the password never appears in argv.
+	args = append(args, "--env", envPostgresImageDB, "--env", envPostgresImageUser, "--env", envPostgresImagePassword)
 	if cfg.InitDBArgs != "" {
 		args = append(args, "--env", envPostgresImageInitDBArgs)
 	}
@@ -266,17 +371,17 @@ func postgresRunArgs(cfg PostgresConfig, name, fingerprint string) []string {
 }
 
 // postgresContainerEnv returns the docker CLI environment the name-only
-// --env flags of postgresRunArgs read.
+// --env flags of postgresCreateArgs read.
 func postgresContainerEnv(cfg PostgresConfig) []string {
-	env := []string{
+	vars := []string{
 		envPostgresImageDB + "=" + cfg.Database,
 		envPostgresImageUser + "=" + cfg.User,
 		envPostgresImagePassword + "=" + cfg.Password,
 	}
 	if cfg.InitDBArgs != "" {
-		env = append(env, envPostgresImageInitDBArgs+"="+cfg.InitDBArgs)
+		vars = append(vars, envPostgresImageInitDBArgs+"="+cfg.InitDBArgs)
 	}
-	return env
+	return vars
 }
 
 // down implements postgres:down.
@@ -297,360 +402,58 @@ func (p *postgresOps) down(ctx context.Context, cfg PostgresConfig) error {
 		return fmt.Errorf("%w: %s; remove it with `docker rm -f %s` if it is not needed", errPostgresForeignContainer, name, name)
 	}
 	p.logf("Removing container %s", name)
-	return p.removeContainer(ctx, name)
-}
-
-// setupStandalone implements postgres:setup.
-func (p *postgresOps) setupStandalone(ctx context.Context, cfg PostgresConfig) error {
-	container, err := p.resolveContainer(ctx, cfg)
-	if err != nil {
-		return err
-	}
-	return p.setup(ctx, cfg, container, postgresSetupOptions{export: true})
-}
-
-// setup waits for the server, creates the extensions, runs the init SQL, and
-// exports the URL. container may be empty when none is known.
-func (p *postgresOps) setup(ctx context.Context, cfg PostgresConfig, container string, opts postgresSetupOptions) error {
-	initSQL := cfg.InitSQL
-	if opts.skipInitSQL {
-		initSQL = nil
-	}
-
-	// Check for a SQL client before waiting, so a missing one fails fast.
-	client, hasClient := p.sqlClient(container)
-	if (len(cfg.Extensions) > 0 || len(initSQL) > 0) && !hasClient {
-		return fmt.Errorf("%w: %s and %s need psql; set %s to the PostgreSQL container so magex can run psql in it with docker exec, or install the PostgreSQL client so psql is on PATH",
-			errPostgresNoSQLClient, EnvPostgresExtensions, EnvPostgresInitSQL, EnvPostgresContainer)
-	}
-
-	if err := p.waitReady(ctx, cfg, container); err != nil {
-		return err
-	}
-
-	if len(cfg.Extensions) > 0 {
-		p.logf("Creating extensions: %s", strings.Join(cfg.Extensions, ", "))
-		if err := p.execSQL(ctx, cfg, client, cfg.Database, strings.NewReader(createExtensionsSQL(cfg.Extensions))); err != nil {
-			return fmt.Errorf("create extensions: %w", err)
-		}
-	}
-	for _, rel := range initSQL {
-		if err := p.runInitSQL(ctx, cfg, client, rel); err != nil {
-			return err
-		}
-	}
-	if opts.skipInitSQL && len(cfg.InitSQL) > 0 {
-		p.logf("Skipping %s: it ran when the container was created", EnvPostgresInitSQL)
-	}
-
-	if !opts.export {
-		return nil
-	}
-	return p.exportURL(cfg)
-}
-
-// createExtensionsSQL returns one CREATE EXTENSION IF NOT EXISTS statement per
-// extension, with each name double-quoted. It first hides the "already
-// exists, skipping" notices of a reused database.
-func createExtensionsSQL(extensions []string) string {
-	var b strings.Builder
-	b.WriteString("SET client_min_messages = warning;\n")
-	for _, name := range extensions {
-		b.WriteString("CREATE EXTENSION IF NOT EXISTS " + quotePostgresIdentifier(name) + ";\n")
-	}
-	return b.String()
-}
-
-// runInitSQL streams one init SQL file to psql.
-func (p *postgresOps) runInitSQL(ctx context.Context, cfg PostgresConfig, client postgresSQLClient, rel string) (err error) {
-	p.logf("Running %s", rel)
-	// OpenInRoot keeps the read inside the repository, symlinks included.
-	f, err := os.OpenInRoot(cfg.RepoRoot, filepath.FromSlash(rel))
-	if err != nil {
-		return fmt.Errorf("init SQL %s: %w", rel, err)
-	}
-	defer func() {
-		if closeErr := f.Close(); closeErr != nil && err == nil {
-			err = fmt.Errorf("init SQL %s: close: %w", rel, closeErr)
-		}
-	}()
-
-	if err = p.execSQL(ctx, cfg, client, cfg.Database, f); err != nil {
-		return fmt.Errorf("init SQL %s: %w", rel, err)
-	}
-	return nil
-}
-
-// execSQLAuto implements ExecSQL: it validates the input and picks the client.
-func (p *postgresOps) execSQLAuto(ctx context.Context, cfg PostgresConfig, db string, r io.Reader) error {
-	if r == nil {
-		return errPostgresSQLReaderNil
-	}
-	if db == "" {
-		db = cfg.Database
-	}
-	if err := validatePostgresName(db); err != nil {
-		return fmt.Errorf("exec SQL: %w", err)
-	}
-
-	container, err := p.resolveContainer(ctx, cfg)
-	if err != nil {
-		return err
-	}
-	client, ok := p.sqlClient(container)
-	if !ok {
-		return fmt.Errorf("%w: set %s to the PostgreSQL container so magex can run psql in it with docker exec, start one with magex postgres:up, or install the PostgreSQL client so psql is on PATH",
-			errPostgresNoSQLClient, EnvPostgresContainer)
-	}
-	return p.execSQL(ctx, cfg, client, db, r)
-}
-
-// createDatabase implements CreateDatabase.
-func (p *postgresOps) createDatabase(ctx context.Context, cfg PostgresConfig, name string) error {
-	if err := validatePostgresIdentifier(name); err != nil {
-		return fmt.Errorf("create database: %w", err)
-	}
-	sql := "CREATE DATABASE " + quotePostgresIdentifier(name) + ";\n"
-	if err := p.execSQLAuto(ctx, cfg, cfg.Database, strings.NewReader(sql)); err != nil {
-		return fmt.Errorf("create database %s: %w", name, err)
-	}
-	return nil
-}
-
-// dropDatabase implements DropDatabase.
-func (p *postgresOps) dropDatabase(ctx context.Context, cfg PostgresConfig, name string) error {
-	if err := validatePostgresIdentifier(name); err != nil {
-		return fmt.Errorf("drop database: %w", err)
-	}
-	switch name {
-	case cfg.Database, "postgres", "template0", "template1":
-		return fmt.Errorf("drop database: %w: %s", errPostgresProtectedDB, name)
-	}
-	sql := "DROP DATABASE IF EXISTS " + quotePostgresIdentifier(name) + " WITH (FORCE);\n"
-	if err := p.execSQLAuto(ctx, cfg, cfg.Database, strings.NewReader(sql)); err != nil {
-		return fmt.Errorf("drop database %s: %w", name, err)
-	}
-	return nil
-}
-
-// execSQL runs the SQL in r with psql against db: ON_ERROR_STOP=1, no
-// ~/.psqlrc, SQL on stdin. psql's output goes to the progress stream.
-func (p *postgresOps) execSQL(ctx context.Context, cfg PostgresConfig, client postgresSQLClient, db string, r io.Reader) error {
-	var errOut bytes.Buffer
-	cmd := pgCommand{stdin: r, stdout: p.stderr, stderr: io.MultiWriter(p.stderr, &errOut)}
-	psqlArgs := []string{"-X", "--quiet", "-v", "ON_ERROR_STOP=1"}
-
-	if client.container != "" {
-		cmd.name = CmdDocker
-		cmd.args = append([]string{"exec", "--interactive", "--env", envPGPassword, client.container, CmdPsql}, psqlArgs...)
-		cmd.args = append(cmd.args, "-U", cfg.User, "-d", db)
-		cmd.env = []string{envPGPassword + "=" + cfg.Password}
-	} else {
-		// The password goes through PGPASSWORD rather than the URL, so it
-		// stays out of argv.
-		cmd.name = client.psql
-		cmd.args = append(psqlArgs, "-d", cfg.connectionURL(db, false))
-		cmd.env = []string{envPGPassword + "=" + cfg.Password, envPGConnectTimeout + "=" + postgresConnectTimeoutSeconds}
-	}
-
-	if err := p.run(ctx, cmd); err != nil {
-		if line := psqlErrorLine(errOut.String()); line != "" {
-			return fmt.Errorf("psql: %w: %s", err, line)
-		}
-		return fmt.Errorf("psql: %w", err)
-	}
-	return nil
-}
-
-// psqlErrorLine picks the most useful line of psql's stderr for an error
-// message: the last ERROR or FATAL line, else the last line.
-func psqlErrorLine(stderr string) string {
-	lines := strings.Split(strings.TrimSpace(stderr), "\n")
-	for i := len(lines) - 1; i >= 0; i-- {
-		line := strings.TrimSpace(lines[i])
-		if strings.Contains(line, "ERROR:") || strings.Contains(line, "FATAL:") {
-			return line
-		}
-	}
-	return strings.TrimSpace(lines[len(lines)-1])
-}
-
-// sqlClient picks where psql runs: in container when one is known, else the
-// host's psql. It reports false when neither is available.
-func (p *postgresOps) sqlClient(container string) (postgresSQLClient, bool) {
-	if container != "" {
-		return postgresSQLClient{container: container}, true
-	}
-	if path, err := p.lookPath(CmdPsql); err == nil {
-		return postgresSQLClient{psql: path}, true
-	}
-	return postgresSQLClient{}, false
-}
-
-// resolveContainer returns the container to docker exec into:
-// MAGE_X_POSTGRES_CONTAINER, else the running postgres:up container, else "".
-func (p *postgresOps) resolveContainer(ctx context.Context, cfg PostgresConfig) (string, error) {
-	if cfg.Container != "" {
-		if err := p.requireDocker(); err != nil {
-			return "", fmt.Errorf("%s=%s: %w", EnvPostgresContainer, cfg.Container, err)
-		}
-		return cfg.Container, nil
-	}
-	if !p.hasCommand(CmdDocker) {
-		return "", nil
-	}
-
-	name := cfg.ContainerName()
-	state, err := p.inspectContainer(ctx, name)
-	switch {
-	case err != nil:
-		// Docker is installed but unusable, e.g. the daemon is stopped: the
-		// server may still be reachable with the host's client tools.
-		p.logf("Not using docker (%v); trying the PostgreSQL client on PATH", err)
-	case state.exists && state.running && state.ownedByMagex():
-		return name, nil
-	}
-	return "", nil
-}
-
-// waitReady checks readiness up to cfg.HealthRetries times, cfg.HealthInterval
-// apart. The error names the last check's output and, for a container, the
-// tail of its logs.
-func (p *postgresOps) waitReady(ctx context.Context, cfg PostgresConfig, container string) error {
-	check, method := p.readinessCheck(cfg, container)
-	p.logf("Waiting for PostgreSQL on %s (%s; up to %d checks, %s apart)", cfg.Address(), method, cfg.HealthRetries, cfg.HealthInterval)
-
-	var last string
-	for attempt := 1; attempt <= cfg.HealthRetries; attempt++ {
-		output, err := check(ctx)
-		if err == nil {
-			p.logf("PostgreSQL is ready")
-			return nil
-		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return fmt.Errorf("wait for PostgreSQL: %w", ctxErr)
-		}
-		last = output
-		if last == "" {
-			last = err.Error()
-		}
-		if attempt < cfg.HealthRetries {
-			if sleepErr := p.sleep(ctx, cfg.HealthInterval); sleepErr != nil {
-				return fmt.Errorf("wait for PostgreSQL: %w", sleepErr)
-			}
-		}
-	}
-
-	notReady := fmt.Errorf("%w: %s after %d checks %s apart; last %s output: %s; if the server needs longer to start, raise %s or %s",
-		errPostgresNotReady, cfg.Address(), cfg.HealthRetries, cfg.HealthInterval, method, last,
-		EnvPostgresHealthRetries, EnvPostgresHealthInterval)
-	if container != "" {
-		if logs := p.containerLogs(ctx, container); logs != "" {
-			return fmt.Errorf("%w\nlast lines of `docker logs %s`:\n%s", notReady, container, logs)
-		}
-	}
-	return notReady
-}
-
-// readinessCheck returns the readiness check to use and a description of it.
-func (p *postgresOps) readinessCheck(cfg PostgresConfig, container string) (func(context.Context) (string, error), string) {
-	timeout := cfg.HealthTimeout + postgresHealthGrace
-	pgArgs := []string{"-h", PostgresHost, "-U", cfg.User, "-d", cfg.Database, "-t", healthTimeoutSeconds(cfg.HealthTimeout)}
-
-	if container != "" {
-		// Check over TCP inside the container: while the image's entrypoint
-		// initializes the database it runs a temporary socket-only server,
-		// which a socket check would report as ready too early.
-		args := append([]string{"exec", container, CmdPgIsReady, "-p", postgresContainerPort}, pgArgs...)
-		return p.commandCheck(CmdDocker, args, timeout), "docker exec " + container + " pg_isready"
-	}
-	if path, err := p.lookPath(CmdPgIsReady); err == nil {
-		args := append([]string{"-p", strconv.Itoa(cfg.Port)}, pgArgs...)
-		return p.commandCheck(path, args, timeout), "pg_isready"
-	}
-	return func(ctx context.Context) (string, error) {
-		return "", p.dial(ctx, cfg.Address(), cfg.HealthTimeout)
-	}, "TCP connect"
-}
-
-// commandCheck returns a readiness check that runs name with args and
-// returns its combined output.
-func (p *postgresOps) commandCheck(name string, args []string, timeout time.Duration) func(context.Context) (string, error) {
-	return func(ctx context.Context) (string, error) {
-		var out bytes.Buffer
-		err := p.run(ctx, pgCommand{name: name, args: args, stdout: &out, stderr: &out, timeout: timeout})
-		return strings.TrimSpace(out.String()), err
-	}
-}
-
-// healthTimeoutSeconds converts a check timeout to pg_isready's whole seconds,
-// rounding up, at least 1.
-func healthTimeoutSeconds(d time.Duration) string {
-	return strconv.Itoa(max(1, int((d+time.Second-1)/time.Second)))
-}
-
-// containerLogs returns the last lines of the container's logs, or "" when
-// they cannot be read.
-func (p *postgresOps) containerLogs(ctx context.Context, container string) string {
-	logCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postgresDockerQuickTimeout)
-	defer cancel()
-	var out bytes.Buffer
-	cmd := pgCommand{name: CmdDocker, args: []string{"logs", "--tail", postgresLogTailLines, container}, stdout: &out, stderr: &out}
-	if err := p.run(logCtx, cmd); err != nil {
-		return ""
-	}
-	return strings.TrimSpace(out.String())
-}
-
-// exportURL exports the database URL with ExportEnv: to GITHUB_ENV in GitHub
-// Actions, else as an export line on stdout.
-func (p *postgresOps) exportURL(cfg PostgresConfig) error {
-	out := actionsOutput{out: p.stdout, getenv: p.getenv, random: p.random}
-	if err := out.exportEnv(cfg.URLEnv, cfg.URL()); err != nil {
-		return fmt.Errorf("export %s: %w", cfg.URLEnv, err)
-	}
-	if p.getenv(envGitHubEnv) != "" {
-		p.logf("Exported %s for later steps through GITHUB_ENV", cfg.URLEnv)
-	} else {
-		p.logf("Printed `export %s=...` on stdout; eval this command's output to set it in your shell", cfg.URLEnv)
-	}
-	return nil
+	return p.removeContainer(ctx, state.ref(name))
 }
 
 // test implements postgres:test.
 func (p *postgresOps) test(ctx context.Context, cfg PostgresConfig, opts postgresTestOptions) (err error) {
+	if p.getenv(envPostgresTestRunning) == trueValue {
+		return fmt.Errorf("%w: %s is set, so this already runs inside postgres:test", errPostgresTestNested, envPostgresTestRunning)
+	}
 	if err = p.requireDocker(); err != nil {
 		return err
 	}
-	exe, err := p.executable()
+	exe, err := p.magex()
 	if err != nil {
-		return fmt.Errorf("postgres:test: locate the magex executable: %w", err)
+		return fmt.Errorf("postgres:test: %w", err)
 	}
 
-	// Registered before up, so a container that up leaves behind is removed
-	// too, whether the tests pass, fail, or are canceled.
-	defer func() {
-		if opts.keep {
-			p.logf("Leaving container %s running (keep=true); remove it with magex postgres:down", cfg.ContainerName())
-			return
-		}
-		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postgresCleanupTimeout)
-		defer cancel()
-		if downErr := p.down(cleanupCtx, cfg); downErr != nil {
-			err = errors.Join(err, fmt.Errorf("postgres:test cleanup: %w", downErr))
-		}
-	}()
-
-	if err = p.up(ctx, cfg, false); err != nil {
+	started, err := p.up(ctx, cfg, false)
+	if err != nil {
+		// up removes a container it created when its setup fails.
 		return err
 	}
+
+	// Remove only a container this run created, on a context the caller's
+	// cancel does not reach, whether the tests pass, fail, or are interrupted.
+	// A reused container belongs to someone else, e.g. a postgres:up session.
+	name := cfg.ContainerName()
+	defer func() {
+		switch {
+		case !started.created:
+			p.logf("Leaving container %s running: postgres:test reused it instead of starting it", name)
+		case opts.keep:
+			p.logf("Leaving container %s running (keep=true); remove it with magex postgres:down", name)
+		default:
+			p.logf("Removing container %s", name)
+			if rmErr := p.removeContainerDetached(ctx, started.id); rmErr != nil {
+				err = errors.Join(err, fmt.Errorf("postgres:test cleanup: %w", rmErr))
+			}
+		}
+	}()
 
 	argv := append([]string{opts.target}, opts.args...)
 	p.logf("Running magex %s with %s set", strings.Join(argv, " "), cfg.URLEnv)
 	err = p.run(ctx, pgCommand{
-		name:   exe,
-		args:   argv,
-		env:    []string{cfg.URLEnv + "=" + cfg.URL()},
+		name: exe,
+		args: argv,
+		env: []string{
+			cfg.URLEnv + "=" + cfg.URL(),
+			// The child magex loads the repository's env files at startup; keep
+			// them from replacing the container URL with, e.g., a .env value.
+			env.EnvPreserve + "=" + appendToNameList(p.getenv(env.EnvPreserve), cfg.URLEnv),
+			envPostgresTestRunning + "=" + trueValue,
+		},
 		stdout: p.stdout,
 		stderr: p.stderr,
 	})
@@ -658,6 +461,15 @@ func (p *postgresOps) test(ctx context.Context, cfg PostgresConfig, opts postgre
 		return fmt.Errorf("postgres:test: magex %s failed: %w", opts.target, err)
 	}
 	return nil
+}
+
+// appendToNameList adds name to a comma-separated list unless it is listed.
+func appendToNameList(list, name string) string {
+	names := splitCommaList(list)
+	if !slices.Contains(names, name) {
+		names = append(names, name)
+	}
+	return strings.Join(names, ",")
 }
 
 // inspectContainer reports the container's state; a missing container is not
@@ -672,9 +484,11 @@ func (p *postgresOps) inspectContainer(ctx context.Context, name string) (postgr
 	}
 
 	var parsed []struct {
+		ID    string `json:"Id"`
 		State struct {
 			Status  string `json:"Status"`
 			Running bool   `json:"Running"`
+			Paused  bool   `json:"Paused"`
 		} `json:"State"`
 		Config struct {
 			Labels map[string]string `json:"Labels"`
@@ -688,38 +502,43 @@ func (p *postgresOps) inspectContainer(ctx context.Context, name string) (postgr
 	}
 	return postgresContainerState{
 		exists:  true,
+		id:      parsed[0].ID,
 		running: parsed[0].State.Running,
+		paused:  parsed[0].State.Paused,
 		status:  parsed[0].State.Status,
 		labels:  parsed[0].Config.Labels,
 	}, nil
 }
 
-// removeContainer force-removes the container; a missing one is not an error.
-func (p *postgresOps) removeContainer(ctx context.Context, name string) error {
-	_, stderr, err := p.docker(ctx, dockerOptions{timeout: postgresDockerQuickTimeout}, "rm", "--force", "--volumes", name)
+// removeContainer force-removes the container ref (an id or a name); a missing
+// one is not an error.
+func (p *postgresOps) removeContainer(ctx context.Context, ref string) error {
+	_, stderr, err := p.docker(ctx, dockerOptions{timeout: postgresDockerQuickTimeout}, "rm", "--force", "--volumes", ref)
 	if err != nil && !isNoSuchContainer(stderr) {
-		return dockerError("rm "+name, err, stderr)
+		return dockerError("rm "+ref, err, stderr)
 	}
 	return nil
 }
 
 // removeContainerDetached removes the container on a context detached from
 // ctx, so cleanup still runs after a cancel.
-func (p *postgresOps) removeContainerDetached(ctx context.Context, name string) error {
+func (p *postgresOps) removeContainerDetached(ctx context.Context, ref string) error {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postgresCleanupTimeout)
 	defer cancel()
-	return p.removeContainer(cleanupCtx, name)
+	return p.removeContainer(cleanupCtx, ref)
 }
 
-// docker runs docker with args and returns its stdout and stderr. With
-// opts.stream, stderr is also copied to the progress stream (image pulls).
+// docker runs docker with args and returns its stdout and stderr.
 func (p *postgresOps) docker(ctx context.Context, opts dockerOptions, args ...string) (stdout, stderr string, err error) {
 	var outBuf, errBuf bytes.Buffer
-	var errOut io.Writer = &errBuf
+	var out, errOut io.Writer = &outBuf, &errBuf
 	if opts.stream {
 		errOut = io.MultiWriter(p.stderr, &errBuf)
 	}
-	err = p.run(ctx, pgCommand{name: CmdDocker, args: args, env: opts.env, stdout: &outBuf, stderr: errOut, timeout: opts.timeout})
+	if opts.streamStdout {
+		out = io.MultiWriter(p.stderr, &outBuf)
+	}
+	err = p.run(ctx, pgCommand{name: CmdDocker, args: args, env: opts.env, stdout: out, stderr: errOut, timeout: opts.timeout})
 	return outBuf.String(), errBuf.String(), err
 }
 
@@ -779,6 +598,16 @@ func isNoSuchContainer(stderr string) bool {
 	return containsAnyFold(stderr, "no such container", "no such object")
 }
 
+// isNoSuchImage reports whether docker's stderr says the image is not present.
+func isNoSuchImage(stderr string) bool {
+	return containsAnyFold(stderr, "no such image")
+}
+
+// isNameConflict reports whether docker's stderr says the container name is taken.
+func isNameConflict(stderr string) bool {
+	return containsAnyFold(stderr, "is already in use by container", "conflict. the container name")
+}
+
 // isPortInUse reports whether docker's stderr says the host port is taken.
 func isPortInUse(stderr string) bool {
 	return containsAnyFold(stderr, "port is already allocated", "address already in use")
@@ -794,6 +623,12 @@ func containsAnyFold(s string, needles ...string) bool {
 		}
 	}
 	return false
+}
+
+// lastLine returns the last non-empty line of s, trimmed.
+func lastLine(s string) string {
+	lines := strings.Split(strings.TrimSpace(s), "\n")
+	return strings.TrimSpace(lines[len(lines)-1])
 }
 
 // runPostgresCommand runs cmd directly, without a shell.
@@ -844,16 +679,6 @@ func runPostgresCommand(ctx context.Context, cmd pgCommand) error {
 		return fmt.Errorf("%w (%w)", ctxErr, err)
 	}
 	return err
-}
-
-// dialTCP reports whether a TCP connection to address succeeds within timeout.
-func dialTCP(ctx context.Context, address string, timeout time.Duration) error {
-	dialer := net.Dialer{Timeout: timeout}
-	conn, err := dialer.DialContext(ctx, "tcp", address)
-	if err != nil {
-		return err
-	}
-	return conn.Close()
 }
 
 // sleepContext waits for d or until ctx is done.

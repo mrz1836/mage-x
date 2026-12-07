@@ -209,6 +209,9 @@ daemon plus their own opt-in. The first run pulls the pinned PostgreSQL image:
 
 ```bash
 MAGE_X_DOCKER_TESTS=true go test -tags integration ./tests/docker/
+
+# Against another PostgreSQL image, e.g. a major version that declares a different VOLUME
+MAGE_X_DOCKER_TESTS=true MAGE_X_DOCKER_TEST_POSTGRES_IMAGE=postgres:17 go test -tags integration ./tests/docker/
 ```
 
 ### Benchmarks
