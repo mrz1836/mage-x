@@ -233,6 +233,7 @@ export MAGEX_DEBUG=true        # Enable debug output
 export MAGEX_CONFIG_DIR=~/.magex  # Config directory
 export MAGEX_CACHE_DIR=~/.magex/cache  # Cache directory
 export MAGE_X_PREFER_BUILTINS=true     # Run built-in commands even when a repo target has the same name
+# MAGEX_REPO_TARGET_ACTIVE is set by magex for the repo targets it runs; don't set it yourself
 
 # Backwards compatibility with mage
 export MAGE_X_VERBOSE=1          # Also enables verbose
@@ -325,6 +326,24 @@ $ magex deps:update
 - **What is not matched.** mage `Aliases` maps in your magefile are not read, and a function such as `BuildDefault` does not override `build:default`; it keeps its own name. `magex help` is always magex's own help.
 - **Listings and help.** `magex -l`, `magex --list`, and `magex -n` end with the built-in commands your repository overrides. `magex -h <command>` for an overridden command starts with the warning and the repo target that runs, and says that the built-in help below describes a command that does not run.
 - **Cost.** magex finds repo targets once at startup, as it already did to list custom commands: it reads the build constraints of the Go files where mage looks and parses the files mage would build, without compiling them. Deciding whether to override is a lookup in that result. Without a magefile, the check is one environment lookup and a file-existence check: nothing is parsed or compiled.
+
+##### Wrapping the Built-in
+
+A repo target can add steps around the built-in it overrides by calling magex with the same command:
+
+```go
+// Dev runs this repository's own steps, then the built-in build:dev
+func (Build) Dev() error {
+    if err := sh.RunV("go", "generate", "./..."); err != nil {
+        return err
+    }
+    return sh.RunV("magex", "build:dev")
+}
+```
+
+`magex build:dev` runs this target, and the target's own `magex build:dev` runs the built-in once, rather than the target again in a loop. When magex runs a repo target in place of a built-in, it lists that command's names in `MAGEX_REPO_TARGET_ACTIVE` in the environment of the target's processes. A magex started there runs the built-in for any spelling of a listed command, with no warning (`-v` notes it on stderr). Other commands the target calls keep the normal precedence, and each nested override adds its command to the list, so chains of wrapping targets end too.
+
+magex reads `MAGEX_REPO_TARGET_ACTIVE` once at startup, before it loads env files, and sets it only for the mage process it starts, so env files can neither set nor clear it. Don't set it yourself.
 
 > **Behavior change (v1.32.0):** earlier versions always ran the built-in command and delegated to the magefile only when magex had no built-in of that name, so a repo target named like a built-in was silently ignored. A built-in's aliases count as its names too, so a top-level `Install`, `Clean`, or `Tidy` target also runs for `magex build:install`, `magex build:clean`, or `magex deps:tidy`, whose aliases are `install`, `clean`, and `tidy`. Repositories that keep a magefile mirroring the built-ins for plain `mage` users can set `MAGE_X_PREFER_BUILTINS=true` to keep the earlier behavior.
 

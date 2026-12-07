@@ -275,6 +275,7 @@ When your magefile (`magefile.go` or `magefiles/`) defines a target whose name m
 - Set `MAGE_X_PREFER_BUILTINS=true` (also `1`, `yes`, `on`) to run the built-in commands first, as before. Env files override the shell, so set it in `.github/env/90-project.env` (the whole repo, CI included) or `.github/env/99-local.env` (just you; skipped in CI); a one-off `MAGE_X_PREFER_BUILTINS=true magex <command>` works only when no env file sets it
 - Overriding targets run through `mage`, so the `mage` binary must be on `PATH` (`go install github.com/magefile/mage@latest`); without it, `magex` fails with an error rather than silently running the built-in
 - `magex -l`, `magex -n`, and `magex -h <command>` note which built-in commands your repo overrides
+- A repo target can wrap the built-in it overrides by calling `magex` with the same command, such as `sh.RunV("magex", "build:dev")` at the end of a `Build.Dev` target: magex marks the running target in `MAGEX_REPO_TARGET_ACTIVE`, so that call runs the built-in once instead of the target again ([details](docs/MAGEX_BINARY.md#wrapping-the-built-in))
 
 > **Behavior change (v1.32.0):** earlier versions always ran the built-in command and only delegated names `magex` did not know. A built-in's aliases count too: a top-level `Install`, `Clean`, or `Tidy` target also runs for `magex build:install`, `magex build:clean`, or `magex deps:tidy`. See [Overriding a Built-in Command](docs/MAGEX_BINARY.md#overriding-a-built-in-command) for details.
 
