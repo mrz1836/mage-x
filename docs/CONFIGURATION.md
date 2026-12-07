@@ -634,7 +634,7 @@ export MAGE_X_BASE_REF="origin/main"                # comparison base for change
 export MAGE_X_GENERATE_COMMAND="magex generate"   # command generate:check runs, without a shell (default: magex generate)
 export MAGE_X_GENERATE_TOOLS=""                   # exact module@vX.Y.Z generators to install first (default: none)
 export MAGE_X_GENERATE_DIFF_LINES="200"           # diff lines generate:check prints on drift (default 200; 0 prints none)
-export MAGE_X_GENERATE_TIMEOUT="10m"              # limit for the generation command (default 10m; 0 means no limit)
+export MAGE_X_GENERATE_TIMEOUT="10m"              # limit for each go generate run and for generate:check's command (default 10m; 0 means no limit)
 ```
 
 > **`magex generate`** runs `go generate ./...` in every Go module of the repository, so
@@ -643,14 +643,17 @@ export MAGE_X_GENERATE_TIMEOUT="10m"              # limit for the generation com
 > `MAGE_X_BUILD_TAGS`, skips modules listed in `test.exclude_modules` or
 > `MAGE_X_TEST_EXCLUDE_MODULES` as `test` and `lint` do, and adds `-v`, which lists every
 > file processed, only in verbose mode (`magex -v`, `MAGE_X_VERBOSE`, or `build.verbose`).
-> `magex generate:all` does the same.
+> Each `go generate` run (one per module) is limited by `MAGE_X_GENERATE_TIMEOUT`, which
+> also applies to `build:generate`; an invalid value fails `magex generate` before
+> anything runs. `magex generate:all` does the same as `magex generate`.
 
 > **`magex generate:check`** verifies that committed generated code is up to date:
 >
 > 1. It refuses to start unless the working tree is clean (`git status --porcelain
 >    --untracked-files=all` prints nothing) and lists the files to commit or stash.
 > 2. It runs `MAGE_X_GENERATE_COMMAND` directly, without a shell, under
->    `MAGE_X_GENERATE_TIMEOUT`. The value is split into arguments (quotes group them),
+>    `MAGE_X_GENERATE_TIMEOUT`, and passes that timeout to the command's environment so
+>    a child `magex generate` uses it too. The value is split into arguments (quotes group them),
 >    and shell syntax such as `&&`, `|`, `;`, `>`, or `$(...)` is rejected. A command
 >    starting with `magex` runs the magex binary performing the check, so the same
 >    version generates and checks, and that magex resolves `generate` exactly as when you

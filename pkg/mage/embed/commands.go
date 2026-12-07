@@ -250,7 +250,8 @@ func getGenerateCommands() []CommandDef {
 			LongDesc: "Run `go generate ./...` in every Go module of the repository, with the\n" +
 				"build tags from build.tags or MAGE_X_BUILD_TAGS (and -v in verbose mode).\n" +
 				"Modules excluded with test.exclude_modules or MAGE_X_TEST_EXCLUDE_MODULES\n" +
-				"are skipped.",
+				"are skipped. Each run is limited by MAGE_X_GENERATE_TIMEOUT (default: 10m;\n" +
+				"0 means no limit).",
 		},
 		{Method: "all", Desc: "Same as generate (go generate ./... in every module)"},
 		{Method: "mocks", Desc: "Generate mock files"},

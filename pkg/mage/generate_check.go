@@ -20,7 +20,8 @@ import (
 	"github.com/mrz1836/mage-x/pkg/utils"
 )
 
-// Settings read by generate:check.
+// Settings read by generate:check. MAGE_X_GENERATE_TIMEOUT also limits each
+// `go generate` run of magex generate.
 const (
 	envGenerateCommand   = "MAGE_X_GENERATE_COMMAND"
 	envGenerateTools     = "MAGE_X_GENERATE_TOOLS"
@@ -331,7 +332,12 @@ func (c *generateChecker) reportDirtyTree(changes []worktreeChange) {
 // the running binary.
 func (c *generateChecker) generationCommand(ctx context.Context, s generateCheckSettings) (ConfiguredCommand, error) {
 	argv := slices.Clone(s.argv)
-	env := []string{envGenerateCheckRunning + "=" + trueValue}
+	// The child gets the check's own timeout, so every `go generate` that a
+	// child magex runs is limited by the same validated value.
+	env := []string{
+		envGenerateCheckRunning + "=" + trueValue,
+		envGenerateTimeout + "=" + s.timeout.String(),
+	}
 
 	var toolDirs []string
 	if s.tools != "" {

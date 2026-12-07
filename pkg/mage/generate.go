@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/magefile/mage/mg"
 
@@ -36,11 +37,13 @@ type Generate mg.Namespace
 // - Runs `go generate [-v] [-tags <build tags>] ./...` in each remaining
 // module, with the build tags from build.tags or MAGE_X_BUILD_TAGS and the
 // verbose setting (build.verbose, MAGE_X_VERBOSE, or magex -v) that lint,
-// vet, and build:generate use
+// vet, and build:generate use. Each run is limited by
+// MAGE_X_GENERATE_TIMEOUT (default 10m; 0 means no limit)
 //
 // Returns:
 // - nil when there is nothing to generate or every module succeeds
-// - An error naming each module where go generate failed
+// - An error for an invalid MAGE_X_GENERATE_TIMEOUT, or naming each module
+// where go generate failed
 //
 // Side Effects:
 // - Runs the commands of every //go:generate directive, which usually write files
@@ -49,6 +52,11 @@ type Generate mg.Namespace
 // - ./... stops at nested modules, so running it once per module is what
 // covers a multi-module repository
 func (Generate) Default() error {
+	// The runner reads the timeout leniently; reject a typo here instead.
+	if _, err := EnvDuration(envGenerateTimeout, defaultGenerateTimeout); err != nil {
+		return err
+	}
+
 	ctx, err := prepareModuleCommand(ModuleCommandConfig{
 		Header:    "Running Code Generation",
 		Operation: "code generation",
@@ -89,6 +97,19 @@ func (Generate) Default() error {
 // as Default and is kept for existing generate:all users.
 func (Generate) All() error {
 	return Generate{}.Default()
+}
+
+// goGenerateTimeout returns the limit for one `go generate` run:
+// MAGE_X_GENERATE_TIMEOUT, or the 10-minute default when it is unset or
+// invalid. Zero means no limit. Generate.Default rejects an invalid value
+// before anything runs, so the fallback only affects other callers such as
+// build:generate.
+func goGenerateTimeout() time.Duration {
+	timeout, err := EnvDuration(envGenerateTimeout, defaultGenerateTimeout)
+	if err != nil {
+		return defaultGenerateTimeout
+	}
+	return timeout
 }
 
 // goGenerateArgs returns the go generate arguments for one module: -v in

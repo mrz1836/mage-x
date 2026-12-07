@@ -65,12 +65,22 @@ func NewSecureCommandRunner() CommandRunner {
 	}
 }
 
+// withCommandTimeout bounds ctx by timeout. A timeout of zero or less adds no
+// limit beyond ctx's own, which is how a setting such as
+// MAGE_X_GENERATE_TIMEOUT=0 turns the limit off.
+func withCommandTimeout(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if timeout <= 0 {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, timeout)
+}
+
 // RunCmd executes a command and returns an error if it fails
 func (r *SecureCommandRunner) RunCmd(name string, args ...string) error {
 	ctx := runtimectx.Context()
 	// Use adaptive timeout based on command type
 	timeout := r.getCommandTimeout(name, args)
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	ctx, cancel := withCommandTimeout(ctx, timeout)
 	defer cancel()
 
 	err := r.executor.Execute(ctx, name, args...)
@@ -82,7 +92,7 @@ func (r *SecureCommandRunner) RunCmdOutput(name string, args ...string) (string,
 	ctx := runtimectx.Context()
 	// Use adaptive timeout based on command type
 	timeout := r.getCommandTimeout(name, args)
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	ctx, cancel := withCommandTimeout(ctx, timeout)
 	defer cancel()
 
 	output, err := r.executor.ExecuteOutput(ctx, name, args...)
@@ -94,7 +104,7 @@ func (r *SecureCommandRunner) RunCmdOutput(name string, args ...string) (string,
 func (r *SecureCommandRunner) RunCmdInDir(dir, name string, args ...string) error {
 	ctx := runtimectx.Context()
 	timeout := r.getCommandTimeout(name, args)
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	ctx, cancel := withCommandTimeout(ctx, timeout)
 	defer cancel()
 
 	err := r.executor.ExecuteInDir(ctx, dir, name, args...)
@@ -106,7 +116,7 @@ func (r *SecureCommandRunner) RunCmdInDir(dir, name string, args ...string) erro
 func (r *SecureCommandRunner) RunCmdOutputInDir(dir, name string, args ...string) (string, error) {
 	ctx := runtimectx.Context()
 	timeout := r.getCommandTimeout(name, args)
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	ctx, cancel := withCommandTimeout(ctx, timeout)
 	defer cancel()
 
 	output, err := r.executor.ExecuteOutputInDir(ctx, dir, name, args...)
@@ -119,7 +129,7 @@ func (r *SecureCommandRunner) RunCmdOutputInDir(dir, name string, args ...string
 func (r *SecureCommandRunner) RunCmdWithEnv(envVars []string, name string, args ...string) error {
 	ctx := runtimectx.Context()
 	timeout := r.getCommandTimeout(name, args)
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	ctx, cancel := withCommandTimeout(ctx, timeout)
 	defer cancel()
 
 	err := r.executor.ExecuteWithEnv(ctx, envVars, name, args...)
@@ -160,6 +170,10 @@ func (r *SecureCommandRunner) getCommandTimeout(name string, args []string) time
 				// entire dependency tree; override with MAGE_X_BUILD_TIMEOUT when
 				// building large modules on constrained runners.
 				return env.GetDuration(EnvBuildTimeout, DefaultGoBuildTimeout)
+			case CmdGoGenerate:
+				// Generators (mockgen, protoc, a cold `go run`) can run for a
+				// long time; MAGE_X_GENERATE_TIMEOUT sets the limit, 0 removes it.
+				return goGenerateTimeout()
 			case CmdGoVet, CmdGoList:
 				// Allow 1 minute for vet and list operations
 				return 1 * time.Minute

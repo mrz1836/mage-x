@@ -2,8 +2,10 @@ package mage
 
 import (
 	"os"
+	osexec "os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -78,6 +80,7 @@ func setupGenerateProject(t *testing.T, files map[string]string) (string, *gener
 	t.Setenv("MAGE_X_BUILD_TAGS", "")
 	t.Setenv("MAGE_X_TEST_EXCLUDE_MODULES", "")
 	t.Setenv("MAGE_X_VERBOSE", "")
+	t.Setenv(envGenerateTimeout, "")
 	TestResetConfig()
 	t.Cleanup(TestResetConfig)
 
@@ -193,6 +196,87 @@ func TestGenerateAllUnit(t *testing.T) {
 
 	require.Len(t, runner.calls, 1)
 	assert.Equal(t, []string{"generate", "./..."}, runner.calls[0].args)
+}
+
+// TestGenerateDefaultRejectsInvalidTimeout tests that an invalid
+// MAGE_X_GENERATE_TIMEOUT fails before anything runs.
+func TestGenerateDefaultRejectsInvalidTimeout(t *testing.T) {
+	_, runner := setupGenerateProject(t, map[string]string{
+		"go.mod":  "module example.com/root\n\ngo 1.22\n",
+		"main.go": generateDirective,
+	})
+	t.Setenv(envGenerateTimeout, "soon")
+
+	err := Generate{}.Default()
+
+	require.ErrorIs(t, err, errEnvValueInvalid)
+	assert.Contains(t, err.Error(), envGenerateTimeout)
+	assert.Empty(t, runner.calls)
+}
+
+// TestGoGenerateTimeout tests the command runner's limit for go generate.
+func TestGoGenerateTimeout(t *testing.T) {
+	runner := &SecureCommandRunner{}
+	tests := []struct {
+		name  string
+		value string
+		want  time.Duration
+	}{
+		{name: "default", value: "", want: 10 * time.Minute},
+		{name: "explicit", value: "30m", want: 30 * time.Minute},
+		{name: "zero disables the limit", value: "0", want: 0},
+		{name: "invalid falls back to the default", value: "soon", want: 10 * time.Minute},
+		{name: "negative falls back to the default", value: "-1m", want: 10 * time.Minute},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(envGenerateTimeout, tt.value)
+
+			assert.Equal(t, tt.want, runner.getCommandTimeout("go", []string{"generate", "./..."}))
+			assert.Equal(t, 2*time.Minute, runner.getCommandTimeout("go", []string{"env"}),
+				"other go commands keep their own limit")
+		})
+	}
+}
+
+// TestWithCommandTimeout tests that a non-positive timeout adds no deadline.
+func TestWithCommandTimeout(t *testing.T) {
+	unlimited, cancel := withCommandTimeout(t.Context(), 0)
+	defer cancel()
+	_, hasDeadline := unlimited.Deadline()
+	assert.False(t, hasDeadline)
+
+	limited, cancelLimited := withCommandTimeout(t.Context(), time.Minute)
+	defer cancelLimited()
+	deadline, hasDeadline := limited.Deadline()
+	require.True(t, hasDeadline)
+	assert.WithinDuration(t, time.Now().Add(time.Minute), deadline, 5*time.Second)
+}
+
+// TestGenerateDefaultHonorsTimeout runs a real go generate through the
+// default command runner and checks that MAGE_X_GENERATE_TIMEOUT limits it.
+func TestGenerateDefaultHonorsTimeout(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs the go toolchain")
+	}
+	if _, err := osexec.LookPath("sleep"); err != nil {
+		t.Skip("needs a sleep command")
+	}
+	setupGenerateProject(t, map[string]string{
+		"go.mod":  "module example.com/root\n\ngo 1.22\n",
+		"main.go": "package main\n\n//go:generate sleep 3\n\nfunc main() {}\n",
+	})
+	require.NoError(t, SetRunner(NewSecureCommandRunner()))
+	t.Setenv("GOWORK", "off")
+	t.Setenv("GOFLAGS", "")
+
+	t.Setenv(envGenerateTimeout, "1s")
+	err := Generate{}.Default()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "exceeded timeout of 1s")
+
+	t.Setenv(envGenerateTimeout, "0")
+	require.NoError(t, Generate{}.Default(), "0 removes the limit")
 }
 
 // TestGenerateCleanUnit tests Generate.Clean without integration tag

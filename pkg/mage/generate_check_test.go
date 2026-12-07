@@ -354,6 +354,8 @@ func TestGenerateCheckTimeout(t *testing.T) {
 
 			require.Len(t, f.commands, 1)
 			assert.Equal(t, tt.want, f.commands[0].Timeout)
+			assert.Contains(t, f.commands[0].Env, envGenerateTimeout+"="+tt.want.String(),
+				"a child magex limits its go generate runs with the same value")
 		})
 	}
 }
