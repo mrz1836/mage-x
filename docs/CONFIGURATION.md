@@ -617,19 +617,39 @@ export MAGE_X_BASE_REF="origin/main"                # comparison base for change
 > separate arguments; `'single quotes'` keep everything literally; `"double quotes"`
 > keep everything except `\"`, `\\`, and `\$`; outside quotes a backslash escapes only
 > whitespace, quotes, `\`, and `$` (so `C:\tools\migrate.exe` stays as written), and a
-> backslash at the end of a line continues the command on the next line.
+> backslash at the end of a line continues the command on the next line. Put a Windows
+> path with spaces in single quotes (`'C:\Program Files\tool\migrate.exe'`); a UNC path
+> needs its leading backslashes doubled (`\\\\server\share\migrate.exe`) or single
+> quotes, and inside double quotes a path must not end in a backslash.
 > `$NAME` and `${NAME}` are replaced by the variable's value from the environment the
 > command receives, outside quotes and inside double quotes, for example
 > `migrate -path db/migrations -database ${DATABASE_URL} up`. A value is never split:
-> each argument stays one argument even when the value contains spaces. `$$` is a
-> literal `$`, single quotes and `\$` prevent expansion, any other `${...}` form is
-> rejected, and a reference to an unset variable is an error that names it. Because no
-> shell runs the line, characters such as `;`, `&`, `|`, `<`, `>`, `` ` ``, and `$(`
-> have no special meaning and reach the program as written, so
-> `psql -c "select 1; select 2"` and URLs containing `&` work; there are no pipes,
-> command chains, or redirection. Arguments must be valid UTF-8 without control
-> characters other than tab. Error messages name the command but never repeat its
-> arguments, which may contain expanded secrets.
+> each argument stays one argument even when the value contains spaces. As in a shell,
+> an unquoted reference to an empty variable that forms a whole argument is dropped, so
+> `migrate ${MIGRATE_FLAGS} up` works with `MIGRATE_FLAGS` empty, while
+> `"${MIGRATE_FLAGS}"` passes an empty argument. `$$` is a literal `$`, single quotes
+> and `\$` prevent expansion, any other `${...}` form is rejected, and a reference to an
+> unset variable is an error that names it. Because no shell runs the line, characters
+> such as `;`, `&`, `|`, `<`, `>`, `` ` ``, and `$(` have no special meaning and reach
+> the program as written, so `psql -c "select 1; select 2"` and URLs containing `&`
+> work; there are no pipes, command chains, or redirection. Arguments must be valid
+> UTF-8 without control characters other than tab. A command cannot start with a
+> `NAME=value` assignment such as `PGPASSWORD=${DB_PASSWORD} psql`: set environment
+> variables in the env files, not in the command. Error messages name the command by
+> its first word as written in the setting and never repeat an argument or an expanded
+> value, which may be a secret.
+>
+> When the program is an interpreter, such as `sh -c` or `psql -c`, a value magex
+> expands becomes part of the code that program runs. Let the inner program read the
+> variable instead, for example `sh -c 'migrate -database "$DATABASE_URL" up'` (single
+> quotes keep magex from expanding it), and never put CI-provided pull request data,
+> such as branch names or titles, into a command.
+>
+> In `.github/env/*.env` files and other env files, single-quote command values, for
+> example `MAGE_X_GENERATE_COMMAND='go run ./cmd/gen -o ${OUT_DIR}'`: env file loaders
+> commonly expand an unquoted `${...}` when the file is loaded, before magex sees the
+> value, and keep single-quoted values literally, so magex expands the reference when
+> the command runs.
 
 ### Code Generation Variables
 ```bash

@@ -3,7 +3,10 @@ package mage
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"io/fs"
 	"os"
+	osexec "os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -85,7 +88,13 @@ func TestExpandCommandLine(t *testing.T) {
 		{name: "escaped dollar does not expand", line: `tool \$A "\$A"`, want: []string{"tool", "$A", "$A"}},
 		{name: "double dollar is a dollar", line: "tool $$A $$", want: []string{"tool", "$A", "$"}},
 		{name: "dollar without a name stays", line: "tool $1 a$ $- $/x", want: []string{"tool", "$1", "a$", "$-", "$/x"}},
-		{name: "an empty variable keeps its argument", line: "tool $EMPTY x", want: []string{"tool", "", "x"}},
+		{name: "an unquoted empty variable is dropped", line: "tool $EMPTY x", want: []string{"tool", "x"}},
+		{name: "an optional flag can be left empty", line: "migrate ${EMPTY} up", want: []string{"migrate", "up"}},
+		{name: "several empty references are dropped", line: "tool $EMPTY$EMPTY x", want: []string{"tool", "x"}},
+		{name: "a quoted empty variable keeps its argument", line: `tool "$EMPTY" "${EMPTY}" x`, want: []string{"tool", "", "", "x"}},
+		{name: "empty quotes keep an argument", line: "tool '' $EMPTY''", want: []string{"tool", "", ""}},
+		{name: "an empty reference next to text is just text", line: "tool x$EMPTY", want: []string{"tool", "x"}},
+		{name: "a leading empty reference is not the command", line: "$EMPTY tool x", want: []string{"tool", "x"}},
 		{name: "name ends at the first other character", line: "tool $A.sql $A-b", want: []string{"tool", "1.sql", "1-b"}},
 	}
 	for _, tt := range tests {
@@ -95,6 +104,11 @@ func TestExpandCommandLine(t *testing.T) {
 			assert.Equal(t, tt.want, got)
 		})
 	}
+
+	t.Run("a line of empty references is empty", func(t *testing.T) {
+		_, err := ExpandCommandLine("$EMPTY ${EMPTY}", lookup)
+		require.ErrorIs(t, err, errCommandLineEmpty)
+	})
 
 	t.Run("unset variable names the variable", func(t *testing.T) {
 		_, err := ExpandCommandLine("migrate -database ${MISSING_URL} up", lookup)
@@ -370,6 +384,100 @@ func TestRunConfiguredCommandKeepsArgumentsOutOfErrors(t *testing.T) {
 	assert.Contains(t, err.Error(), "exit status")
 	assert.NotContains(t, err.Error(), "hunter2")
 	assert.NotContains(t, err.Error(), "definitely-not-a-go-subcommand")
+}
+
+func TestCommandLineRejectsLeadingEnvAssignment(t *testing.T) {
+	for _, line := range []string{"PGPASSWORD=x psql", "_A=1 tool", "lower_case=1 tool", `"PGPASSWORD=x" psql`} {
+		t.Run(line, func(t *testing.T) {
+			_, err := ParseCommandLine(line)
+			require.ErrorIs(t, err, errCommandLineEnvAssignment)
+			assert.Contains(t, err.Error(), "set environment variables in the env files, not in the command")
+		})
+	}
+
+	// An assignment-looking word later in the line is an ordinary argument.
+	got, err := ParseCommandLine("env PGPASSWORD=x psql")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"env", "PGPASSWORD=x", "psql"}, got)
+	got, err = ParseCommandLine("./x=y run")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"./x=y", "run"}, got)
+}
+
+func TestRunConfiguredCommandNeverReportsExpandedValues(t *testing.T) {
+	const secret = "s3cr3t-value"
+
+	t.Run("a leading assignment", func(t *testing.T) {
+		t.Setenv("MAGE_X_TEST_DB_PASSWORD", secret)
+		err := RunConfiguredCommand(t.Context(), ConfiguredCommand{
+			Setting: testCommandSetting,
+			Line:    `PGPASSWORD=${MAGE_X_TEST_DB_PASSWORD} psql -c "select 1"`,
+		})
+		require.ErrorIs(t, err, errCommandLineEnvAssignment)
+		assert.Contains(t, err.Error(), testCommandSetting)
+		assert.Contains(t, err.Error(), "PGPASSWORD=...")
+		assert.NotContains(t, err.Error(), secret)
+	})
+
+	t.Run("a command name from a variable that is not on PATH", func(t *testing.T) {
+		t.Setenv("MAGE_X_TEST_TOOL", "magex-missing-"+secret)
+		err := RunConfiguredCommand(t.Context(), ConfiguredCommand{
+			Setting: testCommandSetting,
+			Line:    "${MAGE_X_TEST_TOOL} up",
+		})
+		require.ErrorIs(t, err, errConfiguredNotFound)
+		assert.Contains(t, err.Error(), testCommandSetting+` command "${MAGE_X_TEST_TOOL}" failed: executable not found`)
+		assert.NotContains(t, err.Error(), secret)
+	})
+
+	t.Run("a command path from a variable that does not exist", func(t *testing.T) {
+		t.Setenv("MAGE_X_TEST_TOOL", filepath.Join(t.TempDir(), secret, "migrate"))
+		err := RunConfiguredCommand(t.Context(), ConfiguredCommand{
+			Setting: testCommandSetting,
+			Line:    "$MAGE_X_TEST_TOOL up",
+		})
+		require.ErrorIs(t, err, errConfiguredNotFound)
+		assert.NotContains(t, err.Error(), secret)
+	})
+
+	t.Run("a command path that cannot be executed", func(t *testing.T) {
+		if runtime.GOOS == OSWindows {
+			t.Skip("file modes do not carry the executable bit on Windows")
+		}
+		dir := filepath.Join(t.TempDir(), secret)
+		require.NoError(t, os.MkdirAll(dir, 0o750))
+		tool := filepath.Join(dir, "migrate")
+		require.NoError(t, os.WriteFile(tool, []byte("#!/bin/sh\n"), 0o600))
+		t.Setenv("MAGE_X_TEST_TOOL", tool)
+
+		err := RunConfiguredCommand(t.Context(), ConfiguredCommand{
+			Setting: testCommandSetting,
+			Line:    "$MAGE_X_TEST_TOOL up",
+		})
+		require.ErrorIs(t, err, errCommandStart)
+		require.ErrorIs(t, err, fs.ErrPermission)
+		assert.NotContains(t, err.Error(), secret)
+	})
+}
+
+func TestSanitizeCommandError(t *testing.T) {
+	_, lookErr := osexec.LookPath("magex-definitely-missing-tool")
+	require.Error(t, lookErr)
+	wrapped := fmt.Errorf("command failed [tool secret-arg]: %w", lookErr)
+	got := sanitizeCommandError(wrapped)
+	require.ErrorIs(t, got, errConfiguredNotFound)
+	assert.NotContains(t, got.Error(), "secret-arg")
+	assert.NotContains(t, got.Error(), "magex-definitely-missing-tool")
+
+	dotErr := &osexec.Error{Name: "tool", Err: osexec.ErrDot}
+	require.ErrorIs(t, sanitizeCommandError(fmt.Errorf("x: %w", dotErr)), errCommandInCurrentDir)
+
+	pathErr := &fs.PathError{Op: "fork/exec", Path: "/secret/path", Err: fs.ErrPermission}
+	got = sanitizeCommandError(fmt.Errorf("x: %w", pathErr))
+	require.ErrorIs(t, got, errCommandStart)
+	assert.NotContains(t, got.Error(), "/secret/path")
+
+	require.ErrorIs(t, sanitizeCommandError(fmt.Errorf("x: %w", context.Canceled)), context.Canceled)
 }
 
 func TestRunConfiguredCommandEnforcesTimeout(t *testing.T) {

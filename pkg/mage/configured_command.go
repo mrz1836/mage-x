@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
+	osexec "os/exec"
 	"regexp"
 	"runtime"
 	"strings"
@@ -27,14 +29,24 @@ var (
 	errCommandLineUnsetVariable = errors.New("command line references a variable that is not set")
 	errCommandArgControlChar    = errors.New("contains a control character other than tab")
 	errCommandArgInvalidUTF8    = errors.New("is not valid UTF-8")
+	errCommandLineEnvAssignment = errors.New("command line starts with an environment assignment")
+	errConfiguredNotFound       = errors.New("executable not found")
+	errCommandInCurrentDir      = errors.New("executable found only in the current directory; write it as ./name")
+	errCommandStart             = errors.New("command could not be started")
 	errCommandSettingRequired   = errors.New("configured command needs the name of its setting")
 	errCommandTimeoutNegative   = errors.New("configured command timeout must not be negative")
 	errCommandEnvInvalid        = errors.New("invalid environment entry")
 	errEnvValueInvalid          = errors.New("invalid environment variable value")
 )
 
-// envNamePattern matches a portable environment variable name.
-var envNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+var (
+	// envNamePattern matches a portable environment variable name.
+	envNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+	// envAssignmentPattern matches a word that a shell would read as a
+	// NAME=value assignment, capturing NAME.
+	envAssignmentPattern = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)=`)
+)
 
 // ConfiguredCommand is a command line taken from a user setting (an env var
 // or a .mage.yaml value) and the conditions to run it under.
@@ -79,19 +91,27 @@ type ConfiguredCommand struct {
 // - Adjacent pieces join: --name="a b" is one argument, --name=a b
 // - $ is an ordinary character here; ExpandCommandLine expands variables
 //
+// Windows paths: write a path with spaces in single quotes
+// ('C:\Program Files\tool\migrate.exe'). A UNC path needs its leading
+// backslashes doubled (\\\\server\share\migrate.exe) or single quotes, because
+// \\ is an escaped backslash; and in double quotes a path must not end in a
+// backslash, which would escape the closing quote.
+//
 // No globbing, pipes, redirection, or command separators exist: characters
 // such as ;, &, |, <, >, `, and $( are ordinary characters passed to the
 // program as written, because no shell ever sees the line. Arguments must be
-// valid UTF-8 without control characters other than tab, and the command name
-// must not be empty.
+// valid UTF-8 without control characters other than tab. The command name must
+// not be empty and must not look like a NAME=value assignment: without a shell
+// it would be run as a program, so set variables in the environment instead.
 //
 // Parameters:
 // - s: The command line
 //
 // Returns:
 // - argv, with the command name first
-// - An error for an empty line, invalid text, an unterminated quote, or a
-// rejected argument; errors name the argument's position, never its value
+// - An error for an empty line, invalid text, an unterminated quote, a leading
+// NAME=value word, or a rejected argument; errors name the argument's
+// position, never its value
 func ParseCommandLine(s string) ([]string, error) {
 	return parseCommandLine(s, nil)
 }
@@ -106,10 +126,17 @@ func ParseCommandLine(s string) ([]string, error) {
 // keep them literal, and \$ escapes them
 // - $$ is a literal $, and a $ not followed by a name or { is kept as is
 // - The value is never split or globbed: an argument stays one argv element
-// even when the value contains spaces or quotes, and a reference to an empty
-// variable still yields its (possibly empty) argument
+// even when the value contains spaces or quotes
+// - As in sh, an argument made only of unquoted references that expand to
+// nothing is dropped, so "migrate ${VERBOSE} up" works with VERBOSE empty;
+// a quoted reference ("${VERBOSE}") keeps an empty argument
 // - Any other ${...} form, such as ${NAME:-default}, is an error, as is a
 // reference to a variable that is not set
+//
+// When the program is an interpreter (sh -c, psql -c, ...), an expanded value
+// becomes part of its code. Reference the variable inside the inner program
+// instead (sh -c 'migrate -database "$DATABASE_URL" up'), and never put
+// CI-provided pull request data such as branch names or titles into a command.
 //
 // Parameters:
 // - s: The command line, e.g. "migrate -database ${DATABASE_URL} up"
@@ -150,6 +177,12 @@ func parseCommandLine(s string, lookup func(string) (string, bool)) ([]string, e
 	if args[0] == "" {
 		return nil, fmt.Errorf("%w: the command name must not be empty", errCommandLineRejectedArg)
 	}
+	// Without a shell, NAME=value would be run as a program name, and the
+	// error would print the value (often a password).
+	if name := envAssignmentPattern.FindStringSubmatch(args[0]); name != nil {
+		return nil, fmt.Errorf("%w: the command starts with %s=...; set environment variables in the env files, not in the command",
+			errCommandLineEnvAssignment, name[1])
+	}
 	for i, arg := range args {
 		if err := validateConfiguredArg(arg); err != nil {
 			return nil, fmt.Errorf("%w: argument %d: %w", errCommandLineRejectedArg, i+1, err)
@@ -189,7 +222,8 @@ type commandLineScanner struct {
 	lookup  func(string) (string, bool) // nil leaves $ literal
 	args    []string
 	current strings.Builder
-	started bool // an argument has begun, so "" and '' produce empty arguments
+	started bool // an argument has begun
+	quoted  bool // the current argument contains quotes, so it is kept even when empty
 }
 
 // split tokenizes the whole line.
@@ -238,12 +272,17 @@ func (sc *commandLineScanner) write(r rune) {
 }
 
 // endArg finishes the current argument, if one has begun.
+//
+// Like sh, an argument that is empty and unquoted, which can only come from
+// unquoted references to empty variables, is dropped, so an optional flag
+// held in a variable can be left empty; "" and ” keep an empty argument.
 func (sc *commandLineScanner) endArg() {
-	if sc.started {
+	if sc.started && (sc.current.Len() > 0 || sc.quoted) {
 		sc.args = append(sc.args, sc.current.String())
-		sc.current.Reset()
-		sc.started = false
 	}
+	sc.current.Reset()
+	sc.started = false
+	sc.quoted = false
 }
 
 // backslash handles a backslash that was just consumed. A backslash-newline
@@ -266,6 +305,7 @@ func (sc *commandLineScanner) backslash(escapable string) {
 // singleQuoted consumes a single-quoted piece; the opening quote is consumed.
 func (sc *commandLineScanner) singleQuoted() error {
 	sc.started = true
+	sc.quoted = true
 	for sc.pos < len(sc.runes) {
 		r := sc.next()
 		if r == '\'' {
@@ -279,6 +319,7 @@ func (sc *commandLineScanner) singleQuoted() error {
 // doubleQuoted consumes a double-quoted piece; the opening quote is consumed.
 func (sc *commandLineScanner) doubleQuoted() error {
 	sc.started = true
+	sc.quoted = true
 	for sc.pos < len(sc.runes) {
 		r := sc.next()
 		switch r {
@@ -396,9 +437,10 @@ func envLookup(entries []string) func(string) (string, bool) {
 // Returns:
 // - nil when the command exits successfully
 // - An error that names cmd.Setting for an invalid line, an unset variable,
-// invalid environment, timeout, cancellation, or non-zero exit. Errors name
-// the command but never include its arguments, which may hold expanded
-// secrets such as a database URL.
+// invalid environment, a missing executable, timeout, cancellation, or
+// non-zero exit. Errors name the command by its first word as written in the
+// setting, before expansion, and never include an argument or an expanded
+// value, which may be a secret such as a database URL.
 //
 // Side Effects:
 // - Runs an external program chosen by the user's configuration
@@ -440,17 +482,58 @@ func RunConfiguredCommand(ctx context.Context, cmd ConfiguredCommand) error {
 		return nil
 	}
 
-	// The executor's error lists every argument; keep only its cause (exit
-	// status, signal, or a missing executable) so expanded values stay out of logs.
-	if cause := errors.Unwrap(err); cause != nil {
-		err = cause
-	}
+	// Errors name the command by its first word as written in the setting:
+	// the expanded one may be (or contain) a secret.
+	name := configuredCommandName(cmd.Line)
+	err = sanitizeCommandError(err)
 	if cmd.Timeout > 0 {
-		err = wrapTimeoutError(err, runCtx, CommandContext{Name: argv[0], Dir: cmd.Dir, Timeout: cmd.Timeout})
+		err = wrapTimeoutError(err, runCtx, CommandContext{Name: name, Dir: cmd.Dir, Timeout: cmd.Timeout})
 	} else if ctxErr := runCtx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
 		err = fmt.Errorf("%w (%w)", ctxErr, err)
 	}
-	return fmt.Errorf("%s command %q failed: %w", cmd.Setting, argv[0], err)
+	return fmt.Errorf("%s command %q failed: %w", cmd.Setting, name, err)
+}
+
+// configuredCommandName returns the first word of line before expansion, the
+// name errors use for a configured command.
+func configuredCommandName(line string) string {
+	if args, err := ParseCommandLine(line); err == nil {
+		return args[0]
+	}
+	return "(unparsable)"
+}
+
+// sanitizeCommandError reduces an executor error to text that holds no
+// argument and no expanded value. The executor wraps the cause in a message
+// that lists every argument, and os/exec's start errors repeat the program
+// path, which an expansion may have produced; both are replaced. Exit
+// statuses, signals, and context errors carry no values and are kept.
+func sanitizeCommandError(err error) error {
+	if cause := errors.Unwrap(err); cause != nil {
+		err = cause
+	}
+	var execErr *osexec.Error
+	if errors.As(err, &execErr) {
+		switch {
+		case errors.Is(execErr.Err, osexec.ErrDot):
+			return errCommandInCurrentDir
+		case errors.Is(execErr.Err, fs.ErrPermission):
+			return fmt.Errorf("%w: %w", errCommandStart, fs.ErrPermission)
+		default:
+			return errConfiguredNotFound
+		}
+	}
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) {
+		// A name with a path separator skips the PATH lookup, so a missing
+		// file is reported by the start itself.
+		if errors.Is(pathErr.Err, fs.ErrNotExist) {
+			return errConfiguredNotFound
+		}
+		// Only the errno (e.g. permission denied) is kept; it holds no path.
+		return fmt.Errorf("%w: %w", errCommandStart, pathErr.Err)
+	}
+	return err
 }
 
 // validateEnvEntries checks that every entry is NAME=value with a portable name.
