@@ -17,10 +17,21 @@ var (
 	ErrNoEnvFiles   = errors.New("no .env files found in directory")
 )
 
-// LoadEnvFiles loads environment variables from .env files in order of priority
-// Higher priority files override lower priority ones
+// LoadEnvFiles loads environment variables from .env files in order of priority.
 // For each basePath, it first tries modular .github/env/*.env files (preferred),
-// then falls back to legacy flat-file loading.
+// then falls back to legacy flat-file loading. With no basePaths, it uses the
+// current working directory.
+//
+// Precedence: a file loaded later overrides a file loaded earlier. basePaths are
+// loaded in the order given, so a later basePath wins over an earlier one. Within
+// a basePath, modular files load in lexicographic order and legacy files from
+// lowest to highest priority (see envFiles below). Callers passing a directory
+// hierarchy should list the farthest directory first so the nearest one wins, as
+// LoadStartupEnv does.
+//
+// A basePath whose modular files fail to load does not stop the others: every
+// basePath is processed, and the errors are returned together via errors.Join.
+// Missing legacy files are not errors.
 func LoadEnvFiles(basePaths ...string) error {
 	// Default search paths if none provided
 	if len(basePaths) == 0 {
@@ -42,11 +53,15 @@ func LoadEnvFiles(basePaths ...string) error {
 	}
 
 	var loadedCount int
+	var errs []error
 	for _, basePath := range basePaths {
 		// Try modular .github/env/ directory first
 		if envDir := findEnvDir(basePath); envDir != "" {
+			// Keep going on error, so a broken directory cannot keep the others
+			// (including the nearest one, which loads last) from loading
 			if err := LoadEnvDir(envDir, isCI()); err != nil {
-				return err
+				errs = append(errs, err)
+				continue
 			}
 			loadedCount++
 			continue
@@ -61,7 +76,7 @@ func LoadEnvFiles(basePaths ...string) error {
 		}
 	}
 
-	return nil
+	return errors.Join(errs...)
 }
 
 // LoadEnvDir loads all *.env files from the given directory in lexicographic order.
@@ -130,21 +145,31 @@ func findEnvDir(basePath string) string {
 }
 
 // processValue processes a raw value from an env file, handling quotes and inline comments.
-func processValue(value string) string {
+// It also reports whether the value is subject to variable expansion: single-quoted values
+// are literal, as in POSIX shells and dotenv, while double-quoted and unquoted values expand.
+//
+// A quoted value may be followed by whitespace and an inline comment. Neither quote style
+// processes escape sequences: a backslash-escaped quote does not end a double-quoted value,
+// but the backslash is kept.
+func processValue(value string) (string, bool) {
 	value = strings.TrimSpace(value)
 
-	if len(value) == 0 {
-		return value
-	}
+	if len(value) >= 2 && (value[0] == '"' || value[0] == '\'') {
+		quote := value[0]
+		expand := quote == '"'
 
-	// Handle double-quoted values
-	if len(value) >= 2 && value[0] == '"' && value[len(value)-1] == '"' {
-		return value[1 : len(value)-1]
-	}
+		// A closing quote followed by whitespace and "#" ends the value and starts a comment
+		if end := closingQuote(value); end > 0 {
+			rest := value[end+1:]
+			if trimmed := strings.TrimLeft(rest, " \t"); trimmed != rest && strings.HasPrefix(trimmed, "#") {
+				return value[1:end], expand
+			}
+		}
 
-	// Handle single-quoted values (no variable expansion, no inline comment stripping)
-	if len(value) >= 2 && value[0] == '\'' && value[len(value)-1] == '\'' {
-		return value[1 : len(value)-1]
+		// Otherwise the whole value must be wrapped in the quotes; inner quotes are kept
+		if value[len(value)-1] == quote {
+			return value[1 : len(value)-1], expand
+		}
 	}
 
 	// For unquoted values, strip inline comments (# preceded by whitespace)
@@ -155,7 +180,24 @@ func processValue(value string) string {
 		value = strings.TrimSpace(value[:idx])
 	}
 
-	return value
+	return value, true
+}
+
+// closingQuote returns the index of the quote that closes the quoted value starting at
+// value[0], or -1 if there is none. Inside double quotes a backslash escapes the next
+// character, as in POSIX shells, so \" does not close the value; single quotes have no
+// escapes.
+func closingQuote(value string) int {
+	quote := value[0]
+	for i := 1; i < len(value); i++ {
+		switch {
+		case quote == '"' && value[i] == '\\':
+			i++ // Skip the escaped character
+		case value[i] == quote:
+			return i
+		}
+	}
+	return -1
 }
 
 // loadEnvFile loads a single env file, parsing variable expansions
@@ -202,10 +244,12 @@ func loadEnvFile(filePath string) error {
 		}
 
 		// Process value: handle quotes and inline comments
-		value := processValue(parts[1])
+		value, expand := processValue(parts[1])
 
-		// Expand variables in value (e.g., ${VAR} or $VAR)
-		value = expandVariables(value, loaded)
+		// Expand variables in value (e.g., ${VAR} or $VAR) unless it is single-quoted
+		if expand {
+			value = expandVariables(value, loaded)
+		}
 
 		// Store in our local map for future expansions
 		loaded[key] = value
@@ -220,14 +264,26 @@ func loadEnvFile(filePath string) error {
 	return scanner.Err()
 }
 
-// expandVariables expands ${VAR} and $VAR references in a value
+// expandVariables expands ${VAR} and $VAR references in a value.
+//
+// Each ${VAR} reference is replaced with the variable's value, looked up first in
+// localVars and then in the process environment; an unset variable expands to an
+// empty string. Substituted text is never expanded again, so a value holding a
+// literal reference (such as one loaded from a single-quoted value) stays literal
+// and a self-reference cannot loop forever. The bare $VAR form applies when the
+// value, after ${VAR} expansion, starts with "$" and has no spaces, provided no
+// ${VAR} reference inserted any text; the rest of the value is then taken as the
+// variable name. So ${UNSET}$HOME expands HOME, while a $ that came from a
+// substituted value is kept. A "$" anywhere else is kept.
 func expandVariables(value string, localVars map[string]string) string {
-	// Handle ${VAR} format
-	for strings.Contains(value, "${") {
-		start := strings.Index(value, "${")
+	// Handle ${VAR} format, resuming the scan after each substitution
+	inserted := false
+	for pos := 0; ; {
+		start := strings.Index(value[pos:], "${")
 		if start == -1 {
 			break
 		}
+		start += pos
 		end := strings.Index(value[start:], "}")
 		if end == -1 {
 			break
@@ -245,10 +301,12 @@ func expandVariables(value string, localVars map[string]string) string {
 		}
 
 		value = value[:start] + replacement + value[end+1:]
+		pos = start + len(replacement)
+		inserted = inserted || replacement != ""
 	}
 
-	// Handle $VAR format (simpler case)
-	if strings.HasPrefix(value, "$") && !strings.Contains(value, " ") {
+	// Handle $VAR format (simpler case), only when the value holds no substituted text
+	if !inserted && strings.HasPrefix(value, "$") && !strings.Contains(value, " ") {
 		varName := value[1:]
 		if localValue, exists := localVars[varName]; exists {
 			return localValue
@@ -259,8 +317,10 @@ func expandVariables(value string, localVars map[string]string) string {
 	return value
 }
 
-// LoadStartupEnv is a convenience function for loading env files at application startup
-// It looks for .env files in the current directory and parent directories
+// LoadStartupEnv is a convenience function for loading env files at application startup.
+// It looks for env files in the current directory and up to three parent directories,
+// loading the farthest directory first so that the nearest directory's values win: a
+// repository's own env files override those of any directory above it.
 func LoadStartupEnv() error {
 	cwd, err := os.Getwd()
 	if err != nil {
@@ -278,6 +338,9 @@ func LoadStartupEnv() error {
 		searchPaths = append(searchPaths, parentPath)
 		currentPath = parentPath
 	}
+
+	// LoadEnvFiles lets later paths override earlier ones, so pass the farthest first
+	slices.Reverse(searchPaths)
 
 	return LoadEnvFiles(searchPaths...)
 }

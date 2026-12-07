@@ -560,6 +560,57 @@ magex bench:cpu time=30s      # CPU profiling with custom duration
 magex bench time=2s count=5   # With custom count
 ```
 
+### Environment Files
+
+At startup, `magex` loads variables from env files in the current directory and up to
+three parent directories:
+
+- **Within a directory**, it loads the modular `.github/env/*.env` files in lexicographic
+  order (skipping `99-local.env` when `CI=true`). A directory without them falls back to the
+  legacy files, from lowest to highest priority: `.github/.env.base`, `.env.base`,
+  `.github/.env.custom`, `.env.custom`, `.env.local`, `.env`. A later file overrides an
+  earlier one.
+- **Across directories**, it loads the farthest parent first and the current directory
+  last, so when several directories define the same variable, **the nearest directory
+  wins**: a repository's own env files override those of any directory above it, and a
+  value can reference a variable defined in a parent directory.
+
+Values follow shell and dotenv quoting rules:
+
+| Form          | Example                                      | Result                                                         |
+|---------------|----------------------------------------------|----------------------------------------------------------------|
+| Unquoted      | `KEY=${HOME}/bin # comment`                  | Variables expand; whitespace followed by `#` starts a comment  |
+| Double-quoted | `KEY="${HOME}/my dir"`                       | Quotes are removed; variables expand                           |
+| Single-quoted | `KEY='migrate -database ${DATABASE_URL} up'` | Quotes are removed; the value is kept literally                |
+
+- `${NAME}` is replaced with the value of `NAME` from an earlier line of the same file or
+  from the process environment (which includes files loaded before it). An unset variable
+  becomes an empty string. Substituted text is never expanded again.
+- `$NAME` without braces expands only when it is the whole value, such as `KEY=$HOME`: the
+  value starts with `$` and contains no spaces, and everything after the `$` is the name. A
+  `$` anywhere else is kept as written.
+- Single-quote settings that hold a command line, such as
+  `MAGE_X_MIGRATE_COMMAND='migrate -database ${DATABASE_URL} up'` and
+  `MAGE_X_GENERATE_COMMAND`. `magex` then expands their `${...}` references at run time,
+  against the environment it gives the command, instead of at load time, where an unset
+  variable silently becomes an empty string.
+- A quoted value may be followed by whitespace and a `# comment`, and an `export ` prefix is
+  accepted. Escape sequences are not processed: `\"` does not end a double-quoted value, but
+  the backslash is kept.
+
+GitHub Actions workflows source the same `.github/env` files with bash (`load-env.sh`), and
+a few constructs still behave differently in `magex`, so keep env-file values simple:
+
+- `KEY=$HOME/bin`: bash expands `$HOME`, but `magex` expands a bare `$NAME` only when it is
+  the whole value, so it looks up `HOME/bin` and sets an empty value. Write `${HOME}/bin`.
+- `KEY=${X:-default}`: parameter-expansion operators such as `:-` are not supported;
+  `magex` looks up a variable named `X:-default` and sets an empty value.
+- `KEY="say \"hi\""`: backslash escapes are not processed in double quotes, so the
+  backslashes are kept, and `\$` does not prevent expansion. Use single quotes for literal
+  text.
+- `KEY='a'b`: quotes must enclose the whole value (optionally followed by a comment);
+  otherwise the value is read as unquoted, quotes included.
+
 ## ⚙️ Advanced Configuration
 
 ### Multi-Environment Configuration

@@ -32,9 +32,16 @@
 //
 // The .env file format supports:
 //
-//	KEY=value
-//	QUOTED="value with spaces"
+//	KEY=value                      # inline comment after whitespace
+//	export KEY=value
+//	EXPANDED=${HOME}/bin           # unquoted and double-quoted values expand
+//	QUOTED="value with ${USER}"
+//	LITERAL='run ${DATABASE_URL}'  # single-quoted values are kept literally
 //	# Comments are ignored
 //
-// Files are searched in order: .env, .env.local
+// LoadStartupEnv loads the current directory and up to three parent directories,
+// farthest first, so the nearest directory's value wins. Within a directory it
+// loads .github/env/*.env in lexicographic order or, without them, the legacy
+// files .github/.env.base, .env.base, .github/.env.custom, .env.custom,
+// .env.local, and .env; a later file overrides an earlier one.
 package env
