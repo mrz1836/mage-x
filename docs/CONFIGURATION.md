@@ -604,11 +604,12 @@ export MAGE_X_BASE_REF="origin/main"                # comparison base for change
 > a notice. magex never fetches, so CI checkouts need enough history for the base to
 > exist, for example `actions/checkout` with `fetch-depth: 0`.
 >
-> Change-based checks never read a file through a symlink: changed paths that are
-> symlinks or submodules are left out, glob patterns never match or descend into
-> symlinks, and files are read only when no part of their path below the repository
-> root is a symlink. A pull request therefore cannot make a check print another file,
-> such as `.git/config`, by linking to it.
+> Change-based checks never read a file through a symlink or inside `.git`: changed
+> paths that are symlinks or submodules are left out, glob patterns never match or
+> descend into symlinks, patterns that name `.git` (in any case) are rejected and
+> wildcards never enter it, and files are read only when no part of their path below
+> the repository root is a symlink or `.git`. A pull request therefore cannot make a
+> check print another file, such as `.git/config` with the checkout's credentials.
 
 > **Command settings.** Settings that hold a command line, such as the command a
 > database check uses to apply migrations, are run directly and never through a shell.

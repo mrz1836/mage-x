@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"syscall"
@@ -78,18 +79,27 @@ func MatchGlob(pattern, p string) bool {
 // leading directories include a symlink matches nothing, so a check never reads
 // outside root (e.g. a link to /etc/hosts or .git/config). Read the results
 // with ReadRegularFile to keep that guarantee.
-// - .git directories are never entered and directories are never returned
+// - Nothing inside .git is ever matched: a pattern with a .git segment is
+// invalid, and walks never enter a .git directory. Both checks ignore case,
+// so .GIT cannot reach it on a case-insensitive file system either.
+// Directories are never returned.
+// - root itself may be a symlink; it is resolved before walking
 func ExpandGlobs(root string, patterns []string) ([]string, error) {
 	if err := validateGlobs(patterns); err != nil {
 		return nil, err
 	}
-	info, err := os.Stat(root)
+	resolved, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s: %w", errGlobRootPath, root, err)
+	}
+	info, err := os.Stat(resolved)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s: %w", errGlobRootPath, root, err)
 	}
 	if !info.IsDir() {
 		return nil, fmt.Errorf("%w: %s", errGlobRootDir, root)
 	}
+	root = resolved
 
 	found := make(map[string]struct{})
 	for _, pattern := range patterns {
@@ -141,10 +151,15 @@ func expandGlob(root, pattern string, found map[string]struct{}) error {
 			}
 			return walkErr
 		}
-		if entry.IsDir() {
-			if entry.Name() == ".git" {
+		if isGitDirName(entry.Name()) {
+			// A .git directory holds the repository's config, which may carry a
+			// CI token; a .git file (submodules, worktrees) only points at one.
+			if entry.IsDir() {
 				return fs.SkipDir
 			}
+			return nil
+		}
+		if entry.IsDir() {
 			return nil
 		}
 		// Symlinks, devices, sockets, and pipes are never returned.
@@ -177,7 +192,7 @@ func expandGlob(root, pattern string, found map[string]struct{}) error {
 // Returns:
 // - The patterns in order; empty for a blank list
 // - An error naming the first invalid pattern: malformed syntax, an absolute
-// path, or a ".." segment
+// path, a ".." segment, or a .git segment (in any case)
 func ParseGlobList(s string) ([]string, error) {
 	fields := strings.FieldsFunc(s, func(r rune) bool {
 		return r == ',' || r == '\n' || r == '\r'
@@ -206,7 +221,8 @@ func validateGlobs(patterns []string) error {
 	return nil
 }
 
-// validateGlob rejects empty, absolute, parent-relative, and malformed patterns.
+// validateGlob rejects empty, absolute, parent-relative, and malformed
+// patterns, and patterns that name a .git directory.
 func validateGlob(pattern string) error {
 	normalized := strings.ReplaceAll(strings.TrimSpace(pattern), `\`, "/")
 	switch {
@@ -222,6 +238,9 @@ func validateGlob(pattern string) error {
 	for _, segment := range segments {
 		if segment == ".." {
 			return fmt.Errorf("%w: %q must not contain \"..\"", errGlobInvalid, pattern)
+		}
+		if isGitDirName(segment) {
+			return fmt.Errorf("%w: %q must not reach into .git", errGlobInvalid, pattern)
 		}
 		if segment == globStar {
 			continue
@@ -314,7 +333,8 @@ func hasDriveLetter(p string) bool {
 // directories below root is a symlink, or rel is not a regular file (callers
 // can test for it with errors.Is to skip the file with a notice); an error
 // wrapping fs.ErrNotExist when it does not exist; or an error for an absolute
-// path or one containing ".."
+// path, one containing "..", or one with a .git segment in any case (the
+// repository's config may hold a CI token)
 func ReadRegularFile(root, rel string) (data []byte, err error) {
 	segments, err := splitRelativePath(rel)
 	if err != nil {
@@ -363,18 +383,22 @@ func ReadRegularFile(root, rel string) (data []byte, err error) {
 }
 
 // splitRelativePath splits a slash-separated relative path, rejecting absolute
-// paths and ".." segments and dropping empty and "." segments.
+// paths, ".." segments, and .git segments, and dropping empty and "." segments.
+// On Windows a backslash also separates segments, as it does for the OS.
 func splitRelativePath(rel string) ([]string, error) {
 	if rel == "" || strings.HasPrefix(rel, "/") || filepath.IsAbs(rel) || hasDriveLetter(rel) {
 		return nil, fmt.Errorf("%w: %q must be a relative path", errRelativePath, rel)
 	}
+	isSeparator := func(r rune) bool { return r == '/' || (r == '\\' && runtime.GOOS == OSWindows) }
 	segments := make([]string, 0, strings.Count(rel, "/")+1)
-	for _, segment := range strings.Split(rel, "/") {
-		switch segment {
-		case "", ".":
+	for _, segment := range strings.FieldsFunc(rel, isSeparator) {
+		switch {
+		case segment == ".":
 			continue
-		case "..":
+		case segment == "..":
 			return nil, fmt.Errorf("%w: %q must not contain \"..\"", errRelativePath, rel)
+		case isGitDirName(segment):
+			return nil, fmt.Errorf("%w: %q must not reach into .git", errRelativePath, rel)
 		}
 		segments = append(segments, segment)
 	}
@@ -401,6 +425,17 @@ func lstatInRoot(root string, segments []string) (fs.FileInfo, error) {
 		}
 	}
 	return info, nil
+}
+
+// isGitDirName reports whether a path segment names a .git directory. It
+// ignores case, because .GIT opens .git on case-insensitive file systems, and
+// it ignores what Windows drops when it resolves a name: trailing dots and
+// spaces, and an NTFS stream suffix after a colon.
+func isGitDirName(segment string) bool {
+	if i := strings.IndexByte(segment, ':'); i >= 0 {
+		segment = segment[:i]
+	}
+	return strings.EqualFold(strings.TrimRight(segment, ". "), ".git")
 }
 
 // isMissingPath reports whether err means the path does not exist, including

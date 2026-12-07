@@ -274,3 +274,113 @@ func TestExpandGlobsErrors(t *testing.T) {
 	_, err = ExpandGlobs(root, []string{"[z-"})
 	require.ErrorIs(t, err, errGlobInvalid)
 }
+
+// gitDirTree writes a tree whose .git/config holds a token, as actions/checkout
+// leaves it, plus a nested .git file and ordinary files.
+func gitDirTree(t *testing.T, gitDirName string) string {
+	t.Helper()
+	root := t.TempDir()
+	writeGlobTree(t, root,
+		gitDirName+"/config",
+		gitDirName+"/hooks/pre-commit.sql",
+		"sub/.git",
+		"sub/config",
+		"db/a.sql",
+	)
+	full := filepath.Join(root, gitDirName, "config")
+	require.NoError(t, os.WriteFile(full, []byte("[http]\n\textraheader = AUTHORIZATION: basic SECRET\n"), 0o600))
+	return root
+}
+
+func TestExpandGlobsNeverReachesGitDir(t *testing.T) {
+	root := gitDirTree(t, ".git")
+
+	// Patterns that name .git, in any case or Windows spelling, are invalid.
+	for _, pattern := range []string{
+		".git/config", ".GIT/*", ".Git/**", "sub/.git", "x/.git/config", `.git\config`,
+		".git./config", ".git /config", ".git:stream/config",
+	} {
+		t.Run("rejects "+pattern, func(t *testing.T) {
+			_, err := ExpandGlobs(root, []string{pattern})
+			require.ErrorIs(t, err, errGlobInvalid)
+			assert.False(t, MatchGlob(pattern, ".git/config"))
+			_, err = ParseGlobList(pattern)
+			require.ErrorIs(t, err, errGlobInvalid)
+		})
+	}
+
+	// Wildcards never descend into .git or return a .git file.
+	tests := map[string][]string{
+		"**/config":   {"sub/config"},
+		"*/config":    {"sub/config"},
+		".gi?/config": {},
+		".[Gg]it/**":  {},
+		"**/*.sql":    {"db/a.sql"},
+		"**":          {"db/a.sql", "sub/config"},
+	}
+	for pattern, want := range tests {
+		t.Run("walks "+pattern, func(t *testing.T) {
+			got, err := ExpandGlobs(root, []string{pattern})
+			require.NoError(t, err)
+			assert.Equal(t, want, got)
+		})
+	}
+}
+
+func TestExpandGlobsSkipsGitDirInAnyCase(t *testing.T) {
+	// A directory spelled .GIT on disk is skipped too: on a case-insensitive
+	// file system it is the repository's .git.
+	root := gitDirTree(t, ".GIT")
+
+	got, err := ExpandGlobs(root, []string{"**/config", "**/*.sql"})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"db/a.sql", "sub/config"}, got)
+}
+
+func TestReadRegularFileRefusesGitDir(t *testing.T) {
+	root := gitDirTree(t, ".git")
+
+	for _, rel := range []string{".git/config", ".GIT/config", ".Git/config", "sub/.git", "./.git/config", ".git./config"} {
+		t.Run(rel, func(t *testing.T) {
+			data, err := ReadRegularFile(root, rel)
+			require.ErrorIs(t, err, errRelativePath)
+			assert.NotContains(t, string(data), "SECRET")
+		})
+	}
+
+	data, err := ReadRegularFile(root, "sub/config")
+	require.NoError(t, err)
+	assert.Equal(t, "sub/config", string(data))
+}
+
+func TestExpandGlobsResolvesSymlinkedRoot(t *testing.T) {
+	if runtime.GOOS == OSWindows {
+		t.Skip("symlinks need extra privileges on Windows")
+	}
+	realRoot := t.TempDir()
+	writeGlobTree(t, realRoot, "db/a.sql", "db/nested/b.sql")
+	link := filepath.Join(t.TempDir(), "link")
+	require.NoError(t, os.Symlink(realRoot, link))
+
+	for _, pattern := range []string{"db/*.sql", "**/*.sql"} {
+		got, err := ExpandGlobs(link, []string{pattern})
+		require.NoError(t, err)
+		assert.Contains(t, got, "db/a.sql", pattern)
+	}
+	got, err := ExpandGlobs(link, []string{"**/*.sql"})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"db/a.sql", "db/nested/b.sql"}, got)
+
+	data, err := ReadRegularFile(link, "db/a.sql")
+	require.NoError(t, err)
+	assert.Equal(t, "db/a.sql", string(data))
+}
+
+func TestIsGitDirName(t *testing.T) {
+	for _, name := range []string{".git", ".GIT", ".Git", ".git.", ".git ", ".git. .", ".git:$INDEX_ALLOCATION"} {
+		assert.True(t, isGitDirName(name), name)
+	}
+	for _, name := range []string{"git", ".gitignore", ".github", "a.git", "..git", ".git2", ".gitattributes", "."} {
+		assert.False(t, isGitDirName(name), name)
+	}
+}
