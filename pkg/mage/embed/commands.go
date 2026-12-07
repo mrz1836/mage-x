@@ -564,8 +564,10 @@ func getPostgresCommands() []CommandDef {
 				"repository path>), published on 127.0.0.1 only, with a tmpfs on\n" +
 				"/var/lib/postgresql and on every VOLUME the image declares, so nothing is\n" +
 				"written to disk.\n\n" +
-				"A running container with the same settings is reused; a stopped, paused, or\n" +
-				"outdated one is recreated. postgres:up then waits until PostgreSQL is ready,\n" +
+				"Runs take turns through a lock file, so a second postgres:up waits until the\n" +
+				"first has finished setting the container up. A running container with the\n" +
+				"same settings is reused; a stopped, paused, half-created, or outdated one is\n" +
+				"recreated. postgres:up then waits until PostgreSQL is ready,\n" +
 				"creates the extensions, runs the init SQL files (new containers only), and\n" +
 				"exports the URL like postgres:setup. Progress goes to stderr; locally the only\n" +
 				"stdout line is export DATABASE_URL='...', so eval \"$(magex postgres:up)\" sets\n" +
@@ -611,7 +613,9 @@ func getPostgresCommands() []CommandDef {
 				"cannot replace it), then remove the container if this run created it, also\n" +
 				"when the tests fail or are interrupted. A container it reused, e.g. from\n" +
 				"postgres:up, is left running. The exit status is 1 when the tests or the\n" +
-				"setup fail.\n\n" +
+				"setup fail. Concurrent runs in one checkout share the container, and the\n" +
+				"one that created it removes it when done: use keep=true there, or separate\n" +
+				"checkouts.\n\n" +
 				"Parameters:\n" +
 				"  target=<test target>  test (default) or test:<name>, e.g. target=test:race\n" +
 				"  keep=true             leave the container running afterwards\n" +

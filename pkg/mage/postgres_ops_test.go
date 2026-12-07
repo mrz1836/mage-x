@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -237,6 +238,41 @@ type pgTestEnv struct {
 	sleeps   []time.Duration
 	probes   []string
 	probeErr error
+
+	// locks records lock events as "lock <file>@<calls so far>" and
+	// "unlock <file>@<calls so far>"; lockBusy makes the fake report a holder
+	// before granting the lock, and lockErr makes it fail.
+	locks    []string
+	lockBusy bool
+	lockErr  error
+}
+
+// pgFakeUnlocker records the release of a fake lock.
+type pgFakeUnlocker struct {
+	e    *pgTestEnv
+	file string
+}
+
+// Unlock implements unlocker.
+func (u pgFakeUnlocker) Unlock() error {
+	u.e.locks = append(u.e.locks, fmt.Sprintf("unlock %s@%d", u.file, len(u.e.docker.kinds())))
+	return nil
+}
+
+// lock implements postgresOps.lock.
+func (e *pgTestEnv) lock(_ context.Context, path string, timeout time.Duration, onWait func(holder string)) (unlocker, error) {
+	if timeout != postgresLockTimeout {
+		return nil, fmt.Errorf("%w: unexpected lock timeout %s", errPgTestExit, timeout)
+	}
+	if e.lockBusy {
+		onWait("pid 4242 since 2026-12-06T20:30:00Z")
+	}
+	if e.lockErr != nil {
+		return nil, e.lockErr
+	}
+	file := filepath.Base(path)
+	e.locks = append(e.locks, fmt.Sprintf("lock %s@%d", file, len(e.docker.kinds())))
+	return pgFakeUnlocker{e: e, file: file}, nil
 }
 
 // newPgTestEnv returns fakes with docker on PATH and nothing else.
@@ -269,14 +305,33 @@ func newPgTestEnv(t *testing.T) *pgTestEnv {
 		magex:  func() (string, error) { return "/opt/bin/magex", nil },
 		getenv: func(name string) string { return e.env[name] },
 		random: bytes.NewReader(bytes.Repeat([]byte{0xab}, 64)),
+		lock:   e.lock,
 		loadedFrom: func(name string) (string, bool) {
 			file, ok := e.loaded[name]
 			return file, ok
 		},
-		stdout: e.stdout,
-		stderr: e.stderr,
+		stateDir: filepath.Join(t.TempDir(), "locks"),
+		stdout:   e.stdout,
+		stderr:   e.stderr,
 	}
 	return e
+}
+
+// markSetupFinished records, like a completed postgres:up, that the fake
+// container finished its setup.
+func (e *pgTestEnv) markSetupFinished(t *testing.T, cfg PostgresConfig) {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(e.ops.stateDir, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(e.ops.stateDir, cfg.ContainerName()+".ready"), []byte(pgTestContainerID+"\n"), 0o600))
+}
+
+// setupMarker returns the recorded setup marker, or "" when there is none.
+func (e *pgTestEnv) setupMarker(cfg PostgresConfig) string {
+	data, err := os.ReadFile(filepath.Join(e.ops.stateDir, cfg.ContainerName()+".ready"))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
 }
 
 // pgTestConfig returns a valid config with the defaults, three health checks
@@ -326,10 +381,13 @@ func TestPostgresUpCreatesLoopbackTmpfsContainer(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.Equal(t, postgresUpResult{created: true, id: pgTestContainerID}, result)
-	assert.Equal(t, []string{"inspect", "image", "create", "start", CmdPgIsReady, CmdPsql, CmdPsql}, e.docker.kinds())
+	assert.Equal(t, []string{"inspect", "image", "create", "start", CmdPgIsReady, CmdPsql, CmdPsql, "inspect"}, e.docker.kinds())
+	assert.Equal(t, []string{"lock " + name + ".lock@0", "unlock " + name + ".lock@8"}, e.locks,
+		"the lock covers every step from the first inspect to the final check")
 	calls := e.docker.calls
 
 	assert.Equal(t, []string{"container", "inspect", name}, calls[0].args)
+	assert.Equal(t, []string{"container", "inspect", name}, calls[7].args, "the name still points at this run's container")
 	assert.Equal(t, []string{"image", "inspect", "--format", "{{json .Config.Volumes}}", DefaultPostgresImage}, calls[1].args)
 
 	create := calls[2]
@@ -347,17 +405,18 @@ func TestPostgresUpCreatesLoopbackTmpfsContainer(t *testing.T) {
 	assert.Equal(t, []string{"start", pgTestContainerID}, calls[3].args, "the container is started by id")
 
 	ready := calls[4]
-	assert.Equal(t, []string{"exec", name, "pg_isready", "-p", "5432", "-h", "127.0.0.1", "-U", "test", "-d", "test", "-t", "5"}, ready.args)
+	assert.Equal(t, []string{"exec", pgTestContainerID, "pg_isready", "-p", "5432", "-h", "127.0.0.1", "-U", "test", "-d", "test", "-t", "5"}, ready.args,
+		"after docker create every step addresses the container by id")
 	assert.Equal(t, 7*time.Second, ready.timeout)
 	assert.Equal(t, []string{"127.0.0.1:5432"}, e.probes, "the published port is probed from this machine")
 
 	extensions := calls[5]
-	assert.Equal(t, pgPsqlInContainer(name, "test"), extensions.args)
+	assert.Equal(t, pgPsqlInContainer(pgTestContainerID, "test"), extensions.args)
 	assert.Equal(t, []string{"PGPASSWORD=test"}, extensions.env)
 	assert.Equal(t, "SET client_min_messages = warning;\nCREATE EXTENSION IF NOT EXISTS \"pgcrypto\";\nCREATE EXTENSION IF NOT EXISTS \"uuid-ossp\";\n", extensions.stdin)
 
 	initSQL := calls[6]
-	assert.Equal(t, pgPsqlInContainer(name, "test"), initSQL.args)
+	assert.Equal(t, pgPsqlInContainer(pgTestContainerID, "test"), initSQL.args)
 	assert.Equal(t, "CREATE TABLE widgets (id int);\n", initSQL.stdin)
 
 	for _, call := range calls {
@@ -420,7 +479,7 @@ func TestPostgresUpPullsMissingImageWithProgressOnStderr(t *testing.T) {
 	_, err := e.ops.up(t.Context(), pgTestConfig(t), true)
 
 	require.NoError(t, err)
-	assert.Equal(t, []string{"inspect", "image", "pull", "image", "create", "start", CmdPgIsReady}, e.docker.kinds())
+	assert.Equal(t, []string{"inspect", "image", "pull", "image", "create", "start", CmdPgIsReady, "inspect"}, e.docker.kinds())
 	assert.Equal(t, []string{"pull", DefaultPostgresImage}, e.docker.callsOf("pull")[0].args)
 	assert.Contains(t, e.stderr.String(), "Pulling from library/postgres")
 	assert.Equal(t, pgExportLine, e.stdout.String(), "pull progress stays off stdout")
@@ -439,7 +498,7 @@ func TestPostgresUpPassesInitDBArgsAndCustomPort(t *testing.T) {
 	assert.Contains(t, strings.Join(create.args, " "), "--publish 127.0.0.1:55432:5432")
 	assert.Equal(t, []string{"--env", "POSTGRES_INITDB_ARGS", DefaultPostgresImage}, create.args[len(create.args)-3:])
 	assert.Contains(t, create.env, "POSTGRES_INITDB_ARGS=--encoding=UTF8 --locale=C")
-	assert.Equal(t, []string{"exec", cfg.ContainerName(), "pg_isready", "-p", "5432", "-h", "127.0.0.1", "-U", "test", "-d", "test", "-t", "5"},
+	assert.Equal(t, []string{"exec", pgTestContainerID, "pg_isready", "-p", "5432", "-h", "127.0.0.1", "-U", "test", "-d", "test", "-t", "5"},
 		e.docker.callsOf(CmdPgIsReady)[0].args, "inside the container the check is over TCP on port 5432 whatever the host port")
 	assert.Equal(t, []string{"127.0.0.1:55432"}, e.probes, "the host probe uses the published port")
 	assert.Equal(t, "export DATABASE_URL='postgres://test:test@127.0.0.1:55432/test?sslmode=disable'\n", e.stdout.String())
@@ -452,12 +511,15 @@ func TestPostgresUpReusesMatchingContainer(t *testing.T) {
 	pgWriteFile(t, cfg.RepoRoot, "init.sql", "CREATE TABLE widgets (id int);\n")
 	cfg.InitSQL = []string{"init.sql"}
 	e.docker.setContainer(true, "running", pgOwnedLabels(pgFingerprint(t, cfg)))
+	e.markSetupFinished(t, cfg)
 
 	result, err := e.ops.up(t.Context(), cfg, true)
 
 	require.NoError(t, err)
-	assert.False(t, result.created)
-	assert.Equal(t, []string{"inspect", CmdPgIsReady, CmdPsql}, e.docker.kinds(), "no new container, and the init SQL does not run twice")
+	assert.Equal(t, postgresUpResult{id: pgTestContainerID}, result)
+	assert.Equal(t, []string{"inspect", CmdPgIsReady, CmdPsql, "inspect"}, e.docker.kinds(), "no new container, and the init SQL does not run twice")
+	assert.Equal(t, []string{"lock " + cfg.ContainerName() + ".lock@0", "unlock " + cfg.ContainerName() + ".lock@4"}, e.locks)
+	assert.Equal(t, pgPsqlInContainer(pgTestContainerID, "test"), e.docker.callsOf(CmdPsql)[0].args, "the reused container is addressed by id")
 	assert.Equal(t, "SET client_min_messages = warning;\nCREATE EXTENSION IF NOT EXISTS \"pgcrypto\";\n", e.docker.callsOf(CmdPsql)[0].stdin)
 	assert.Contains(t, e.stderr.String(), "Reusing running container "+cfg.ContainerName())
 	assert.Contains(t, e.stderr.String(), "Skipping MAGE_X_POSTGRES_INIT_SQL")
@@ -475,6 +537,8 @@ func TestPostgresUpRecreatesOutdatedContainer(t *testing.T) {
 	}{
 		{name: "settings changed", running: true, status: "running", config: "0000000000000000", reason: "its settings changed"},
 		{name: "stopped", running: false, status: "exited", reason: "it is not running (exited)"},
+		{name: "created by a run that crashed", running: false, status: "created", reason: "it is not running (created)"},
+		{name: "dead", running: false, status: "dead", reason: "it is not running (dead)"},
 		{name: "paused", running: true, paused: true, status: "paused", reason: "it is paused"},
 	}
 
@@ -493,7 +557,8 @@ func TestPostgresUpRecreatesOutdatedContainer(t *testing.T) {
 
 			require.NoError(t, err)
 			assert.True(t, result.created)
-			assert.Equal(t, []string{"inspect", "rm", "image", "create", "start", CmdPgIsReady}, e.docker.kinds())
+			assert.Equal(t, []string{"inspect", "rm", "image", "create", "start", CmdPgIsReady, "inspect"}, e.docker.kinds())
+			assert.Equal(t, []string{"lock " + cfg.ContainerName() + ".lock@0", "unlock " + cfg.ContainerName() + ".lock@7"}, e.locks)
 			assert.Equal(t, []string{"rm", "--force", "--volumes", pgTestContainerID}, e.docker.callsOf("rm")[0].args, "removed by id")
 			assert.Contains(t, e.stderr.String(), "Recreating container "+cfg.ContainerName()+" because "+tt.reason)
 			assert.Equal(t, fingerprint, e.docker.labels[postgresConfigLabel])
@@ -514,78 +579,93 @@ func TestPostgresUpRefusesForeignContainer(t *testing.T) {
 	assert.Empty(t, e.stdout.String())
 }
 
-func TestPostgresUpJoinsContainerCreatedConcurrently(t *testing.T) {
+func TestPostgresUpRecordsFinishedSetupOnlyOnSuccess(t *testing.T) {
 	e := newPgTestEnv(t)
 	cfg := pgTestConfig(t)
-	e.docker.respond = func(call pgCall) (pgResponse, bool) {
-		if call.kind() != "create" {
-			return pgResponse{}, false
-		}
-		// Another postgres:up created the container first.
-		e.docker.setContainer(false, "created", pgOwnedLabels(pgFingerprint(t, cfg)))
-		return pgResponse{
-			stderr: `Error response from daemon: Conflict. The container name "/` + cfg.ContainerName() + `" is already in use by container "` + pgTestContainerID + `".` + "\n",
-			err:    errPgTestExit,
-		}, true
-	}
 
-	result, err := e.ops.up(t.Context(), cfg, true)
-
+	_, err := e.ops.up(t.Context(), cfg, true)
 	require.NoError(t, err)
-	assert.False(t, result.created, "the other run owns the container")
-	assert.Equal(t, []string{"inspect", "image", "create", "inspect", CmdPgIsReady}, e.docker.kinds())
-	assert.NotContains(t, e.docker.kinds(), "rm", "the winner's container is never removed")
-	assert.Contains(t, e.stderr.String(), "Another magex run just created container")
-	assert.Equal(t, pgExportLine, e.stdout.String())
+	assert.Equal(t, pgTestContainerID, e.setupMarker(cfg), "a finished setup is recorded with the container id")
+
+	failing := newPgTestEnv(t)
+	failing.docker.fail[CmdPgIsReady] = pgResponse{stdout: "no response\n", err: errPgTestExit}
+	_, err = failing.ops.up(t.Context(), cfg, true)
+	require.ErrorIs(t, err, errPostgresNotReady)
+	assert.Empty(t, failing.setupMarker(cfg), "a failed setup records nothing")
 }
 
-func TestPostgresUpWaitsForConcurrentContainerToAppear(t *testing.T) {
-	e := newPgTestEnv(t)
-	cfg := pgTestConfig(t)
-	inspections := 0
-	e.docker.respond = func(call pgCall) (pgResponse, bool) {
-		switch call.kind() {
-		case "create":
-			// Docker reserved the name for another run's container, which is not
-			// inspectable yet.
-			return pgResponse{stderr: "Error response from daemon: Conflict. The container name is already in use by container \"x\".\n", err: errPgTestExit}, true
-		case "inspect":
-			inspections++
-			if inspections == 4 {
-				e.docker.setContainer(true, "running", pgOwnedLabels(pgFingerprint(t, cfg)))
-			}
+func TestPostgresUpRecreatesContainerWhoseSetupNeverFinished(t *testing.T) {
+	for _, marker := range []string{"", "a-container-id-from-an-earlier-run"} {
+		e := newPgTestEnv(t)
+		cfg := pgTestConfig(t)
+		pgWriteFile(t, cfg.RepoRoot, "init.sql", "CREATE TABLE seeded (id int);\n")
+		cfg.InitSQL = []string{"init.sql"}
+		// A run created and started the container, then was killed during its
+		// init SQL: the container runs with matching settings, unfinished.
+		e.docker.setContainer(true, "running", pgOwnedLabels(pgFingerprint(t, cfg)))
+		if marker != "" {
+			require.NoError(t, os.MkdirAll(e.ops.stateDir, 0o750))
+			require.NoError(t, os.WriteFile(filepath.Join(e.ops.stateDir, cfg.ContainerName()+".ready"), []byte(marker), 0o600))
 		}
-		return pgResponse{}, false
+
+		result, err := e.ops.up(t.Context(), cfg, true)
+
+		require.NoError(t, err)
+		assert.True(t, result.created)
+		assert.Equal(t, []string{"inspect", "rm", "image", "create", "start", CmdPgIsReady, CmdPsql, "inspect"}, e.docker.kinds())
+		assert.Contains(t, e.stderr.String(), "because its setup never finished")
+		assert.Equal(t, "CREATE TABLE seeded (id int);\n", e.docker.callsOf(CmdPsql)[0].stdin, "the init SQL runs on the new container")
+		assert.Equal(t, pgTestContainerID, e.setupMarker(cfg))
 	}
-
-	result, err := e.ops.up(t.Context(), cfg, true)
-
-	require.NoError(t, err)
-	assert.False(t, result.created)
-	assert.Equal(t, []string{"inspect", "image", "create", "inspect", "inspect", "inspect", CmdPgIsReady}, e.docker.kinds())
-	assert.Equal(t, []time.Duration{250 * time.Millisecond, 250 * time.Millisecond}, e.sleeps)
 }
 
-func TestPostgresUpGivesUpWaitingForConcurrentContainer(t *testing.T) {
+func TestPostgresUpWarnsWhenItCannotRecordFinishedSetup(t *testing.T) {
 	e := newPgTestEnv(t)
-	e.docker.fail["create"] = pgResponse{stderr: "Error response from daemon: Conflict. The container name is already in use by container \"x\".\n", err: errPgTestExit}
+	blocker := filepath.Join(t.TempDir(), "file")
+	require.NoError(t, os.WriteFile(blocker, nil, 0o600))
+	e.ops.stateDir = filepath.Join(blocker, "locks")
 
 	_, err := e.ops.up(t.Context(), pgTestConfig(t), true)
 
-	require.ErrorIs(t, err, errPostgresNameConflict)
-	assert.Len(t, e.docker.callsOf("inspect"), 1+postgresConflictInspectAttempts)
-	assert.Len(t, e.sleeps, postgresConflictInspectAttempts-1)
-	assert.NotContains(t, e.docker.kinds(), "rm")
+	require.NoError(t, err, "the container is usable; only its reuse is lost")
+	assert.Contains(t, e.stderr.String(), "the next postgres:up will recreate it")
+	assert.Equal(t, pgExportLine, e.stdout.String())
 }
 
-func TestPostgresUpReportsConflictingContainerWithOtherSettings(t *testing.T) {
+func TestPostgresUpWaitsForAnotherRunHoldingTheLock(t *testing.T) {
+	e := newPgTestEnv(t)
+	e.lockBusy = true
+	cfg := pgTestConfig(t)
+
+	_, err := e.ops.up(t.Context(), cfg, true)
+
+	require.NoError(t, err)
+	assert.Contains(t, e.stderr.String(),
+		"postgres: Waiting for another magex run (pid 4242 since 2026-12-06T20:30:00Z) to finish setting up "+cfg.ContainerName())
+	assert.Equal(t, pgExportLine, e.stdout.String())
+}
+
+func TestPostgresUpReportsLockFailure(t *testing.T) {
+	e := newPgTestEnv(t)
+	e.lockErr = errFileLockTimeout
+
+	_, err := e.ops.up(t.Context(), pgTestConfig(t), true)
+
+	require.ErrorIs(t, err, errFileLockTimeout)
+	assert.Contains(t, err.Error(), "lock container magex-pg-")
+	assert.Empty(t, e.docker.kinds(), "nothing runs without the lock")
+	assert.Empty(t, e.stdout.String())
+}
+
+func TestPostgresUpReportsNameConflictUnderTheLock(t *testing.T) {
 	e := newPgTestEnv(t)
 	cfg := pgTestConfig(t)
 	e.docker.respond = func(call pgCall) (pgResponse, bool) {
 		if call.kind() != "create" {
 			return pgResponse{}, false
 		}
-		e.docker.setContainer(true, "running", pgOwnedLabels("ffffffffffffffff"))
+		// Something that ignores magex's lock created the container.
+		e.docker.setContainer(true, "running", pgOwnedLabels(pgFingerprint(t, cfg)))
 		return pgResponse{stderr: "Error response from daemon: Conflict. The container name is already in use by container \"x\".\n", err: errPgTestExit}, true
 	}
 
@@ -593,7 +673,48 @@ func TestPostgresUpReportsConflictingContainerWithOtherSettings(t *testing.T) {
 
 	require.ErrorIs(t, err, errPostgresNameConflict)
 	assert.Contains(t, err.Error(), "run magex postgres:down and try again")
-	assert.Equal(t, []string{"inspect", "image", "create", "inspect"}, e.docker.kinds())
+	assert.Equal(t, []string{"inspect", "image", "create"}, e.docker.kinds(), "the other container is never removed")
+	assert.Equal(t, []string{"lock " + cfg.ContainerName() + ".lock@0", "unlock " + cfg.ContainerName() + ".lock@3"}, e.locks,
+		"the lock is released on failure")
+}
+
+func TestPostgresUpFailsWhenItsContainerIsReplaced(t *testing.T) {
+	e := newPgTestEnv(t)
+	cfg := pgTestConfig(t)
+	const otherID = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+	inspections := 0
+	e.docker.respond = func(call pgCall) (pgResponse, bool) {
+		if call.kind() == "inspect" {
+			inspections++
+			if inspections == 2 {
+				// Something that ignores magex's lock replaced the container.
+				e.docker.id = otherID
+			}
+		}
+		return pgResponse{}, false
+	}
+
+	_, err := e.ops.up(t.Context(), cfg, true)
+
+	require.ErrorIs(t, err, errPostgresContainerReplaced)
+	assert.Contains(t, err.Error(), "no longer names container "+pgTestContainerID[:12])
+	assert.Equal(t, []string{"inspect", "image", "create", "start", CmdPgIsReady, "inspect", "rm"}, e.docker.kinds())
+	assert.Equal(t, []string{"rm", "--force", "--volumes", pgTestContainerID}, e.docker.callsOf("rm")[0].args, "only this run's container is removed")
+	assert.Empty(t, e.stdout.String(), "nothing is exported")
+}
+
+func TestPostgresUpRemovesContainerWhoseIDIsUnreadable(t *testing.T) {
+	e := newPgTestEnv(t)
+	cfg := pgTestConfig(t)
+	e.docker.fail["create"] = pgResponse{stdout: "WARNING: the image's platform does not match\n"}
+
+	_, err := e.ops.up(t.Context(), cfg, true)
+
+	require.ErrorIs(t, err, errPostgresInspect)
+	assert.Contains(t, err.Error(), "instead of a container id")
+	assert.Equal(t, []string{"inspect", "image", "create", "rm"}, e.docker.kinds())
+	assert.Equal(t, []string{"rm", "--force", "--volumes", cfg.ContainerName()}, e.docker.callsOf("rm")[0].args,
+		"under the lock the name is this run's, so it is removed by name")
 }
 
 func TestPostgresUpReportsBusyPortAndRemovesCreatedContainerByID(t *testing.T) {
@@ -650,13 +771,14 @@ func TestPostgresUpRemovesContainerWhenNeverReady(t *testing.T) {
 	require.ErrorIs(t, err, errPostgresNotReady)
 	msg := err.Error()
 	assert.Contains(t, msg, "127.0.0.1:5432 after 3 checks 1s apart")
-	assert.Contains(t, msg, "pg_isready, then 127.0.0.1:5432 output: 127.0.0.1:5432 - no response")
+	assert.Contains(t, msg, "last docker exec 0123456789ab pg_isready, then 127.0.0.1:5432 output: 127.0.0.1:5432 - no response")
+	assert.Contains(t, msg, "last lines of `docker logs 0123456789ab`")
 	assert.Contains(t, msg, "FATAL:  could not create shared memory segment")
 	assert.Contains(t, msg, EnvPostgresHealthRetries)
 	assert.Equal(t, []string{"inspect", "image", "create", "start", CmdPgIsReady, CmdPgIsReady, CmdPgIsReady, "logs", "rm"}, e.docker.kinds())
 	assert.Equal(t, []time.Duration{time.Second, time.Second}, e.sleeps)
 	assert.Empty(t, e.probes, "the host is probed only once the container is ready")
-	assert.Equal(t, []string{"logs", "--tail", "20", cfg.ContainerName()}, e.docker.callsOf("logs")[0].args)
+	assert.Equal(t, []string{"logs", "--tail", "20", pgTestContainerID}, e.docker.callsOf("logs")[0].args)
 	assert.Equal(t, []string{"rm", "--force", "--volumes", pgTestContainerID}, e.docker.callsOf("rm")[0].args)
 	assert.Empty(t, e.stdout.String(), "nothing is exported after a failure")
 }
@@ -710,7 +832,7 @@ func TestPostgresUpWarnings(t *testing.T) {
 
 		require.NoError(t, err)
 		assert.Contains(t, e.stderr.String(), "MAGE_X_POSTGRES_CONTAINER is set, but postgres:up ignores it")
-		assert.Equal(t, cfg.ContainerName(), e.docker.callsOf(CmdPgIsReady)[0].args[1])
+		assert.Equal(t, pgTestContainerID, e.docker.callsOf(CmdPgIsReady)[0].args[1], "postgres:up's own container, not svc123")
 	})
 
 	t.Run("env file sets the URL variable", func(t *testing.T) {
@@ -886,7 +1008,29 @@ func TestPostgresSetupFindsMatchingUpContainer(t *testing.T) {
 	require.NoError(t, e.ops.setupStandalone(t.Context(), cfg))
 
 	assert.Equal(t, []string{"inspect", CmdPgIsReady, CmdPsql}, e.docker.kinds())
-	assert.Equal(t, pgPsqlInContainer(cfg.ContainerName(), "test"), e.docker.callsOf(CmdPsql)[0].args)
+	assert.Equal(t, pgPsqlInContainer(pgTestContainerID, "test"), e.docker.callsOf(CmdPsql)[0].args, "addressed by id")
+	assert.Equal(t, []string{"lock " + cfg.ContainerName() + ".lock@0", "unlock " + cfg.ContainerName() + ".lock@3"}, e.locks,
+		"postgres:setup holds the postgres:up lock while it works on that container")
+}
+
+func TestPostgresSetupWithConfiguredContainerTakesNoLock(t *testing.T) {
+	e := newPgTestEnv(t)
+	cfg := pgTestConfig(t)
+	cfg.Container = "svc123"
+
+	require.NoError(t, e.ops.setupStandalone(t.Context(), cfg))
+
+	assert.Empty(t, e.locks)
+}
+
+func TestPostgresSetupReportsLockFailure(t *testing.T) {
+	e := newPgTestEnv(t)
+	e.lockErr = errFileLockTimeout
+
+	err := e.ops.setupStandalone(t.Context(), pgTestConfig(t))
+
+	require.ErrorIs(t, err, errFileLockTimeout)
+	assert.Empty(t, e.docker.kinds())
 }
 
 func TestPostgresSetupSkipsUpContainerWithOtherSettings(t *testing.T) {
@@ -1065,6 +1209,23 @@ func TestPostgresDown(t *testing.T) {
 	}
 }
 
+func TestPostgresDownHoldsTheLock(t *testing.T) {
+	e := newPgTestEnv(t)
+	e.lockBusy = true
+	cfg := pgTestConfig(t)
+	e.docker.setContainer(true, "running", pgOwnedLabels("x"))
+
+	require.NoError(t, e.ops.down(t.Context(), cfg))
+
+	assert.Equal(t, []string{"lock " + cfg.ContainerName() + ".lock@0", "unlock " + cfg.ContainerName() + ".lock@2"}, e.locks)
+	assert.Contains(t, e.stderr.String(), "Waiting for another magex run (pid 4242")
+
+	e2 := newPgTestEnv(t)
+	e2.lockErr = errFileLockTimeout
+	require.ErrorIs(t, e2.ops.down(t.Context(), cfg), errFileLockTimeout)
+	assert.Empty(t, e2.docker.kinds())
+}
+
 func TestPostgresInspectRejectsUnexpectedOutput(t *testing.T) {
 	for _, out := range []string{"not json", "[]", "[{},{}]"} {
 		t.Run(out, func(t *testing.T) {
@@ -1088,7 +1249,7 @@ func TestPostgresDockerErrorWithoutStderr(t *testing.T) {
 	err := e.ops.down(t.Context(), cfg)
 
 	require.ErrorIs(t, err, errPgTestExit)
-	assert.Equal(t, "docker rm "+pgTestContainerID+" failed: exit status 1", err.Error())
+	assert.Equal(t, "docker rm 0123456789ab failed: exit status 1", err.Error(), "ids are shortened in messages")
 }
 
 func TestPostgresTestRunsTargetWithPreservedURLThenRemovesItsContainer(t *testing.T) {
@@ -1098,7 +1259,10 @@ func TestPostgresTestRunsTargetWithPreservedURLThenRemovesItsContainer(t *testin
 	err := e.ops.test(t.Context(), cfg, postgresTestOptions{target: "test:race", args: []string{"-v"}})
 
 	require.NoError(t, err)
-	assert.Equal(t, []string{"inspect", "image", "create", "start", CmdPgIsReady, "magex", "rm"}, e.docker.kinds())
+	assert.Equal(t, []string{"inspect", "image", "create", "start", CmdPgIsReady, "inspect", "magex", "rm"}, e.docker.kinds())
+	lockFile := cfg.ContainerName() + ".lock"
+	assert.Equal(t, []string{"lock " + lockFile + "@0", "unlock " + lockFile + "@6", "lock " + lockFile + "@7", "unlock " + lockFile + "@8"}, e.locks,
+		"the lock is held while setting up and while removing, not while the tests run")
 	child := e.docker.callsOf("magex")[0]
 	assert.Equal(t, "/opt/bin/magex", child.name)
 	assert.Equal(t, []string{"test:race", "-v"}, child.args)
@@ -1136,7 +1300,7 @@ func TestPostgresTestRemovesContainerWhenTestsFail(t *testing.T) {
 
 	require.ErrorIs(t, err, errPgTestExit)
 	assert.Contains(t, err.Error(), "postgres:test: magex test failed")
-	assert.Equal(t, []string{"inspect", "image", "create", "start", CmdPgIsReady, "magex", "rm"}, e.docker.kinds())
+	assert.Equal(t, []string{"inspect", "image", "create", "start", CmdPgIsReady, "inspect", "magex", "rm"}, e.docker.kinds())
 	assert.False(t, e.docker.exists)
 }
 
@@ -1180,7 +1344,7 @@ func TestPostgresTestKeepLeavesContainerRunning(t *testing.T) {
 
 	require.NoError(t, e.ops.test(t.Context(), cfg, postgresTestOptions{target: "test", keep: true}))
 
-	assert.Equal(t, []string{"inspect", "image", "create", "start", CmdPgIsReady, "magex"}, e.docker.kinds())
+	assert.Equal(t, []string{"inspect", "image", "create", "start", CmdPgIsReady, "inspect", "magex"}, e.docker.kinds())
 	assert.True(t, e.docker.exists)
 	assert.Contains(t, e.stderr.String(), "Leaving container "+cfg.ContainerName()+" running (keep=true)")
 }
@@ -1189,14 +1353,45 @@ func TestPostgresTestLeavesReusedContainerRunning(t *testing.T) {
 	e := newPgTestEnv(t)
 	cfg := pgTestConfig(t)
 	e.docker.setContainer(true, "running", pgOwnedLabels(pgFingerprint(t, cfg)))
+	e.markSetupFinished(t, cfg)
 	e.docker.fail["magex"] = pgResponse{err: errPgTestExit}
 
 	err := e.ops.test(t.Context(), cfg, postgresTestOptions{target: "test"})
 
 	require.ErrorIs(t, err, errPgTestExit)
-	assert.Equal(t, []string{"inspect", CmdPgIsReady, "magex"}, e.docker.kinds(), "a reused container is not removed")
+	assert.Equal(t, []string{"inspect", CmdPgIsReady, "inspect", "magex"}, e.docker.kinds(), "a reused container is not removed")
 	assert.True(t, e.docker.exists)
 	assert.Contains(t, e.stderr.String(), "Leaving container "+cfg.ContainerName()+" running: postgres:test reused it")
+}
+
+func TestPostgresTestRemovesItsContainerEvenWhenTheLockFails(t *testing.T) {
+	e := newPgTestEnv(t)
+	e.docker.respond = func(call pgCall) (pgResponse, bool) {
+		if call.kind() == "magex" {
+			e.lockErr = errFileLockTimeout
+		}
+		return pgResponse{}, false
+	}
+
+	err := e.ops.test(t.Context(), pgTestConfig(t), postgresTestOptions{target: "test"})
+
+	require.ErrorIs(t, err, errFileLockTimeout)
+	assert.Contains(t, err.Error(), "postgres:test cleanup")
+	assert.Equal(t, []string{"rm", "--force", "--volumes", pgTestContainerID}, e.docker.callsOf("rm")[0].args)
+	assert.False(t, e.docker.exists)
+}
+
+func TestValidatePgCommandArgs(t *testing.T) {
+	passThrough := pgCommand{name: "/opt/bin/magex", passThrough: true, args: []string{"test:run", "name=Test/a>b", "-run", "Test|Other;x"}}
+	require.NoError(t, validatePgCommandArgs(passThrough), "pass-through arguments may hold shell syntax")
+
+	passThrough.args = []string{"test", "bad\x00arg"}
+	err := validatePgCommandArgs(passThrough)
+	require.ErrorIs(t, err, errPostgresArgRejected)
+	assert.Contains(t, err.Error(), "magex argument 2")
+
+	own := pgCommand{name: CmdDocker, args: []string{"exec", "a>b"}}
+	require.ErrorIs(t, validatePgCommandArgs(own), errPostgresArgRejected, "magex's own argv keeps the strict check")
 }
 
 func TestPostgresTestRefusesToRunInsideItself(t *testing.T) {

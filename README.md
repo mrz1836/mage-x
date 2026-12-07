@@ -650,7 +650,11 @@ as often as you like, then `magex postgres:down`. `postgres:up` reuses a running
 the same settings, recreates one whose settings changed, and prints only the
 `export DATABASE_URL='...'` line on stdout (progress goes to stderr). That line is for POSIX
 shells; don't add `-v`, which prints a banner on stdout, and on Windows use `postgres:test`.
-Each repository gets its own container, `magex-pg-<hash of its path>`.
+Each repository gets its own container, `magex-pg-<hash of its path>`. Runs that start or
+remove it take turns through a lock file, so a second `postgres:up` waits for the first to
+finish its setup and then reuses the container. Two `postgres:test` runs in one checkout share
+that container, and the one that created it removes it when its tests finish: pass
+`keep=true` to such runs, or use separate checkouts.
 
 **Env files:** magex loads `.env` and `.github/env/*.env` at startup, and those values replace
 the environment. If one of them sets `DATABASE_URL`, `postgres:up` and `postgres:setup` warn,

@@ -93,21 +93,22 @@ const (
 
 // Static errors for the postgres namespace.
 var (
-	errPostgresDockerMissing    = errors.New("docker is not installed or not on PATH")
-	errPostgresDockerDaemon     = errors.New("the Docker daemon is not running or not reachable")
-	errPostgresPortInUse        = errors.New("the PostgreSQL host port is already in use")
-	errPostgresNotReady         = errors.New("PostgreSQL did not become ready")
-	errPostgresNoSQLClient      = errors.New("no way to run SQL against PostgreSQL")
-	errPostgresForeignContainer = errors.New("a container with the postgres:up name exists but was not created by magex")
-	errPostgresInspect          = errors.New("unexpected docker inspect output")
-	errPostgresIdentifier       = errors.New("invalid PostgreSQL identifier")
-	errPostgresProtectedDB      = errors.New("refusing to drop a database magex depends on")
-	errPostgresSQLReaderNil     = errors.New("SQL reader is nil")
-	errPostgresTestArg          = errors.New("invalid postgres:test argument")
-	errPostgresTestNested       = errors.New("postgres:test must not run inside postgres:test")
-	errPostgresArgRejected      = errors.New("command argument rejected")
-	errPostgresNameConflict     = errors.New("another container took the postgres:up name")
-	errPostgresProbe            = errors.New("no PostgreSQL server answered")
+	errPostgresDockerMissing     = errors.New("docker is not installed or not on PATH")
+	errPostgresDockerDaemon      = errors.New("the Docker daemon is not running or not reachable")
+	errPostgresPortInUse         = errors.New("the PostgreSQL host port is already in use")
+	errPostgresNotReady          = errors.New("PostgreSQL did not become ready")
+	errPostgresNoSQLClient       = errors.New("no way to run SQL against PostgreSQL")
+	errPostgresForeignContainer  = errors.New("a container with the postgres:up name exists but was not created by magex")
+	errPostgresInspect           = errors.New("unexpected docker inspect output")
+	errPostgresIdentifier        = errors.New("invalid PostgreSQL identifier")
+	errPostgresProtectedDB       = errors.New("refusing to drop a database magex depends on")
+	errPostgresSQLReaderNil      = errors.New("SQL reader is nil")
+	errPostgresTestArg           = errors.New("invalid postgres:test argument")
+	errPostgresTestNested        = errors.New("postgres:test must not run inside postgres:test")
+	errPostgresArgRejected       = errors.New("command argument rejected")
+	errPostgresNameConflict      = errors.New("another container took the postgres:up name")
+	errPostgresContainerReplaced = errors.New("the postgres:up container was replaced while magex worked on it")
+	errPostgresProbe             = errors.New("no PostgreSQL server answered")
 )
 
 var (
@@ -609,6 +610,9 @@ func CreateDatabase(ctx context.Context, cfg PostgresConfig, name string) error 
 //
 // Side Effects:
 // - Runs DROP DATABASE IF EXISTS "<name>" WITH (FORCE) while connected to cfg.Database
+//
+// Notes:
+// - WITH (FORCE) needs PostgreSQL 13 or newer
 func DropDatabase(ctx context.Context, cfg PostgresConfig, name string) error {
 	return newPostgresOps().dropDatabase(ctx, cfg, name)
 }
@@ -616,13 +620,19 @@ func DropDatabase(ctx context.Context, cfg PostgresConfig, name string) error {
 // Up starts a disposable PostgreSQL container for this repository and prepares it.
 //
 // This function performs the following steps:
-// - Reuses the container when it runs, unpaused, with the same settings;
-// otherwise removes a stopped, paused, or outdated one
+// - Takes a lock file under <user cache dir>/magex/locks named after the
+// container, waiting (up to 15 minutes, with a message) while another magex
+// run sets the same container up, so concurrent runs never interleave
+// - Reuses the container when it runs, unpaused, with the same settings (a
+// running container is fully set up, because its creator held the lock until
+// it was); otherwise removes a stopped, paused, half-created, or outdated one
 // - Pulls the image if needed, then `docker create` and `docker start` it with
 // the port published on 127.0.0.1 only, a tmpfs on /var/lib/postgresql and on
-// every VOLUME the image declares, and the magex owner label
+// every VOLUME the image declares, and the magex owner label; every later
+// step addresses the container by id
 // - Waits until PostgreSQL accepts connections, creates the extensions, and
-// runs the init SQL files (only for a new container)
+// runs the init SQL files (only for a new container), checks that the name
+// still points at that container, and releases the lock
 // - Exports the database URL (see Setup)
 //
 // Returns:
@@ -688,6 +698,11 @@ func (Postgres) Down() error {
 // psql meta-commands such as \! run programs wherever psql runs
 // - It warns when an env file magex loads at startup also sets the URL
 // variable, because that value replaces the exported one in later magex runs
+// - Without MAGE_X_POSTGRES_CONTAINER it holds the postgres:up lock, so it
+// never runs SQL while postgres:up sets that container up
+// - The SSLRequest probe, used only without a container and without
+// pg_isready, can report ready a moment before the server accepts
+// connections, because PostgreSQL answers it while still starting up
 func (Postgres) Setup() error {
 	cfg, err := LoadPostgresConfig()
 	if err != nil {
@@ -706,6 +721,11 @@ func (Postgres) Setup() error {
 // it, and MAGE_X_POSTGRES_TEST_RUNNING=true to stop recursion
 // - Removes the container if this run created it, unless keep=true, also when
 // the tests fail or are canceled; a container it reused is left running
+//
+// Concurrent postgres:test runs in one checkout share one container (each
+// checkout gets its own), and the run that created it removes it when its own
+// tests finish, possibly under the other run's tests. Use keep=true there, or
+// separate checkouts.
 //
 // Parameters:
 // - args: target=<test target> (default "test", e.g. target=test:race),

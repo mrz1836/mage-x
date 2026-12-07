@@ -47,22 +47,34 @@ type postgresSetupOptions struct {
 	// skipInitSQL skips the init SQL files, which already ran when a reused
 	// container was created.
 	skipInitSQL bool
-
-	// export exports the URL; postgres:test passes it to the tests directly.
-	export bool
 }
 
-// setupStandalone implements postgres:setup.
-func (p *postgresOps) setupStandalone(ctx context.Context, cfg PostgresConfig) error {
+// setupStandalone implements postgres:setup. Without MAGE_X_POSTGRES_CONTAINER
+// it may work on the postgres:up container, so it holds that container's lock
+// while it does, like postgres:up.
+func (p *postgresOps) setupStandalone(ctx context.Context, cfg PostgresConfig) (err error) {
+	if cfg.Container == "" && p.hasCommand(CmdDocker) {
+		unlock, lockErr := p.lockContainer(ctx, cfg.ContainerName())
+		if lockErr != nil {
+			return lockErr
+		}
+		defer func() {
+			err = errors.Join(err, unlock())
+		}()
+	}
+
 	container, err := p.resolveContainer(ctx, cfg)
 	if err != nil {
 		return err
 	}
-	return p.setup(ctx, cfg, container, postgresSetupOptions{export: true})
+	if err = p.setup(ctx, cfg, container, postgresSetupOptions{}); err != nil {
+		return err
+	}
+	return p.exportURL(cfg)
 }
 
-// setup waits for the server, creates the extensions, runs the init SQL, and
-// exports the URL. container may be empty when none is known.
+// setup waits for the server, creates the extensions, and runs the init SQL.
+// container is a container id or name, or empty when none is known.
 func (p *postgresOps) setup(ctx context.Context, cfg PostgresConfig, container string, opts postgresSetupOptions) error {
 	initSQL := cfg.InitSQL
 	if opts.skipInitSQL {
@@ -94,11 +106,7 @@ func (p *postgresOps) setup(ctx context.Context, cfg PostgresConfig, container s
 	if opts.skipInitSQL && len(cfg.InitSQL) > 0 {
 		p.logf("Skipping %s: it ran when the container was created", EnvPostgresInitSQL)
 	}
-
-	if !opts.export {
-		return nil
-	}
-	return p.exportURL(cfg)
+	return nil
 }
 
 // createExtensionsSQL returns one CREATE EXTENSION IF NOT EXISTS statement per
@@ -263,7 +271,7 @@ func (p *postgresOps) resolveContainer(ctx context.Context, cfg PostgresConfig) 
 	}
 	fingerprint, fpErr := cfg.fingerprint()
 	if fpErr == nil && state.usable(fingerprint) {
-		return name, nil
+		return state.ref(name), nil
 	}
 	p.warn(fmt.Sprintf("Container %s was started with other settings (run magex postgres:up to recreate it); not using it, trying the PostgreSQL client on PATH", name))
 	return "", nil
@@ -302,7 +310,7 @@ func (p *postgresOps) waitReady(ctx context.Context, cfg PostgresConfig, contain
 		EnvPostgresHealthRetries, EnvPostgresHealthInterval)
 	if container != "" {
 		if logs := p.containerLogs(ctx, container); logs != "" {
-			return fmt.Errorf("%w\nlast lines of `docker logs %s`:\n%s", notReady, container, logs)
+			return fmt.Errorf("%w\nlast lines of `docker logs %s`:\n%s", notReady, shortContainerRef(container), logs)
 		}
 	}
 	return notReady
@@ -322,6 +330,7 @@ func (p *postgresOps) readinessCheck(cfg PostgresConfig, container string) (func
 		// catches a missing ports mapping or a Docker daemon on another host.
 		args := append([]string{"exec", container, CmdPgIsReady, "-p", postgresContainerPort}, pgArgs...)
 		inContainer := p.commandCheck(CmdDocker, args, timeout)
+		shown := shortContainerRef(container)
 		return func(ctx context.Context) (string, error) {
 			output, err := inContainer(ctx)
 			if err != nil {
@@ -329,10 +338,10 @@ func (p *postgresOps) readinessCheck(cfg PostgresConfig, container string) (func
 			}
 			if probeErr := p.probe(ctx, cfg.Address(), cfg.HealthTimeout); probeErr != nil {
 				return fmt.Sprintf("PostgreSQL is ready inside %s, but %s does not answer from this machine (%v); check that the container publishes port 5432 on %s (its ports mapping and %s) and that Docker runs on this machine",
-					container, cfg.Address(), probeErr, cfg.Address(), EnvPostgresPort), probeErr
+					shown, cfg.Address(), probeErr, cfg.Address(), EnvPostgresPort), probeErr
 			}
 			return output, nil
-		}, "docker exec " + container + " pg_isready, then " + cfg.Address()
+		}, "docker exec " + shown + " pg_isready, then " + cfg.Address()
 	}
 	if pgIsReady, err := p.lookPath(CmdPgIsReady); err == nil {
 		args := append([]string{"-p", strconv.Itoa(cfg.Port)}, pgArgs...)
