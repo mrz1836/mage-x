@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -139,12 +140,15 @@ func AppendStepSummary(markdown string) error {
 //
 // Parameters:
 // - name: The variable name; it must match ^[A-Za-z_][A-Za-z0-9_]*$ and must
-// not be reserved (case-insensitive): names starting with GITHUB_, RUNNER_,
-// ACTIONS_, INPUT_, STATE_, GIT_, LD_, DYLD_, GO (every go command setting,
-// such as GOFLAGS, GOPROXY, GOSUMDB, and GOTOOLCHAIN), MAGE_X_, or MAGEX_
-// (magex settings and tool pins); proxy and CA bundle settings such as
-// HTTPS_PROXY, NO_PROXY, and SSL_CERT_FILE; and names that change how
-// programs start or resolve, such as PATH, HOME, BASH_ENV, PS4, or NODE_OPTIONS
+// not be reserved (case-insensitive): go command settings (GO followed by
+// letters and digits, such as GOFLAGS, GOPROXY, GOSUMDB, and GOTOOLCHAIN, plus
+// GO_EXTLINK_ENABLED and CGO_*); names starting with GITHUB_, RUNNER_,
+// ACTIONS_, INPUT_, STATE_, GIT_, LD_, DYLD_, MAGE_X_, MAGEX_ (magex settings
+// and tool pins), XDG_, NPM_CONFIG_, PIP_, PYTHON, or PERL5; the C toolchain
+// (CC, CXX, AR, PKG_CONFIG, GCCGO); proxy and CA bundle settings such as
+// HTTPS_PROXY, NO_PROXY, and SSL_CERT_FILE; and names that change how programs
+// start, such as PATH, HOME, BASH_ENV, ZDOTDIR, PS4, NODE_OPTIONS,
+// JAVA_TOOL_OPTIONS, DOTNET_STARTUP_HOOKS, GCONV_PATH, or LESSOPEN
 // - value: The value; it may span lines but must not contain a NUL byte
 //
 // Returns:
@@ -290,12 +294,22 @@ func validateExportName(name string) error {
 	// Names are compared case-insensitively: Windows treats them that way, and
 	// many tools read both HTTPS_PROXY and https_proxy.
 	upper := strings.ToUpper(name)
+
+	// Every go command setting is GO plus letters and digits (GOFLAGS,
+	// GOPROXY, GOSUMDB, GOTOOLCHAIN, GO111MODULE, ...), except
+	// GO_EXTLINK_ENABLED; names such as GOOGLE_PROJECT or GOOSE_DBSTRING
+	// belong to other tools and stay allowed.
+	if goToolchainNamePattern.MatchString(upper) || upper == "GO_EXTLINK_ENABLED" {
+		return fmt.Errorf("%w: %s (go command settings are reserved)", errExportNameReserved, name)
+	}
+
 	reservedPrefixes := []string{
 		// The runner, actions, and their inputs and state
 		"GITHUB_", "RUNNER_", "ACTIONS_", "INPUT_", "STATE_",
-		// git, the dynamic loader, the go command (GOFLAGS, GOPROXY, GOSUMDB,
-		// GONOSUMDB, GOTOOLCHAIN, ...), and magex itself, including tool pins
-		"GIT_", "LD_", "DYLD_", "GO", EnvPrefix, "MAGEX_",
+		// git, the dynamic loader, cgo, and magex itself, including tool pins
+		"GIT_", "LD_", "DYLD_", "CGO_", EnvPrefix, "MAGEX_",
+		// Settings that load code, configuration, or packages from elsewhere
+		"XDG_", "NPM_CONFIG_", "PIP_", "PYTHON", "PERL5",
 	}
 	for _, prefix := range reservedPrefixes {
 		if strings.HasPrefix(upper, prefix) {
@@ -304,9 +318,11 @@ func validateExportName(name string) error {
 	}
 
 	switch upper {
-	case EnvPath, "HOME", "SHELL", "IFS", "ENV", "BASH_ENV", "PROMPT_COMMAND", "PS4",
-		"NODE_OPTIONS", "PYTHONPATH", "PYTHONSTARTUP", "PERL5OPT", "PERL5LIB",
-		"RUBYOPT", "RUBYLIB", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS",
+	case EnvPath, "HOME", "SHELL", "IFS", "ENV", "BASH_ENV", "ZDOTDIR", "PROMPT_COMMAND", "PS4",
+		"NODE_OPTIONS", "RUBYOPT", "RUBYLIB", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS",
+		"DOTNET_STARTUP_HOOKS", "GCONV_PATH", "LESSOPEN", "LESSCLOSE",
+		// The C toolchain the go command and other builds pick up
+		"CC", "CXX", "AR", "PKG_CONFIG", "GCCGO",
 		// Proxies and CA bundles redirect or intercept later downloads.
 		"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "FTP_PROXY",
 		"SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS":
@@ -315,8 +331,12 @@ func validateExportName(name string) error {
 	return nil
 }
 
+// goToolchainNamePattern matches the names of go command settings, uppercased.
+var goToolchainNamePattern = regexp.MustCompile(`^GO[A-Z0-9]*$`)
+
 // shellSingleQuote quotes s for a POSIX shell: everything inside single
-// quotes is literal, and each embedded quote becomes '\”.
+// quotes is literal, and each embedded single quote is written as a closing
+// quote, a backslash-escaped quote, and an opening quote.
 func shellSingleQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }

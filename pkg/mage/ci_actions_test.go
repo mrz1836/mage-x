@@ -372,13 +372,21 @@ func TestExportEnvRejectsNames(t *testing.T) {
 		"GITHUB_TOKEN", "github_path", "RUNNER_TEMP", "ACTIONS_RUNTIME_TOKEN", "INPUT_VERSION", "STATE_X",
 		"GIT_SSH_COMMAND", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "PATH", "Path", "HOME", "BASH_ENV",
 		"NODE_OPTIONS", "IFS", "PS4",
-		// The go command
-		"GOFLAGS", "GOSUMDB", "GONOSUMDB", "GOPROXY", "GOTOOLCHAIN", "GOPRIVATE", "goproxy",
+		// The go command and cgo
+		"GOFLAGS", "GOSUMDB", "GONOSUMDB", "GOPROXY", "GOTOOLCHAIN", "GOPRIVATE", "goproxy", "GO111MODULE",
+		"GOAMD64", "GO386", "GO_EXTLINK_ENABLED", "go_extlink_enabled", "CGO_ENABLED", "CGO_LDFLAGS", "cgo_cflags",
+		// The C toolchain
+		"CC", "CXX", "AR", "PKG_CONFIG", "GCCGO", "cc",
 		// magex settings, including tool pins
 		"MAGE_X_SQUAWK_SHA256_LINUX_AMD64", "MAGE_X_SQUAWK_VERSION", "MAGE_X_BASE_REF", "MAGEX_CI_SKIP_STEP_SUMMARY",
 		// Proxies and CA bundles, in any case
 		"HTTP_PROXY", "HTTPS_PROXY", "https_proxy", "No_Proxy", "ALL_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR",
 		"CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
+		// Settings that load code or configuration from elsewhere
+		"XDG_CONFIG_HOME", "XDG_DATA_DIRS", "JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS",
+		"GCONV_PATH", "LESSOPEN", "LESSCLOSE", "ZDOTDIR", "ENV", "DOTNET_STARTUP_HOOKS",
+		"NPM_CONFIG_REGISTRY", "npm_config_userconfig", "PIP_INDEX_URL", "PIP_CONFIG_FILE",
+		"PYTHONPATH", "PYTHONSTARTUP", "PYTHONHOME", "PERL5OPT", "PERL5LIB", "RUBYOPT",
 	}
 	for _, name := range reserved {
 		t.Run("reserved "+name, func(t *testing.T) {
@@ -390,7 +398,11 @@ func TestExportEnvRejectsNames(t *testing.T) {
 	}
 
 	t.Run("allowed names", func(t *testing.T) {
-		for _, name := range []string{"DATABASE_URL", "_PRIVATE", "pgport", "PGHOST", "GITHUBX", "MAGE_XX", "HTTP_PORT"} {
+		for _, name := range []string{
+			"DATABASE_URL", "_PRIVATE", "pgport", "PGHOST", "GITHUBX", "MAGE_XX", "HTTP_PORT",
+			// Other tools' names that only look like Go or C toolchain names
+			"GOOGLE_PROJECT", "GOOSE_DBSTRING", "GOOSE_DRIVER", "GO_COVERAGE_PERCENT", "CCACHE_DIR", "ARCH",
+		} {
 			o, _ := testActionsOutput(nil, nil)
 			require.NoError(t, o.exportEnv(name, "v"), name)
 		}

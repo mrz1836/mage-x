@@ -275,7 +275,8 @@ func (sc *commandLineScanner) write(r rune) {
 //
 // Like sh, an argument that is empty and unquoted, which can only come from
 // unquoted references to empty variables, is dropped, so an optional flag
-// held in a variable can be left empty; "" and ” keep an empty argument.
+// held in a variable can be left empty; empty double or single quotes keep an
+// empty argument.
 func (sc *commandLineScanner) endArg() {
 	if sc.started && (sc.current.Len() > 0 || sc.quoted) {
 		sc.args = append(sc.args, sc.current.String())
