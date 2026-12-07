@@ -621,10 +621,13 @@ export MAGE_X_BASE_REF="origin/main"                # comparison base for change
 > `migrate -path db/migrations -database ${DATABASE_URL} up`. A value is never split:
 > each argument stays one argument even when the value contains spaces. `$$` is a
 > literal `$`, single quotes and `\$` prevent expansion, any other `${...}` form is
-> rejected, and a reference to an unset variable is an error that names it. Shell
-> syntax such as pipes, `;`, `&&`, `` ` ``, `$(...)`, and redirection is rejected, as
-> are control characters other than tab. Error messages name the command but never
-> repeat its arguments, which may contain expanded secrets.
+> rejected, and a reference to an unset variable is an error that names it. Because no
+> shell runs the line, characters such as `;`, `&`, `|`, `<`, `>`, `` ` ``, and `$(`
+> have no special meaning and reach the program as written, so
+> `psql -c "select 1; select 2"` and URLs containing `&` work; there are no pipes,
+> command chains, or redirection. Arguments must be valid UTF-8 without control
+> characters other than tab. Error messages name the command but never repeat its
+> arguments, which may contain expanded secrets.
 
 ### Legacy Environment Variables
 

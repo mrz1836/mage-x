@@ -26,6 +26,7 @@ var (
 	errCommandLineBadVariable   = errors.New("unsupported variable reference")
 	errCommandLineUnsetVariable = errors.New("command line references a variable that is not set")
 	errCommandArgControlChar    = errors.New("contains a control character other than tab")
+	errCommandArgInvalidUTF8    = errors.New("is not valid UTF-8")
 	errCommandSettingRequired   = errors.New("configured command needs the name of its setting")
 	errCommandTimeoutNegative   = errors.New("configured command timeout must not be negative")
 	errCommandEnvInvalid        = errors.New("invalid environment entry")
@@ -78,10 +79,11 @@ type ConfiguredCommand struct {
 // - Adjacent pieces join: --name="a b" is one argument, --name=a b
 // - $ is an ordinary character here; ExpandCommandLine expands variables
 //
-// No globbing, pipes, redirection, or command separators exist. Every argument
-// must then pass exec.ValidateCommandArg, which rejects shell metacharacters
-// such as ;, &&, ||, `, $(, <, >, and a bare |; arguments must not contain
-// control characters other than tab, and the command name must not contain "..".
+// No globbing, pipes, redirection, or command separators exist: characters
+// such as ;, &, |, <, >, `, and $( are ordinary characters passed to the
+// program as written, because no shell ever sees the line. Arguments must be
+// valid UTF-8 without control characters other than tab, and the command name
+// must not be empty.
 //
 // Parameters:
 // - s: The command line
@@ -145,8 +147,8 @@ func parseCommandLine(s string, lookup func(string) (string, bool)) ([]string, e
 	if len(args) == 0 {
 		return nil, errCommandLineEmpty
 	}
-	if args[0] == "" || strings.Contains(args[0], "..") {
-		return nil, fmt.Errorf("%w: the command name must be non-empty and must not contain \"..\"", errCommandLineRejectedArg)
+	if args[0] == "" {
+		return nil, fmt.Errorf("%w: the command name must not be empty", errCommandLineRejectedArg)
 	}
 	for i, arg := range args {
 		if err := validateConfiguredArg(arg); err != nil {
@@ -157,11 +159,21 @@ func parseCommandLine(s string, lookup func(string) (string, bool)) ([]string, e
 }
 
 // validateConfiguredArg checks one argument of a configured command.
+//
+// Configured commands run argv directly, never through a shell, so shell
+// metacharacters carry no meaning and are not rejected: a realistic command
+// such as psql -c "select 1; select 2", or a URL containing & or >, must
+// work. Only text that cannot be a sensible argument is refused: invalid
+// UTF-8 (an expanded value may contain it), NUL, and other control characters
+// except tab.
 func validateConfiguredArg(arg string) error {
+	if !utf8.ValidString(arg) {
+		return errCommandArgInvalidUTF8
+	}
 	if strings.ContainsFunc(arg, func(r rune) bool { return unicode.IsControl(r) && r != '\t' }) {
 		return errCommandArgControlChar
 	}
-	return exec.ValidateCommandArg(arg)
+	return nil
 }
 
 // Characters a backslash escapes outside quotes and inside double quotes.
@@ -419,7 +431,10 @@ func RunConfiguredCommand(ctx context.Context, cmd ConfiguredCommand) error {
 	}
 	defer cancel()
 
-	executor := exec.NewValidatingExecutor(exec.NewBase(exec.WithWorkingDir(cmd.Dir), exec.WithEnv(cmd.Env)))
+	// The plain executor runs argv without a shell; the validating one would
+	// reject the shell metacharacters that validateConfiguredArg deliberately
+	// allows.
+	executor := exec.NewBase(exec.WithWorkingDir(cmd.Dir), exec.WithEnv(cmd.Env))
 	err = executor.ExecuteStreaming(runCtx, stdout, stderr, argv[0], argv[1:]...)
 	if err == nil {
 		return nil

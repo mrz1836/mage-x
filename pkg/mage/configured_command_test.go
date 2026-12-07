@@ -159,17 +159,7 @@ func TestParseCommandLineRejects(t *testing.T) {
 		{name: "vertical tab", line: "tool a\vb", wantErr: errCommandLineInvalidText},
 		{name: "C1 control character", line: "tool a\u0085b", wantErr: errCommandLineInvalidText},
 		{name: "quoted newline in an argument", line: "tool 'a\nb'", wantErr: errCommandLineRejectedArg},
-		{name: "command separator", line: "tool a;b", wantErr: errCommandLineRejectedArg},
-		{name: "separate semicolon", line: "tool a ; rm -rf /", wantErr: errCommandLineRejectedArg},
-		{name: "and chain", line: "tool && rm", wantErr: errCommandLineRejectedArg},
-		{name: "or chain", line: "tool || rm", wantErr: errCommandLineRejectedArg},
-		{name: "pipe", line: "tool | sh", wantErr: errCommandLineRejectedArg},
-		{name: "backticks", line: "tool `id`", wantErr: errCommandLineRejectedArg},
-		{name: "command substitution", line: "tool $(id)", wantErr: errCommandLineRejectedArg},
-		{name: "quoted substitution is still rejected", line: `tool "$(id)"`, wantErr: errCommandLineRejectedArg},
-		{name: "redirect", line: "tool > out", wantErr: errCommandLineRejectedArg},
-		{name: "input redirect", line: "tool < in", wantErr: errCommandLineRejectedArg},
-		{name: "parent directory command", line: "../bin/tool up", wantErr: errCommandLineRejectedArg},
+		{name: "quoted carriage return in an argument", line: "tool \"a\rb\"", wantErr: errCommandLineRejectedArg},
 		{name: "empty command name", line: `"" up`, wantErr: errCommandLineRejectedArg},
 	}
 
@@ -182,10 +172,46 @@ func TestParseCommandLineRejects(t *testing.T) {
 }
 
 func TestParseCommandLineNamesRejectedArgumentByPosition(t *testing.T) {
-	_, err := ParseCommandLine("migrate up 'a;b'")
+	_, err := ParseCommandLine("migrate up 'secret\nvalue'")
 	require.ErrorIs(t, err, errCommandLineRejectedArg)
 	assert.Contains(t, err.Error(), "argument 3")
-	assert.NotContains(t, err.Error(), "a;b", "argument values may hold secrets and are not echoed")
+	assert.NotContains(t, err.Error(), "secret", "argument values may hold secrets and are not echoed")
+}
+
+func TestParseCommandLinePassesShellSyntaxThrough(t *testing.T) {
+	// No shell ever sees the line, so these characters have no special
+	// meaning and reach the program exactly as written.
+	tests := []struct {
+		name string
+		line string
+		want []string
+	}{
+		{name: "SQL with semicolons", line: `psql -c "select 1; select 2"`, want: []string{"psql", "-c", "select 1; select 2"}},
+		{name: "URL with & and >", line: `psql "postgres://u:p>w@h/db?a=1&b=2"`, want: []string{"psql", "postgres://u:p>w@h/db?a=1&b=2"}},
+		{name: "separators are plain words", line: "tool a ; b && c || d | e", want: []string{"tool", "a", ";", "b", "&&", "c", "||", "d", "|", "e"}},
+		{name: "redirects are plain words", line: "tool > out < in", want: []string{"tool", ">", "out", "<", "in"}},
+		{name: "substitutions are plain text", line: "tool `id` $(id)", want: []string{"tool", "`id`", "$(id)"}},
+		{name: "parent directory command", line: "../bin/migrate up", want: []string{"../bin/migrate", "up"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := ParseCommandLine(tt.line)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestRunConfiguredCommandPassesShellSyntaxToTheProgram(t *testing.T) {
+	var stdout bytes.Buffer
+	err := RunConfiguredCommand(t.Context(), ConfiguredCommand{
+		Setting: testCommandSetting,
+		Line:    `go list -f "{{.Name}};&|<>$(x)" errors`,
+		Dir:     t.TempDir(),
+		Stdout:  &stdout,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "errors;&|<>$(x)", strings.TrimSpace(stdout.String()))
 }
 
 func TestRunConfiguredCommandStreamsOutput(t *testing.T) {
@@ -239,7 +265,7 @@ func TestRunConfiguredCommandErrorsNameTheSetting(t *testing.T) {
 		},
 		{
 			name:    "invalid command line",
-			cmd:     ConfiguredCommand{Setting: testCommandSetting, Line: "go version; id"},
+			cmd:     ConfiguredCommand{Setting: testCommandSetting, Line: "go version 'a\nb'"},
 			wantErr: errCommandLineRejectedArg,
 			want:    "invalid " + testCommandSetting,
 		},
