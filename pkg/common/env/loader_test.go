@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -1530,6 +1531,78 @@ func TestLoadStartupEnvModularOrderWithinDirectory(t *testing.T) {
 
 			require.NoError(t, LoadStartupEnv())
 			require.Equal(t, tt.expected, os.Getenv("LM_VALUE"))
+		})
+	}
+}
+
+// TestLoadStartupEnvBrokenParentDirectory verifies that a parent directory whose
+// modular env files fail to load does not keep nearer directories from loading,
+// and that every failure is still reported.
+func TestLoadStartupEnvBrokenParentDirectory(t *testing.T) {
+	// The test runs from childDir; a line over bufio.MaxScanTokenSize fails to scan
+	const childDir = "grand/parent/child"
+	longLine := "LB_LONG=" + strings.Repeat("x", 70*1024)
+
+	tests := []struct {
+		name        string
+		files       map[string]string
+		dirs        []string
+		errContains []string
+	}{
+		{
+			name: "directory_named_like_env_file",
+			files: map[string]string{
+				"grand/parent/.github/env/00-core.env":       "LB_VALUE=parent",
+				"grand/parent/child/.github/env/00-core.env": "LB_VALUE=child",
+			},
+			dirs:        []string{"grand/parent/.github/env/50-broken.env"},
+			errContains: []string{"50-broken.env"},
+		},
+		{
+			name: "line_longer_than_scanner_limit",
+			files: map[string]string{
+				"grand/parent/.github/env/50-long.env":       longLine,
+				"grand/parent/child/.github/env/00-core.env": "LB_VALUE=child",
+			},
+			errContains: []string{"50-long.env"},
+		},
+		{
+			name: "legacy_child_still_loads",
+			files: map[string]string{
+				"grand/parent/.github/env/50-long.env": longLine,
+				"grand/parent/child/.env":              "LB_VALUE=child",
+			},
+			errContains: []string{"50-long.env"},
+		},
+		{
+			name: "every_broken_directory_reported",
+			files: map[string]string{
+				"grand/.github/env/50-long.env":              longLine,
+				"grand/parent/child/.github/env/00-core.env": "LB_VALUE=child",
+			},
+			dirs:        []string{"grand/parent/.github/env/50-broken.env"},
+			errContains: []string{"50-long.env", "50-broken.env"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			cwd := filepath.Join(root, filepath.FromSlash(childDir))
+			require.NoError(t, os.MkdirAll(cwd, 0o750))
+			writeEnvFiles(t, root, tt.files)
+			for _, dir := range tt.dirs {
+				require.NoError(t, os.MkdirAll(filepath.Join(root, filepath.FromSlash(dir)), 0o750))
+			}
+			unsetEnvForTest(t, "LB_VALUE", "LB_LONG")
+			t.Chdir(cwd)
+
+			err := LoadStartupEnv()
+			require.Error(t, err)
+			for _, want := range tt.errContains {
+				require.ErrorContains(t, err, want)
+			}
+			require.Equal(t, "child", os.Getenv("LB_VALUE"))
 		})
 	}
 }

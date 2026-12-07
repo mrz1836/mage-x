@@ -28,6 +28,10 @@ var (
 // lowest to highest priority (see envFiles below). Callers passing a directory
 // hierarchy should list the farthest directory first so the nearest one wins, as
 // LoadStartupEnv does.
+//
+// A basePath whose modular files fail to load does not stop the others: every
+// basePath is processed, and the errors are returned together via errors.Join.
+// Missing legacy files are not errors.
 func LoadEnvFiles(basePaths ...string) error {
 	// Default search paths if none provided
 	if len(basePaths) == 0 {
@@ -49,11 +53,15 @@ func LoadEnvFiles(basePaths ...string) error {
 	}
 
 	var loadedCount int
+	var errs []error
 	for _, basePath := range basePaths {
 		// Try modular .github/env/ directory first
 		if envDir := findEnvDir(basePath); envDir != "" {
+			// Keep going on error, so a broken directory cannot keep the others
+			// (including the nearest one, which loads last) from loading
 			if err := LoadEnvDir(envDir, isCI()); err != nil {
-				return err
+				errs = append(errs, err)
+				continue
 			}
 			loadedCount++
 			continue
@@ -68,7 +76,7 @@ func LoadEnvFiles(basePaths ...string) error {
 		}
 	}
 
-	return nil
+	return errors.Join(errs...)
 }
 
 // LoadEnvDir loads all *.env files from the given directory in lexicographic order.
