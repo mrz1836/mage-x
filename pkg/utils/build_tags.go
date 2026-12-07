@@ -9,6 +9,16 @@ import (
 	"strings"
 )
 
+// ignoreBuildTag is the conventional constraint that keeps a file out of every
+// build, most often a generator program run by "//go:generate go run gen.go".
+// It is never a real build tag: passing it to "go test -tags" opts every
+// ignore-tagged file into the build, including the standard library's own
+// generators, and the build fails with errors such as "found packages main
+// (gengoarch.go) and goarch". Discovery always skips it, independent of the
+// configured exclude list, so a project that overrides that list cannot
+// reintroduce the failure.
+const ignoreBuildTag = "ignore"
+
 // BuildTagsDiscovery handles discovery of build tags in Go files
 type BuildTagsDiscovery struct {
 	rootPath    string
@@ -28,7 +38,9 @@ func NewBuildTagsDiscovery(rootPath string, excludeTags []string) *BuildTagsDisc
 	}
 }
 
-// DiscoverBuildTags scans for build tags in Go files and returns unique tags
+// DiscoverBuildTags scans for build tags in Go files and returns unique tags.
+// Tags in the exclude list and the ignore constraint (see ignoreBuildTag) are
+// left out of the result.
 func (d *BuildTagsDiscovery) DiscoverBuildTags() ([]string, error) {
 	tagSet := make(map[string]bool)
 
@@ -54,9 +66,10 @@ func (d *BuildTagsDiscovery) DiscoverBuildTags() ([]string, error) {
 			return nil // Continue processing other files
 		}
 
-		// Add unique tags to set
+		// Add unique tags to set. Skipping ignore here, rather than in either
+		// parser, covers both //go:build and legacy // +build lines.
 		for _, tag := range tags {
-			if !d.excludeList[tag] && tag != "" {
+			if tag != "" && tag != ignoreBuildTag && !d.excludeList[tag] {
 				tagSet[tag] = true
 			}
 		}
