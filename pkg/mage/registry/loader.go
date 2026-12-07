@@ -1,12 +1,15 @@
 package registry
 
 import (
+	"errors"
 	"fmt"
 	"go/ast"
+	"go/build"
 	"go/parser"
 	"go/token"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/mrz1836/mage-x/pkg/utils"
@@ -29,48 +32,161 @@ func NewLoader(registry *Registry) *Loader {
 	}
 }
 
-// DiscoverUserCommands discovers commands in magefiles/ directory or magefile.go without loading them
-// Returns the list of commands that would be available for delegation
-func (l *Loader) DiscoverUserCommands(dir string) ([]CommandInfo, error) {
-	// First, check for magefiles/ directory (preferred by standard mage)
-	magefilesDir := filepath.Join(dir, "magefiles")
-	if info, err := os.Stat(magefilesDir); err == nil && info.IsDir() {
-		if l.verbose {
-			utils.Info("Found magefiles/ directory, scanning for Go files")
-		}
+const (
+	// magefilesDirName is the directory mage builds instead of the project root.
+	magefilesDirName = "magefiles"
+	// rootMagefileName is the root magefile magex looks for. magex moves it
+	// aside while mage runs when a magefiles/ directory exists too.
+	rootMagefileName = "magefile.go"
+	// mageBuildTag is the build tag mage selects magefiles with.
+	mageBuildTag = "mage"
+)
 
-		// Parse all Go files in the magefiles directory
-		commands, err := l.parseMagefilesDir(magefilesDir)
+// mageSource says which Go files mage builds when magex delegates a command:
+// rootFiles in the project root, or the files of magefilesDir. Both are empty
+// when there is nothing for mage to build.
+type mageSource struct {
+	rootFiles    []string
+	magefilesDir string
+}
+
+// DiscoverUserCommands discovers the targets mage would run for dir without
+// compiling the magefiles.
+//
+// It selects Go files the way mage does (see findMageSource), so a target is
+// listed exactly when mage can run it, then parses them together, since a
+// namespace type may be declared in a different file from its methods.
+//
+// Returns the targets found, or nil when mage has no files to build in dir.
+// An error means the files couldn't be listed, or a root magefile couldn't be
+// parsed; files in magefiles/ that can't be parsed are skipped.
+func (l *Loader) DiscoverUserCommands(dir string) ([]CommandInfo, error) {
+	src, err := findMageSource(dir)
+	if err != nil {
+		return nil, err
+	}
+
+	switch {
+	case src.magefilesDir != "":
+		commands, err := l.parseMagefilesDir(src.magefilesDir)
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse magefiles directory: %w", err)
 		}
-
 		if l.verbose {
 			utils.Info("%s", fmt.Sprintf("Discovered %d custom commands in magefiles/ directory", len(commands)))
 		}
 		return commands, nil
-	}
-
-	// Fallback to root magefile.go
-	magefilePath := filepath.Join(dir, "magefile.go")
-	if _, err := os.Stat(magefilePath); os.IsNotExist(err) {
+	case len(src.rootFiles) > 0:
+		commands, err := l.parseMagefile(src.rootFiles...)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse magefile: %w", err)
+		}
 		if l.verbose {
-			utils.Info("No magefile.go or magefiles/ directory found, using built-in commands only")
+			utils.Info("%s", fmt.Sprintf("Discovered %d custom commands in %d mage-tagged file(s)", len(commands), len(src.rootFiles)))
+		}
+		return commands, nil
+	default:
+		if l.verbose {
+			utils.Info("No mage files found (magefile.go or magefiles/), using built-in commands only")
 		}
 		return nil, nil
 	}
+}
 
-	// Parse the magefile to discover commands
-	commands, err := l.parseMagefile(magefilePath)
+// findMageSource returns the Go files mage builds when magex delegates a
+// command from dir.
+//
+// The rules mirror mage v1 (mage.Invoke and mage.Magefiles) together with how
+// magex delegates (delegateToMage in cmd/magex):
+//   - magex delegates only when dir has a magefile.go or a magefiles/
+//     directory, so without either there is nothing to build
+//   - in the project root, mage builds the files the mage build tag selects
+//     that are excluded without it, that is files tagged //go:build mage
+//   - when magefiles/ exists, magex moves magefile.go aside; mage still builds
+//     the root if other mage-tagged files remain there, and otherwise builds
+//     magefiles/ (if listing the root fails, mage uses magefiles/ too)
+func findMageSource(dir string) (mageSource, error) {
+	magefilesDir := filepath.Join(dir, magefilesDirName)
+	info, err := os.Stat(magefilesDir)
+	hasMagefilesDir := err == nil && info.IsDir()
+	_, err = os.Stat(filepath.Join(dir, rootMagefileName))
+	hasRootMagefile := err == nil
+	if !hasMagefilesDir && !hasRootMagefile {
+		return mageSource{}, nil
+	}
+
+	rootFiles, err := rootMageFiles(dir)
+	if !hasMagefilesDir {
+		if err != nil {
+			return mageSource{}, fmt.Errorf("failed to parse magefile: %w", err)
+		}
+		return mageSource{rootFiles: rootFiles}, nil
+	}
+
+	rootFiles = slices.DeleteFunc(rootFiles, func(path string) bool {
+		return filepath.Base(path) == rootMagefileName
+	})
+	if err == nil && len(rootFiles) > 0 {
+		return mageSource{rootFiles: rootFiles}, nil
+	}
+	return mageSource{magefilesDir: magefilesDir}, nil
+}
+
+// rootMageFiles returns the files in dir that mage builds from a project root:
+// those the mage build tag selects, minus those built without it.
+func rootMageFiles(dir string) ([]string, error) {
+	tagged, err := buildableGoFiles(mageBuildContext(mageBuildTag), dir)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse magefile: %w", err)
+		return nil, err
+	}
+	untagged, err := buildableGoFiles(mageBuildContext(), dir)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(tagged, func(path string) bool {
+		return slices.Contains(untagged, path)
+	}), nil
+}
+
+// mageBuildContext returns the build context mage lists magefiles with: the
+// default context with the given build tags, for the GOOS and GOARCH in the
+// environment now. build.Default reads them when the program starts, before
+// magex loads the env files that may set them, and mage inherits magex's
+// environment.
+func mageBuildContext(tags ...string) build.Context {
+	ctx := build.Default
+	if goos := os.Getenv("GOOS"); goos != "" {
+		ctx.GOOS = goos
+	}
+	if goarch := os.Getenv("GOARCH"); goarch != "" {
+		ctx.GOARCH = goarch
+	}
+	ctx.BuildTags = tags
+	return ctx
+}
+
+// buildableGoFiles returns the paths of the Go files in dir that ctx builds
+// into the package, as mage's listGoFiles does: test files, cgo files, and
+// files the build constraints exclude are left out, a directory without Go
+// files has none, and files of more than one package are tolerated.
+func buildableGoFiles(ctx build.Context, dir string) ([]string, error) {
+	pkg, err := ctx.ImportDir(dir, 0)
+	if err != nil {
+		var noGoErr *build.NoGoError
+		if errors.As(err, &noGoErr) {
+			return nil, nil
+		}
+		var multiplePkgErr *build.MultiplePackageError
+		if !errors.As(err, &multiplePkgErr) {
+			return nil, fmt.Errorf("failed to list Go files in %s: %w", dir, err)
+		}
 	}
 
-	if l.verbose {
-		utils.Info("%s", fmt.Sprintf("Discovered %d custom commands in magefile.go", len(commands)))
+	files := make([]string, 0, len(pkg.GoFiles))
+	for _, name := range pkg.GoFiles {
+		files = append(files, filepath.Join(dir, name))
 	}
-
-	return commands, nil
+	return files, nil
 }
 
 // CommandInfo holds information about a discovered command
@@ -82,46 +198,39 @@ type CommandInfo struct {
 	Description string
 }
 
-// parseMagefile parses a magefile to discover the targets mage can run
-func (l *Loader) parseMagefile(path string) ([]CommandInfo, error) {
-	file, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.ParseComments)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse file %s: %w", path, err)
+// parseMagefile parses root magefiles together to discover the targets mage
+// can run. A root magefile that can't be parsed is an error.
+func (l *Loader) parseMagefile(paths ...string) ([]CommandInfo, error) {
+	fset := token.NewFileSet()
+	files := make([]*ast.File, 0, len(paths))
+	for _, path := range paths {
+		file, err := parser.ParseFile(fset, path, nil, parser.ParseComments)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse file %s: %w", path, err)
+		}
+		files = append(files, file)
 	}
 
-	return mageTargets([]*ast.File{file}), nil
+	return mageTargets(files), nil
 }
 
-// parseMagefilesDir parses all Go files in the magefiles directory to discover
-// the targets mage can run. A namespace type may be declared in a different
-// file from its methods, so the files are examined together.
+// parseMagefilesDir parses the Go files mage builds from a magefiles
+// directory, those that match the build constraints with or without the mage
+// tag, to discover the targets mage can run. Files that can't be parsed are
+// skipped rather than failing the discovery.
 func (l *Loader) parseMagefilesDir(dir string) ([]CommandInfo, error) {
-	entries, err := os.ReadDir(dir)
+	paths, err := buildableGoFiles(mageBuildContext(mageBuildTag), dir)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read magefiles directory: %w", err)
 	}
 
-	var files []*ast.File
 	fset := token.NewFileSet()
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue // Skip subdirectories
-		}
-
-		// Only process .go files
-		if !strings.HasSuffix(entry.Name(), ".go") {
-			continue
-		}
-
-		// Skip test files
-		if strings.HasSuffix(entry.Name(), "_test.go") {
-			continue
-		}
-
-		file, err := parser.ParseFile(fset, filepath.Join(dir, entry.Name()), nil, parser.ParseComments)
+	files := make([]*ast.File, 0, len(paths))
+	for _, path := range paths {
+		file, err := parser.ParseFile(fset, path, nil, parser.ParseComments)
 		if err != nil {
 			if l.verbose {
-				utils.Info("Warning: failed to parse %s: %v", entry.Name(), err)
+				utils.Info("Warning: failed to parse %s: %v", filepath.Base(path), err)
 			}
 			continue // Skip files that can't be parsed, don't fail the entire discovery
 		}
