@@ -587,13 +587,29 @@ Values follow shell and dotenv quoting rules:
   from the process environment (which includes files loaded before it). An unset variable
   becomes an empty string. Substituted text is never expanded again.
 - `$NAME` without braces expands only when it is the whole value, such as `KEY=$HOME`: the
-  value starts with `$` and contains no spaces, and everything after the `$` is the name.
-  Write `${HOME}/bin`, not `$HOME/bin` (which looks up a variable named `HOME/bin`). A `$`
-  anywhere else is kept as written.
-- Use single quotes for a value that must stay unexpanded, such as a command line whose
-  `${...}` references are resolved later by whatever runs it.
-- A quoted value may be followed by whitespace and a `# comment`. Neither quote style
-  processes escape sequences, and an `export ` prefix is accepted.
+  value starts with `$` and contains no spaces, and everything after the `$` is the name. A
+  `$` anywhere else is kept as written.
+- Single-quote settings that hold a command line, such as
+  `MAGE_X_MIGRATE_COMMAND='migrate -database ${DATABASE_URL} up'` and
+  `MAGE_X_GENERATE_COMMAND`. `magex` then expands their `${...}` references at run time,
+  against the environment it gives the command, instead of at load time, where an unset
+  variable silently becomes an empty string.
+- A quoted value may be followed by whitespace and a `# comment`, and an `export ` prefix is
+  accepted. Escape sequences are not processed: `\"` does not end a double-quoted value, but
+  the backslash is kept.
+
+GitHub Actions workflows source the same `.github/env` files with bash (`load-env.sh`), and
+a few constructs still behave differently in `magex`, so keep env-file values simple:
+
+- `KEY=$HOME/bin`: bash expands `$HOME`, but `magex` expands a bare `$NAME` only when it is
+  the whole value, so it looks up `HOME/bin` and sets an empty value. Write `${HOME}/bin`.
+- `KEY=${X:-default}`: parameter-expansion operators such as `:-` are not supported;
+  `magex` looks up a variable named `X:-default` and sets an empty value.
+- `KEY="say \"hi\""`: backslash escapes are not processed in double quotes, so the
+  backslashes are kept, and `\$` does not prevent expansion. Use single quotes for literal
+  text.
+- `KEY='a'b`: quotes must enclose the whole value (optionally followed by a comment);
+  otherwise the value is read as unquoted, quotes included.
 
 ## ⚙️ Advanced Configuration
 
