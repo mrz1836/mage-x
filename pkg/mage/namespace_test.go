@@ -324,6 +324,9 @@ func TestUpdateNamespace_Check(t *testing.T) {
 }
 
 func TestGenerateNamespace_Default(t *testing.T) {
+	// Generate.Default works on the enclosing module, so run it outside this
+	// repository: an empty directory has nothing to generate.
+	t.Chdir(t.TempDir())
 	withMockRunner(t, func(mockRunner *MockCommandRunner) {
 		mockRunner.On("RunCmd", "go", "generate", "-v").Return(nil).Maybe()
 

@@ -1,6 +1,7 @@
 package mage
 
 import (
+	"context"
 	"os"
 	osexec "os/exec"
 	"path/filepath"
@@ -81,6 +82,9 @@ func setupGenerateProject(t *testing.T, files map[string]string) (string, *gener
 	t.Setenv("MAGE_X_TEST_EXCLUDE_MODULES", "")
 	t.Setenv("MAGE_X_VERBOSE", "")
 	t.Setenv(envGenerateTimeout, "")
+	t.Setenv(envGenerateCheckRunning, "")
+	t.Setenv("GOWORK", "off")
+	t.Setenv("GOFLAGS", "")
 	TestResetConfig()
 	t.Cleanup(TestResetConfig)
 
@@ -226,6 +230,108 @@ func TestGenerateDefaultUnit(t *testing.T) {
 		assert.Contains(t, err.Error(), assert.AnError.Error())
 		assert.Len(t, runner.calls, 2, "a failing module does not stop the others")
 	})
+}
+
+// TestGenerateDefaultFromSubdirectory tests that Generate.Default works on the
+// module that contains the current directory.
+func TestGenerateDefaultFromSubdirectory(t *testing.T) {
+	t.Run("a package directory generates its module", func(t *testing.T) {
+		dir, runner := setupGenerateProject(t, map[string]string{
+			"go.mod":             "module example.com/root\n\ngo 1.22\n",
+			"pkg/version/gen.go": "package version\n\n//go:generate echo version\n",
+			"tools/go.mod":       "module example.com/root/tools\n\ngo 1.22\n",
+			"tools/gen.go":       generateDirective,
+		})
+		sub := filepath.Join(dir, "pkg", "version")
+		t.Chdir(sub)
+
+		require.NoError(t, Generate{}.Default())
+
+		require.Len(t, runner.calls, 2, "the enclosing root module and the module nested in it")
+		assert.Equal(t, dir, runner.calls[0].dir)
+		assert.Equal(t, filepath.Join(dir, "tools"), runner.calls[1].dir)
+		cwd, err := os.Getwd()
+		require.NoError(t, err)
+		assert.True(t, sameDirectory(sub, cwd), "the working directory is restored")
+	})
+
+	t.Run("a directory inside a nested module generates that module", func(t *testing.T) {
+		dir, runner := setupGenerateProject(t, map[string]string{
+			"go.mod":             "module example.com/root\n\ngo 1.22\n",
+			"main.go":            generateDirective,
+			"tools/go.mod":       "module example.com/root/tools\n\ngo 1.22\n",
+			"tools/gen/gen.go":   "package gen\n\n//go:generate echo tools\n",
+			"tools/gen/other.go": "package gen\n",
+		})
+		t.Chdir(filepath.Join(dir, "tools", "gen"))
+
+		require.NoError(t, Generate{}.Default())
+
+		require.Len(t, runner.calls, 1)
+		assert.Equal(t, filepath.Join(dir, "tools"), runner.calls[0].dir)
+	})
+
+	t.Run("outside any module the current directory is used", func(t *testing.T) {
+		dir, runner := setupGenerateProject(t, map[string]string{
+			"svc/go.mod": "module example.com/svc\n\ngo 1.22\n",
+			"svc/gen.go": generateDirective,
+		})
+
+		require.NoError(t, Generate{}.Default())
+
+		require.Len(t, runner.calls, 1)
+		assert.Equal(t, filepath.Join(dir, "svc"), runner.calls[0].dir)
+	})
+}
+
+// TestGenerateDefaultNoModulesUnderCheck tests that finding no module to
+// generate fails under generate:check and is a no-op otherwise.
+func TestGenerateDefaultNoModulesUnderCheck(t *testing.T) {
+	t.Run("no module at all", func(t *testing.T) {
+		_, runner := setupGenerateProject(t, map[string]string{"main.go": generateDirective})
+		require.NoError(t, Generate{}.Default(), "magex generate has nothing to do")
+
+		t.Setenv(envGenerateCheckRunning, trueValue)
+		err := Generate{}.Default()
+
+		require.ErrorIs(t, err, errGenerateNoModules)
+		assert.Empty(t, runner.calls)
+	})
+
+	t.Run("every module excluded", func(t *testing.T) {
+		_, runner := setupGenerateProject(t, map[string]string{
+			"go.mod":  "module example.com/root\n\ngo 1.22\n",
+			"main.go": generateDirective,
+		})
+		t.Setenv("MAGE_X_TEST_EXCLUDE_MODULES", "root")
+		t.Setenv(envGenerateCheckRunning, trueValue)
+		TestResetConfig()
+
+		require.ErrorIs(t, Generate{}.Default(), errGenerateNoModules)
+		assert.Empty(t, runner.calls)
+	})
+
+	t.Run("a module without directives still passes", func(t *testing.T) {
+		_, runner := setupGenerateProject(t, map[string]string{
+			"go.mod":  "module example.com/root\n\ngo 1.22\n",
+			"main.go": "package main\n",
+		})
+		t.Setenv(envGenerateCheckRunning, trueValue)
+
+		require.NoError(t, Generate{}.Default())
+		assert.Empty(t, runner.calls)
+	})
+}
+
+// TestFormatCanceledErrorWithoutTimeout tests the cancel message of a command
+// that had no time limit.
+func TestFormatCanceledErrorWithoutTimeout(t *testing.T) {
+	err := formatCanceledError(CommandContext{Name: "go"}, context.Canceled)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, "command 'go' was canceled: context canceled", err.Error())
+
+	err = formatCanceledError(CommandContext{Name: "go", Timeout: time.Minute}, context.Canceled)
+	assert.Equal(t, "command 'go' was canceled after 1m0s: context canceled", err.Error())
 }
 
 // TestGenerateAllUnit tests that Generate.All matches Generate.Default

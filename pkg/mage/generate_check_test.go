@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -138,7 +139,7 @@ func (f *fakeGenerateRepo) git(_ context.Context, dir string, env []string, stdo
 				f.addedPathspecs = strings.Split(strings.TrimSuffix(string(data), "\x00"), "\x00")
 			}
 		}
-	case sub[0] == "diff" && sub[len(sub)-1] == "--stat":
+	case sub[0] == "diff" && slices.Contains(sub, "--stat"):
 		out = f.stat
 	case sub[0] == "diff":
 		out = f.patch
@@ -208,6 +209,7 @@ func TestGenerateCheckCleanTreePasses(t *testing.T) {
 
 		require.Len(t, f.commands, 1)
 		assert.Equal(t, envGenerateCommand, f.commands[0].Setting)
+		assert.Equal(t, f.top, f.commands[0].Dir, "the command runs at the repository root")
 		assert.Equal(t, defaultGenerateTimeout, f.commands[0].Timeout)
 		assert.Contains(t, f.commands[0].Env, envGenerateCheckRunning+"="+trueValue)
 		assert.Equal(t, 2, f.statusCalls())
@@ -348,8 +350,9 @@ func TestGenerateCheckRunsCurrentMagex(t *testing.T) {
 		})
 	}
 
-	t.Run("missing magex fails before generation", func(t *testing.T) {
+	t.Run("missing magex fails before tools are installed", func(t *testing.T) {
 		f := newFakeGenerateRepo(t)
+		t.Setenv(envGenerateTools, "golang.org/x/tools/cmd/stringer@v0.30.0")
 		f.magexErr = fmt.Errorf("%w: the running program is not magex", errMagexNotFound)
 
 		err := f.run()
@@ -357,6 +360,7 @@ func TestGenerateCheckRunsCurrentMagex(t *testing.T) {
 		require.ErrorIs(t, err, errMagexNotFound)
 		assert.Contains(t, err.Error(), envGenerateCommand+" starts with magex")
 		assert.Contains(t, err.Error(), "install magex or set "+envGenerateCommand)
+		assert.Empty(t, f.installedLists, "nothing is installed for a command that cannot run")
 		assert.Empty(t, f.commands)
 	})
 }
@@ -636,39 +640,76 @@ func TestGenerateCheckFailureLeftovers(t *testing.T) {
 	}
 }
 
-// TestCleanupCommands tests the cleanup command limits and fallbacks.
+// TestCleanupCommands tests that cleanup commands always name exact paths.
 func TestCleanupCommands(t *testing.T) {
-	many := make([]worktreeChange, maxCleanupPaths+1)
-	for i := range many {
-		many[i] = worktreeChange{Path: fmt.Sprintf("gen/f%02d.go", i), Code: "??", Status: ChangeAdded}
-	}
-	assert.Equal(t, []string{"git clean -f -- :/"}, cleanupCommands(many, ""),
-		"too many paths fall back to the whole repository")
+	t.Run("long lists are split, never widened", func(t *testing.T) {
+		many := make([]worktreeChange, maxCleanupPaths+1)
+		for i := range many {
+			many[i] = worktreeChange{Path: fmt.Sprintf("gen/f%02d.go", i), Code: "??", Status: ChangeAdded}
+		}
 
-	tracked := []worktreeChange{{Path: "a.go", Code: " M", Status: ChangeModified}}
-	assert.Equal(t, []string{"git restore --source=HEAD --staged --worktree -- :/a.go"},
-		cleanupCommands(tracked, topPathspecPrefix), "an unknown prefix uses root-relative pathspecs")
+		commands := cleanupCommands(many, "")
+
+		require.Len(t, commands, 2)
+		assert.Equal(t, maxCleanupPaths, strings.Count(commands[0], "gen/f"))
+		assert.Equal(t, "git clean -f -- gen/f25.go", commands[1])
+		for _, command := range commands {
+			assert.NotContains(t, command, ":/")
+		}
+	})
+
+	t.Run("paths git would read as globs or magic are literal", func(t *testing.T) {
+		changes := []worktreeChange{
+			{Path: "gen/[x].go", Code: " M", Status: ChangeModified},
+			{Path: "gen/*.go", Code: " M", Status: ChangeModified},
+			{Path: ":odd.go", Code: " M", Status: ChangeModified},
+			{Path: "=cmd.go", Code: " M", Status: ChangeModified},
+		}
+
+		assert.Equal(t, []string{
+			"git restore --source=HEAD --staged --worktree -- ':(literal)gen/[x].go' ':(literal)gen/*.go' ':(literal):odd.go' '=cmd.go'",
+		}, cleanupCommands(changes, ""))
+	})
+
+	t.Run("an unknown current directory uses root-relative literal pathspecs", func(t *testing.T) {
+		tracked := []worktreeChange{{Path: "a.go", Code: " M", Status: ChangeModified}}
+
+		assert.Equal(t, []string{"git restore --source=HEAD --staged --worktree -- ':(top,literal)a.go'"},
+			cleanupCommands(tracked, topPathspecPrefix))
+	})
+
 	assert.Empty(t, cleanupCommands(nil, ""))
 }
 
 // TestCleanupCommandsRealRepository runs the suggested commands with real git
-// from a subdirectory and checks that they leave a clean tree.
+// from a subdirectory and checks that they discard exactly the listed files:
+// the tree is clean afterwards, and an edit hidden by assume-unchanged, in a
+// file whose name a glob for another path would match, survives.
 func TestCleanupCommandsRealRepository(t *testing.T) {
 	dir, _ := newGitTestRepo(t)
-	commitFiles(t, dir, "seed", map[string]string{"sub/keep.txt": "keep\n", "gone.txt": "gone\n"})
+	commitFiles(t, dir, "seed", map[string]string{
+		"sub/keep.txt": "keep\n", "gone.txt": "gone\n", "a1.txt": "one\n", "a[1].txt": "bracket\n",
+	})
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "README.md"), []byte("changed\n"), 0o600))
 	require.NoError(t, os.Remove(filepath.Join(dir, "gone.txt")))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "staged.txt"), []byte("staged\n"), 0o600))
 	runGit(t, dir, "add", "staged.txt")
-	require.NoError(t, os.MkdirAll(filepath.Join(dir, "gen dir"), 0o750))
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "gen dir", "new file.txt"), []byte("new\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "a[1].txt"), []byte("changed\n"), 0o600))
+	for i := range maxCleanupPaths + 3 {
+		name := filepath.Join(dir, "gen dir", fmt.Sprintf("new file %02d.txt", i))
+		require.NoError(t, os.MkdirAll(filepath.Dir(name), 0o750))
+		require.NoError(t, os.WriteFile(name, []byte("new\n"), 0o600))
+	}
+	// A local edit that git status does not report.
+	runGit(t, dir, "update-index", "--assume-unchanged", "a1.txt")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "a1.txt"), []byte("local edit\n"), 0o600))
 
 	sub := filepath.Join(dir, "sub")
 	t.Chdir(sub)
 	c := newGenerateChecker()
 	changes, err := c.status(t.Context())
 	require.NoError(t, err)
-	require.Len(t, changes, 4)
+	require.Len(t, changes, 4+maxCleanupPaths+3)
 	prefix, err := c.gitOutput(t.Context(), "", nil, "rev-parse", "--show-prefix")
 	require.NoError(t, err)
 
@@ -679,6 +720,9 @@ func TestCleanupCommandsRealRepository(t *testing.T) {
 	}
 
 	assert.Empty(t, runGit(t, dir, "status", "--porcelain", "--untracked-files=all"))
+	data, err := os.ReadFile(filepath.Join(dir, "a1.txt")) //nolint:gosec // G304: test temp file
+	require.NoError(t, err)
+	assert.Equal(t, "local edit\n", string(data), "files the check did not list are left alone")
 }
 
 // driftStatus is a git status with a modified, an untracked, and a deleted file.
@@ -720,13 +764,49 @@ func TestGenerateCheckDriftLocal(t *testing.T) {
 		require.NotEmpty(t, call.env)
 		assert.True(t, strings.HasPrefix(call.env[0], "GIT_INDEX_FILE="), "git %v must use a temporary index", call.args)
 		assert.NotEqual(t, "GIT_INDEX_FILE="+filepath.Join(f.top, ".git", "index"), call.env[0])
+		assert.Equal(t, []string{"-c", "core.splitIndex=false"}, call.args[:2], "no sharedindex file is written")
 		if sub[0] == "diff" {
 			diffs++
-			assert.Equal(t, []string{"-c", "core.quotePath=false"}, call.args[:2], "non-ASCII paths are not escaped")
+			assert.Contains(t, strings.Join(call.args, " "), "-c core.quotePath=false", "non-ASCII paths are not escaped")
 			assert.Equal(t, "HEAD", sub[1], "staged changes are included")
+			assert.Equal(t, "--", sub[len(sub)-1], "a file named HEAD is not read as a revision")
+			if slices.Contains(sub, "--stat") {
+				assert.Contains(t, sub, "--stat-count=200")
+			}
 		}
 	}
 	assert.Equal(t, 2, diffs, "git diff --stat and git diff")
+}
+
+// TestGenerateCheckListCaps tests that long file lists are capped in the log.
+func TestGenerateCheckListCaps(t *testing.T) {
+	var status strings.Builder
+	for i := range maxListedChanges + 5 {
+		fmt.Fprintf(&status, "?? gen/f%03d.go\x00", i)
+	}
+
+	t.Run("drift annotations", func(t *testing.T) {
+		f := newFakeGenerateRepo(t)
+		f.statuses = []string{"", status.String()}
+
+		require.ErrorIs(t, f.run(), ErrGeneratedFilesNeedRegen)
+
+		out := f.out.String()
+		assert.Equal(t, maxListedChanges, strings.Count(out, "error: [generated code drift] added (untracked)"))
+		assert.Contains(t, out, "error: [generated code drift] ... and 5 more files changed by `magex generate`\n")
+		assert.NotContains(t, out, fmt.Sprintf("gen/f%03d.go: error", maxListedChanges))
+	})
+
+	t.Run("dirty tree", func(t *testing.T) {
+		f := newFakeGenerateRepo(t)
+		f.statuses = []string{status.String()}
+
+		require.ErrorIs(t, f.run(), errGenerateTreeDirty)
+
+		out := f.out.String()
+		assert.Equal(t, maxListedChanges, strings.Count(out, "  ?? gen/f"))
+		assert.Contains(t, out, "  ... and 5 more files\n")
+	})
 }
 
 // TestGenerateCheckDriftInGitHubActions tests annotations, log fencing, and
@@ -892,6 +972,8 @@ func TestJoinCommandLineRoundTrip(t *testing.T) {
 	}
 	assert.Equal(t, "go generate ./...", joinCommandLine([]string{"go", "generate", "./..."}),
 		"plain arguments are not quoted")
+	assert.Equal(t, "rm -- '=name' a=b", joinCommandLine([]string{"rm", "--", "=name", "a=b"}),
+		"a leading = is quoted so zsh does not expand it to a command path")
 }
 
 // TestDriftSummaryMarkdown tests the escaping and limits of the step summary.
@@ -916,7 +998,7 @@ func TestDriftSummaryMarkdown(t *testing.T) {
 
 		assert.Contains(t, md, fmt.Sprintf("`f%04d.go`", maxSummaryFiles-1))
 		assert.NotContains(t, md, fmt.Sprintf("`f%04d.go`", maxSummaryFiles))
-		assert.Contains(t, md, "- ... and 2 files more\n")
+		assert.Contains(t, md, "- ... and 2 more files\n")
 		assert.NotContains(t, md, "<details>")
 	})
 
@@ -929,7 +1011,7 @@ func TestDriftSummaryMarkdown(t *testing.T) {
 		md := driftSummary("magex generate", drift, cappedDiff{})
 
 		assert.Less(t, len(md), maxSummaryListBytes+1024)
-		assert.Contains(t, md, " files more\n")
+		assert.Contains(t, md, " more files\n")
 	})
 
 	t.Run("stays under the GitHub limit with the largest diff", func(t *testing.T) {
@@ -994,15 +1076,29 @@ func TestRenderDiffRealRepository(t *testing.T) {
 	runGit(t, dir, "add", "staged.go")
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "modified.go"), []byte("package a\n\nvar Modified = 1\n"), 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "ünï_gen.go"), []byte("package a\n\nvar New = 1\n"), 0o600))
+	// With a split index, updating a copy of the index must not write a
+	// sharedindex file into the repository.
+	runGit(t, dir, "config", "core.splitIndex", "true")
+	runGit(t, dir, "update-index", "--split-index")
 	statusBefore := runGit(t, dir, "status", "--porcelain")
 
 	c := newGenerateChecker()
 	drift, err := c.status(t.Context())
 	require.NoError(t, err)
 	require.Len(t, drift, 3)
-	stat, diff, err := c.renderDiff(t.Context(), drift, 1000)
+	top, err := c.gitOutput(t.Context(), "", nil, "rev-parse", "--show-toplevel")
+	require.NoError(t, err)
+	sharedIndexes := filepath.Join(dir, ".git", "sharedindex.*")
+	sharedBefore, err := filepath.Glob(sharedIndexes)
+	require.NoError(t, err)
+	require.NotEmpty(t, sharedBefore)
+
+	stat, diff, err := c.renderDiff(t.Context(), strings.TrimSpace(top), drift, 1000)
 	require.NoError(t, err)
 
+	sharedAfter, err := filepath.Glob(sharedIndexes)
+	require.NoError(t, err)
+	assert.Equal(t, sharedBefore, sharedAfter, "no sharedindex file is written for the temporary index")
 	for _, name := range []string{"staged.go", "modified.go", "ünï_gen.go"} {
 		assert.Contains(t, stat, " "+name+" ")
 	}

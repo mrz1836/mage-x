@@ -14,6 +14,7 @@ import (
 	"github.com/magefile/mage/mg"
 
 	"github.com/mrz1836/mage-x/pkg/common/fileops"
+	"github.com/mrz1836/mage-x/pkg/mage/runtimectx"
 	"github.com/mrz1836/mage-x/pkg/utils"
 )
 
@@ -24,6 +25,10 @@ var (
 	// ErrGeneratedFilesNeedRegen is returned by Generate.Check when running the
 	// generation command changes, adds, or deletes files.
 	ErrGeneratedFilesNeedRegen = errors.New("generated files need to be regenerated")
+
+	// errGenerateNoModules is returned by Generate.Default under generate:check
+	// when it finds no Go module to generate.
+	errGenerateNoModules = errors.New("generate:check found no Go module to generate")
 )
 
 // Generate namespace for code generation tasks
@@ -32,7 +37,9 @@ type Generate mg.Namespace
 // Default runs `go generate ./...` in every Go module of the repository.
 //
 // This function performs the following steps:
-// - Discovers the Go modules under the current directory and drops the ones
+// - From a subdirectory of a module, changes to that module's root (the
+// directory of `go env GOMOD`) for the run
+// - Discovers the Go modules under that directory and drops the ones
 // excluded from processing (test.exclude_modules or MAGE_X_TEST_EXCLUDE_MODULES),
 // like test and lint do, and the ones under testdata or a directory starting
 // with "_" or ".", which Go tooling ignores
@@ -49,6 +56,8 @@ type Generate mg.Namespace
 // - nil when there is nothing to generate or every module succeeds
 // - An error for an invalid MAGE_X_GENERATE_TIMEOUT, or naming each module
 // where go generate failed
+// - Under generate:check, an error when there is no module to generate, so
+// the check cannot pass without generating anything
 //
 // Side Effects:
 // - Runs the commands of every //go:generate directive, which usually write files
@@ -62,6 +71,14 @@ func (Generate) Default() error {
 		return err
 	}
 
+	// From a subdirectory, work on the module that contains it rather than
+	// only on the modules below it.
+	leave, err := enterEnclosingModule()
+	if err != nil {
+		return err
+	}
+	defer leave()
+
 	ctx, err := prepareModuleCommand(ModuleCommandConfig{
 		Header:    "Running Code Generation",
 		Operation: "code generation",
@@ -70,12 +87,12 @@ func (Generate) Default() error {
 		return fmt.Errorf("failed to prepare code generation: %w", err)
 	}
 	if ctx == nil {
-		return nil
+		return noModulesToGenerate()
 	}
 	modules := generateModules(ctx.Modules)
 	if len(modules) == 0 {
 		utils.Warn("No modules to run code generation in")
-		return nil
+		return noModulesToGenerate()
 	}
 
 	// Only modules with a directive need go generate; scanning per module
@@ -110,6 +127,65 @@ func (Generate) Default() error {
 		return fmt.Errorf("go generate failed: %w", err)
 	}
 	return nil
+}
+
+// noModulesToGenerate returns the result of finding no module to generate:
+// nothing to do for magex generate, but a failure when generate:check runs
+// it, because a check that generated nothing must not pass.
+func noModulesToGenerate() error {
+	if os.Getenv(envGenerateCheckRunning) != trueValue {
+		return nil
+	}
+	dir, err := os.Getwd()
+	if err != nil {
+		dir = "."
+	}
+	return fmt.Errorf("%w in %s", errGenerateNoModules, dir)
+}
+
+// enterEnclosingModule changes to the root of the module that contains the
+// current directory, the directory of `go env GOMOD`, when that is another
+// directory, and returns a function that changes back. Outside any module,
+// or when the go command cannot tell, it stays in the current directory.
+func enterEnclosingModule() (func(), error) {
+	stay := func() {}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return stay, fmt.Errorf("get the working directory: %w", err)
+	}
+
+	// GOWORK=off asks for the module itself, not a workspace.
+	gomod, err := captureCommandEnv(runtimectx.Context(), []string{"GOWORK=off"}, CmdGo, "env", "GOMOD")
+	if err != nil {
+		utils.Debug("go env GOMOD failed, generating from %s: %v", cwd, err)
+		return stay, nil
+	}
+	gomod = strings.TrimSpace(gomod)
+	if gomod == "" || gomod == os.DevNull {
+		return stay, nil
+	}
+	root := filepath.Dir(gomod)
+	if sameDirectory(root, cwd) {
+		return stay, nil
+	}
+
+	if err = os.Chdir(root); err != nil {
+		return stay, fmt.Errorf("change to the module root %s: %w", root, err)
+	}
+	utils.Info("Generating in %s, the module that contains %s", root, cwd)
+	return func() {
+		if chErr := os.Chdir(cwd); chErr != nil {
+			utils.Warn("Failed to change back to %s: %v", cwd, chErr)
+		}
+	}, nil
+}
+
+// sameDirectory reports whether a and b name the same directory, following
+// symlinks such as macOS /var and /private/var.
+func sameDirectory(a, b string) bool {
+	infoA, errA := os.Stat(a)
+	infoB, errB := os.Stat(b)
+	return errA == nil && errB == nil && os.SameFile(infoA, infoB)
 }
 
 // generateModules drops the modules inside a directory that Go tooling

@@ -166,6 +166,28 @@ func TestGenerateCheckEndToEnd(t *testing.T) {
 		assert.Contains(t, string(data), "- `pkg/version/version_gen.go` (modified)")
 	})
 
+	t.Run("stale generated code fails from a subdirectory", func(t *testing.T) {
+		resetTree()
+		sub := filepath.Join(repo, "pkg", "version")
+
+		out, code := runIn(t, sub, env, magex, "generate:check")
+
+		assert.Equal(t, 1, code, out)
+		assert.Contains(t, out, "pkg/version/version_gen.go: error: [generated code drift] modified by `magex generate`")
+		assert.Contains(t, out, "run `magex generate` and commit the result")
+	})
+
+	t.Run("magex generate from a subdirectory generates the enclosing module", func(t *testing.T) {
+		resetTree()
+
+		out, code := runIn(t, filepath.Join(repo, "pkg"), env, magex, "generate")
+
+		require.Zero(t, code, out)
+		data, readErr := os.ReadFile(filepath.Join(repo, "pkg", "version", "version_gen.go")) //nolint:gosec // G304: test temp file
+		require.NoError(t, readErr)
+		assert.Equal(t, generatedVersionFile("1.1.0"), string(data))
+	})
+
 	t.Run("regenerated and committed code passes", func(t *testing.T) {
 		resetTree()
 		out, code := runIn(t, repo, env, magex, "generate")
@@ -178,5 +200,33 @@ func TestGenerateCheckEndToEnd(t *testing.T) {
 		assert.Equal(t, 0, code, out)
 		assert.Contains(t, out, "Generated code is up to date")
 		assert.Empty(t, strings.TrimSpace(git("status", "--porcelain", "--untracked-files=all")))
+
+		out, code = runIn(t, filepath.Join(repo, "pkg", "version"), env, magex, "generate:check")
+		assert.Equal(t, 0, code, out)
+		assert.Contains(t, out, "Generated code is up to date")
 	})
+}
+
+// TestGenerateCheckWithoutModuleFails checks that generate:check fails, rather
+// than passes, in a repository where magex generate finds no Go module.
+func TestGenerateCheckWithoutModuleFails(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs git and the magex binary")
+	}
+	magex, err := filepath.Abs("magex")
+	require.NoError(t, err)
+
+	env := generateCheckEnv(t)
+	repo := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "README.md"), []byte("no Go here\n"), 0o600))
+	for _, args := range [][]string{{"init", "-q"}, {"add", "-A"}, {"commit", "-q", "-m", "init"}} {
+		out, code := runIn(t, repo, env, "git", args...)
+		require.Zerof(t, code, "git %s: %s", strings.Join(args, " "), out)
+	}
+
+	out, code := runIn(t, repo, env, magex, "generate:check")
+
+	assert.Equal(t, 1, code, out)
+	assert.Contains(t, out, "generate:check found no Go module to generate")
+	assert.NotContains(t, out, "Generated code is up to date")
 }

@@ -469,7 +469,8 @@ export MAGE_X_INSTALL_DIR="$HOME/.local/bin"   # where `build:dev` installs (def
 
 > **`MAGE_X_BUILD_TIMEOUT`** caps how long a single `go build` (or `go run`) invocation
 > may run before it is canceled. It accepts any [Go duration string](https://pkg.go.dev/time#ParseDuration)
-> (e.g. `90s`, `10m`); invalid or empty values fall back to the 5-minute default.
+> (e.g. `90s`, `10m`); `0` means no limit, and invalid or empty values fall back to the
+> 5-minute default.
 > Raise it when warming a cold build cache for a large dependency tree — for example
 > `magex build:prebuild` with low parallelism on a constrained CI runner, where a
 > single batch can otherwise exceed the default and be killed mid-compile.
@@ -634,11 +635,15 @@ export MAGE_X_BASE_REF="origin/main"                # comparison base for change
 export MAGE_X_GENERATE_COMMAND="magex generate"   # command generate:check runs, without a shell (default: magex generate)
 export MAGE_X_GENERATE_TOOLS=""                   # exact module@vX.Y.Z generators to install first (default: none)
 export MAGE_X_GENERATE_DIFF_LINES="200"           # diff lines generate:check prints on drift (default 200; 0 prints none)
-export MAGE_X_GENERATE_TIMEOUT="10m"              # limit for each go generate run and for generate:check's command (default 10m; 0 means no limit)
+export MAGE_X_GENERATE_TIMEOUT="10m"              # generate: limit per module; generate:check: limit for the whole command (default 10m; 0 = no limit)
 ```
 
 > **`magex generate`** runs `go generate ./...` in every Go module of the repository, so
-> nested modules are covered too (`./...` stops at a nested `go.mod`). Like the Go
+> nested modules are covered too (`./...` stops at a nested `go.mod`). Run from a
+> subdirectory, it works on the module that contains that directory (the directory of
+> `go env GOMOD`) and the modules nested in it, so running it in `pkg/` regenerates the
+> whole module rather than nothing; outside any module it starts from the current
+> directory. Like the Go
 > tooling, it skips modules and `//go:generate` lines under `vendor`, `testdata`, and
 > directories whose names start with `_` or `.` (such as `_examples` or `.github`), so
 > test fixtures are not regenerated. It runs only in modules that contain a directive,
@@ -649,17 +654,22 @@ export MAGE_X_GENERATE_TIMEOUT="10m"              # limit for each go generate r
 > `MAGE_X_TEST_EXCLUDE_MODULES` as `test` and `lint` do (so an excluded module is
 > neither generated nor checked by `generate:check`), and adds `-v`, which lists every
 > file processed, only in verbose mode (`magex -v`, `MAGE_X_VERBOSE`, or `build.verbose`).
-> Each `go generate` run (one per module) is limited by `MAGE_X_GENERATE_TIMEOUT`, which
-> also applies to `build:generate`; an invalid value fails `magex generate` before
-> anything runs. `magex generate:all` does the same as `magex generate`.
+> `MAGE_X_GENERATE_TIMEOUT` limits each `go generate` run, that is each module, and also
+> applies to `build:generate`; an invalid value fails `magex generate` before anything
+> runs. `magex generate:all` does the same as `magex generate`.
 
 > **`magex generate:check`** verifies that committed generated code is up to date:
 >
 > 1. It refuses to start unless the working tree is clean (`git status --porcelain
->    --untracked-files=all` prints nothing) and lists the files to commit or stash.
-> 2. It runs `MAGE_X_GENERATE_COMMAND` directly, without a shell, under
->    `MAGE_X_GENERATE_TIMEOUT`, and passes that timeout to the command's environment so
->    a child `magex generate` uses it too. The value follows the **Command settings**
+>    --untracked-files=all` prints nothing) and lists the files to commit, stash, or
+>    discard.
+> 2. It runs `MAGE_X_GENERATE_COMMAND` directly, without a shell, at the repository root
+>    (`git rev-parse --show-toplevel`), so the check covers the whole repository from any
+>    subdirectory. `MAGE_X_GENERATE_TIMEOUT` limits the whole command, however many
+>    modules it generates, and is passed to the command's environment so a child
+>    `magex generate` limits each of its modules with it too. When that child finds no Go
+>    module to generate, the check fails instead of passing without generating anything.
+>    The value follows the **Command settings**
 >    rules above: it is split like shell words, `$NAME` and `${NAME}` expand from the
 >    environment the command gets (an unset variable fails the check before anything
 >    runs), and shell syntax such as `&&` reaches the program as plain arguments. A
@@ -667,11 +677,12 @@ export MAGE_X_GENERATE_TIMEOUT="10m"              # limit for each go generate r
 >    the check, so the same version generates and checks, and that magex resolves
 >    `generate` exactly as when you run `magex generate` yourself. When the check runs
 >    inside another program, such as a compiled magefile that calls `Generate.Check`,
->    `magex` is taken from `PATH` instead, and the check fails before generating anything
->    if it is not there.
+>    `magex` is taken from `PATH` instead, and the check fails before installing tools
+>    or generating anything if it is not there.
 > 3. Any file the command modified, added (untracked), or deleted fails the check, whether
 >    or not the command staged it. Each gets an error annotation titled
->    `generated code drift`, followed by `git diff --stat` and the diff against `HEAD`,
+>    `generated code drift` (the first 200 files, then one annotation counting the rest),
+>    followed by `git diff --stat` (also the first 200 files) and the diff against `HEAD`,
 >    capped at `MAGE_X_GENERATE_DIFF_LINES` lines and 256 KiB with a count of the lines
 >    left out. In GitHub Actions the file list and the capped diff also go to the step
 >    summary, and a passing run adds a one-line summary. A failing run exits non-zero
@@ -681,9 +692,12 @@ export MAGE_X_GENERATE_TIMEOUT="10m"              # limit for each go generate r
 > The regenerated files are left in place, so after a local failure the fix is ready to
 > review and commit. When the generation command itself fails or times out, its partial
 > output is not something to commit: the check lists the files it left changed and prints
-> the exact `git restore` and `git clean` commands that discard them. The git index is never changed: untracked files appear in the diff
-> through a temporary copy of it. Invalid settings fail before anything runs, naming the
-> variable.
+> `git restore` and `git clean` commands that discard exactly those files. The commands
+> name every path (split into several commands for long lists) and never a directory or
+> the whole repository, so files whose local edits git status does not show, such as
+> files marked `assume-unchanged`, are left alone. The git index is never changed:
+> untracked files appear in the diff through a temporary copy of it. Invalid settings
+> fail before anything runs, naming the variable.
 
 > **Generator tools.** Prefer `tool` directives in `go.mod` (Go 1.24 and later) for the
 > generators your `//go:generate` lines run: `go get -tool golang.org/x/tools/cmd/stringer@v0.30.0`,

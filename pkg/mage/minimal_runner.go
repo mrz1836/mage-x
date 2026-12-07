@@ -338,6 +338,10 @@ func formatCanceledError(cmdCtx CommandContext, cause error) error {
 		return fmt.Errorf("command '%s' in '%s' was canceled: %w",
 			cmdCtx.Name, cmdCtx.Dir, cause)
 	}
+	// A timeout of zero or less means no limit, so there is no duration to report.
+	if cmdCtx.Timeout <= 0 {
+		return fmt.Errorf("command '%s' was canceled: %w", cmdCtx.Name, cause)
+	}
 	return fmt.Errorf("command '%s' was canceled after %s: %w",
 		cmdCtx.Name, cmdCtx.Timeout, cause)
 }
