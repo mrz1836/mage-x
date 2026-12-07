@@ -3,9 +3,7 @@ package mage
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io/fs"
 	"maps"
 	"os"
 	"slices"
@@ -160,6 +158,9 @@ func (r *openapiRunner) lint(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	if err = checkRepoPathForTools(root, false); err != nil {
+		return err
+	}
 	ruleset, hasRuleset, err := r.resolveRepoFile(root, EnvOpenapiLintRuleset, os.Getenv(EnvOpenapiLintRuleset), openapiRulesetDefaults()...)
 	if err != nil {
 		return err
@@ -169,7 +170,7 @@ func (r *openapiRunner) lint(ctx context.Context, args []string) error {
 			return rulesetErr
 		}
 	}
-	specs, err := r.discoverSpecs(root, specCfg.patterns)
+	specs, err := r.discoverSpecs(root, specCfg.patterns, false)
 	if err != nil {
 		return err
 	}
@@ -180,7 +181,10 @@ func (r *openapiRunner) lint(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	vacuumConfig, removeConfig, err := writeEmptyVacuumConfig()
+	// An empty --config stops vacuum from reading a vacuum.conf.yaml in its
+	// working directory, which could switch the ruleset or other options
+	// behind the settings magex reports.
+	vacuumConfig, removeConfig, err := writeEmptyConfigFile("magex-vacuum-*.yaml")
 	if err != nil {
 		return err
 	}
@@ -218,38 +222,70 @@ func validateLintRuleset(ruleset repoFile) error {
 	if err := yaml.Unmarshal(ruleset.data, &doc); err != nil {
 		return fmt.Errorf("%w: ruleset %s does not parse: %w", errOpenapiSetting, name, err)
 	}
+	var extends, rules *yaml.Node
 	if doc.Kind == yaml.DocumentNode && len(doc.Content) > 0 && doc.Content[0].Kind == yaml.MappingNode {
 		top := doc.Content[0]
 		for i := 0; i+1 < len(top.Content); i += 2 {
-			if key := top.Content[i].Value; key == "extends" || key == "rules" {
-				return nil
+			switch top.Content[i].Value {
+			case "extends":
+				extends = top.Content[i+1]
+			case "rules":
+				rules = top.Content[i+1]
 			}
 		}
 	}
-	return fmt.Errorf("%w: ruleset %s has no top-level extends or rules key, so vacuum would apply no rules; "+
-		"fix it or point %s at another ruleset", errOpenapiSetting, name, EnvOpenapiLintRuleset)
+	if rulesetExtendsSomething(extends) || rulesetHasActiveRule(rules) {
+		return nil
+	}
+	return fmt.Errorf("%w: ruleset %s enables no rules (it needs an extends that is not empty or entirely off, "+
+		"or a rule that is not off), so vacuum would report nothing; fix it or point %s at another ruleset",
+		errOpenapiSetting, name, EnvOpenapiLintRuleset)
 }
 
-// writeEmptyVacuumConfig creates an empty vacuum configuration file and
-// returns its path with a function that removes it. Passing it with --config
-// stops vacuum from reading a vacuum.conf.yaml in its working directory, which
-// could switch the ruleset or other options behind the settings magex reports.
-func writeEmptyVacuumConfig() (string, func(), error) {
-	f, err := os.CreateTemp("", "magex-vacuum-*.yaml")
-	if err != nil {
-		return "", func() {}, fmt.Errorf("create empty vacuum config: %w", err)
+// rulesetExtendsSomething reports whether an extends value names a ruleset
+// that is not turned off: a non-empty string, or a list with a non-empty
+// string entry or a [name] or [name, mode] entry whose mode is not "off".
+func rulesetExtendsSomething(node *yaml.Node) bool {
+	if node == nil {
+		return false
 	}
-	name := f.Name()
-	remove := func() {
-		if removeErr := os.Remove(name); removeErr != nil && !errors.Is(removeErr, fs.ErrNotExist) {
-			utils.Debug("Could not remove %s: %v", name, removeErr)
+	if node.Kind == yaml.ScalarNode {
+		return node.Tag != "!!null" && strings.TrimSpace(node.Value) != ""
+	}
+	if node.Kind != yaml.SequenceNode {
+		return false
+	}
+	for _, entry := range node.Content {
+		if entry.Kind == yaml.ScalarNode && strings.TrimSpace(entry.Value) != "" {
+			return true
+		}
+		if entry.Kind != yaml.SequenceNode || len(entry.Content) == 0 || strings.TrimSpace(entry.Content[0].Value) == "" {
+			continue
+		}
+		if len(entry.Content) < 2 || !strings.EqualFold(strings.TrimSpace(entry.Content[1].Value), "off") {
+			return true
 		}
 	}
-	if err := f.Close(); err != nil {
-		remove()
-		return "", func() {}, fmt.Errorf("close empty vacuum config: %w", err)
+	return false
+}
+
+// rulesetHasActiveRule reports whether a rules mapping has a rule that is
+// not turned off ("off", false, or empty).
+func rulesetHasActiveRule(node *yaml.Node) bool {
+	if node == nil || node.Kind != yaml.MappingNode {
+		return false
 	}
-	return name, remove, nil
+	for i := 1; i < len(node.Content); i += 2 {
+		value := node.Content[i]
+		if value.Kind == yaml.ScalarNode {
+			switch strings.ToLower(strings.TrimSpace(value.Value)) {
+			case "off", "false", "":
+				continue
+			}
+		}
+		return true
+	}
+	return false
 }
 
 // vacuumLint runs `vacuum lint` on one spec from root and returns its results.

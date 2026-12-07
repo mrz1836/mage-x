@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -50,9 +51,10 @@ var (
 	// openapiPathVersionPattern matches a path segment that is a version: "v1", "v10".
 	openapiPathVersionPattern = regexp.MustCompile(`^v(\d+)$`)
 
-	// openapiCalendarVersionPattern recognizes date and calendar versions
-	// (2024-11-15, 20241115, 2024.11.0) for a clearer notice.
-	openapiCalendarVersionPattern = regexp.MustCompile(`^[vV]?\d{4}(?:[-.]\d{1,2}|\d{4})`)
+	// openapiCalendarVersionPattern recognizes date and calendar versions with
+	// a four-digit year from 1900 to 2099 (2024-11-15, 20241115, 2024.11.0)
+	// for a clearer notice.
+	openapiCalendarVersionPattern = regexp.MustCompile(`^[vV]?(?:19|20)\d{2}(?:[-.]\d{1,2}|\d{4})`)
 )
 
 // oasdiffChange is one entry of `oasdiff breaking|changelog --format json`.
@@ -203,6 +205,9 @@ func (r *openapiRunner) breaking(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	if err = checkRepoPathForTools(root, true); err != nil {
+		return err
+	}
 	ignore, hasIgnore, err := r.resolveRepoFile(root, EnvOpenapiIgnoreFile, os.Getenv(EnvOpenapiIgnoreFile), DefaultOpenapiIgnoreFile)
 	if err != nil {
 		return err
@@ -221,11 +226,16 @@ func (r *openapiRunner) breaking(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	emptyConfig, removeEmptyConfig, err := writeEmptyConfigFile("magex-oasdiff-*.yaml")
+	if err != nil {
+		return err
+	}
+	defer removeEmptyConfig()
 
 	utils.Info("Checking OpenAPI specs for breaking changes since %s", cmp.base)
 	report := breakingReport{base: cmp.base}
 	err = WithWorktree(ctx, cmp.base.Commit, func(baseDir string) error {
-		baseSpecs, discoverErr := r.discoverSpecs(baseDir, cfg.compare.specs.patterns)
+		baseSpecs, discoverErr := r.discoverSpecs(baseDir, cfg.compare.specs.patterns, true)
 		if discoverErr != nil {
 			return discoverErr
 		}
@@ -237,9 +247,13 @@ func (r *openapiRunner) breaking(ctx context.Context, args []string) error {
 			return noOpenapiSpecsError(cfg.compare.specs)
 		}
 		report.specs = len(pairs)
+		invoker, invokerErr := r.newOasdiffInvoker(oasdiff, baseDir, emptyConfig)
+		if invokerErr != nil {
+			return invokerErr
+		}
 
 		checker := breakingChecker{
-			runner: r, oasdiff: oasdiff, root: root, baseDir: baseDir, allow: cfg.allow,
+			oasdiff: invoker, root: root, allow: cfg.allow,
 			ignoreFile: ignoreFile, ignoreLabel: ignoreLabel, removalsAllowed: removalsAllowed,
 		}
 		for _, pair := range pairs {
@@ -360,10 +374,8 @@ func optionalDoc(doc openapiDocument, ok bool) *openapiDocument {
 
 // breakingChecker compares one spec at a time.
 type breakingChecker struct {
-	runner          *openapiRunner
-	oasdiff         string
+	oasdiff         *oasdiffInvoker
 	root            string
-	baseDir         string
 	allow           openapiAllowRules
 	ignoreFile      string
 	ignoreLabel     string
@@ -389,13 +401,13 @@ func (c breakingChecker) check(ctx context.Context, report *breakingReport, pair
 			pair.spec, pair.baseSpec, pair.baseSpec))
 	}
 
-	changes, err := c.runner.oasdiffBreaking(ctx, c.oasdiff, c.baseDir, c.root, pair, "")
+	changes, err := c.oasdiff.breaking(ctx, c.root, pair, "")
 	if err != nil {
 		return err
 	}
 	ignored := make([]bool, len(changes))
 	if c.ignoreFile != "" && len(changes) > 0 {
-		kept, ignoreErr := c.runner.oasdiffBreaking(ctx, c.oasdiff, c.baseDir, c.root, pair, c.ignoreFile)
+		kept, ignoreErr := c.oasdiff.breaking(ctx, c.root, pair, c.ignoreFile)
 		if ignoreErr != nil {
 			return ignoreErr
 		}
@@ -408,25 +420,85 @@ func (c breakingChecker) check(ctx context.Context, report *breakingReport, pair
 	return nil
 }
 
-// oasdiffBreaking runs `oasdiff breaking` for one spec pair and returns its
-// changes.
-//
-// oasdiff runs in the base worktree with the base spec given relative to it
-// and the HEAD spec by absolute path. oasdiff reads its .oasdiff config only
-// from its working directory, so the base's configuration applies and a change
-// under review cannot loosen its own check (with unmatch-path or
-// severity-levels, for example). The flags below override the settings magex
-// depends on; ignoreFile is passed for errors and warnings, and an empty value
-// disables any ignore file the base config names.
-func (r *openapiRunner) oasdiffBreaking(ctx context.Context, bin, baseDir, root string, pair openapiSpecPair, ignoreFile string) ([]oasdiffChange, error) {
+// oasdiffInvoker runs oasdiff in the base worktree, with the base spec given
+// relative to it, the HEAD spec by absolute path, and an explicit --config:
+// the base's oasdiff configuration file, or an empty file when the base has
+// none. The explicit file takes precedence over OASDIFF_CONFIG and over
+// oasdiff's own lookup, so a configuration added by the change under review is
+// not applied until it is merged; relative paths inside the file resolve
+// against the base worktree.
+type oasdiffInvoker struct {
+	runner  *openapiRunner
+	bin     string
+	baseDir string
+
+	// config is the --config value; configName is the base file name in use,
+	// or "" while the empty file is used.
+	config      string
+	configName  string
+	emptyConfig string
+}
+
+// newOasdiffInvoker picks the base's oasdiff configuration the way oasdiff
+// would (oasdiffConfigNames order). It is read with ReadRegularFile: a symlink
+// is ignored with a warning, and the empty configuration is used.
+func (r *openapiRunner) newOasdiffInvoker(bin, baseDir, emptyConfig string) (*oasdiffInvoker, error) {
+	invoker := &oasdiffInvoker{runner: r, bin: bin, baseDir: baseDir, config: emptyConfig, emptyConfig: emptyConfig}
+	for _, name := range oasdiffConfigNames() {
+		_, err := ReadRegularFile(baseDir, name)
+		switch {
+		case err == nil:
+			invoker.config, invoker.configName = filepath.Join(baseDir, name), name
+			return invoker, nil
+		case isMissingPath(err):
+			continue
+		case errors.Is(err, ErrNotRegularFile):
+			return invoker, r.out.emitAnnotation(AnnotationWarning, Annotation{Message: fmt.Sprintf(
+				"Ignoring the base %s: it is a symlink or not a regular file; oasdiff runs without a configuration", name,
+			)})
+		default:
+			return nil, fmt.Errorf("read the base %s: %w", name, err)
+		}
+	}
+	return invoker, nil
+}
+
+// run runs oasdiff with args plus --config for spec. When the base
+// configuration does not load, it warns once and runs again without one, so a
+// broken base configuration does not block every change, including its fix.
+func (o *oasdiffInvoker) run(ctx context.Context, spec string, args []string) (toolRun, error) {
+	full := append(slices.Clone(args), "--config", o.config)
+	run, err := o.runner.runTool(ctx, o.baseDir, o.bin, full)
+	if err != nil {
+		return run, fmt.Errorf("oasdiff %s %s: %w", args[0], spec, err)
+	}
+	if o.configName != "" && run.exitCode != 0 && strings.Contains(run.stderr, oasdiffConfigLoadError) {
+		reason, _, _ := strings.Cut(run.stderr, "\n")
+		if warnErr := o.runner.out.emitAnnotation(AnnotationWarning, Annotation{Message: fmt.Sprintf(
+			"oasdiff cannot load the base %s (%s); comparing without an oasdiff configuration",
+			o.configName, strings.TrimSpace(reason),
+		)}); warnErr != nil {
+			return run, warnErr
+		}
+		o.config, o.configName = o.emptyConfig, ""
+		return o.run(ctx, spec, args)
+	}
+	return run, nil
+}
+
+// breaking runs `oasdiff breaking` for one spec pair and returns its changes.
+// The flags override the settings magex depends on; ignoreFile is passed for
+// errors and warnings, and an empty value disables any ignore file the base
+// configuration names.
+func (o *oasdiffInvoker) breaking(ctx context.Context, root string, pair openapiSpecPair, ignoreFile string) ([]oasdiffChange, error) {
 	args := []string{
 		"breaking", filepath.FromSlash(pair.baseSpec), filepath.Join(root, filepath.FromSlash(pair.spec)),
 		"--format", "json", "--open=false", "--composed=false",
 		"--err-ignore=" + ignoreFile, "--warn-ignore=" + ignoreFile,
 	}
-	run, err := r.runTool(ctx, baseDir, bin, args)
+	run, err := o.run(ctx, pair.spec, args)
 	if err != nil {
-		return nil, fmt.Errorf("oasdiff breaking %s: %w", pair.spec, err)
+		return nil, err
 	}
 	return parseOasdiffChanges(run, "breaking", pair.spec)
 }
@@ -553,6 +625,9 @@ func describeVersion(side, version string) string {
 		return "the " + side + " spec has no info.version"
 	case openapiCalendarVersionPattern.MatchString(strings.TrimSpace(version)):
 		return fmt.Sprintf("the %s info.version %q is a date or calendar version, not a semantic version", side, version)
+	case openapiVersionPattern.MatchString(strings.TrimSpace(version)):
+		return fmt.Sprintf("the %s info.version %q has a major version of %d or more, which is not treated as a semantic version",
+			side, version, openapiMaxSemverMajor)
 	default:
 		return fmt.Sprintf("the %s info.version %q is not a version number", side, version)
 	}

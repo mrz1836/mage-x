@@ -59,6 +59,23 @@ func TestParseLintFailSeverity(t *testing.T) {
 	}
 }
 
+func TestValidateLintRulesetAccepts(t *testing.T) {
+	for _, content := range []string{
+		"extends: spectral:oas\n",
+		"extends: [spectral:oas]\n",
+		"extends: [[vacuum:oas, recommended]]\n",
+		"extends: [[vacuum:oas]]\n",
+		"extends: [[vacuum:oas, off], [spectral:oas, all]]\n",
+		"extends: [[vacuum:oas, off]]\nrules:\n  info-description: error\n",
+		"rules:\n  my-rule:\n    given: $.info\n    then:\n      function: truthy\n",
+		`{"rules": {"operation-tags": "warn"}}`,
+	} {
+		t.Run(content, func(t *testing.T) {
+			require.NoError(t, validateLintRuleset(repoFile{rel: ".vacuum.yaml", data: []byte(content)}))
+		})
+	}
+}
+
 func TestVacuumSeverityName(t *testing.T) {
 	assert.Equal(t, "error", vacuumSeverityName(vacuumSeverityError))
 	assert.Equal(t, "warn", vacuumSeverityName(vacuumSeverityWarn))
@@ -171,10 +188,16 @@ func TestOpenapiLint(t *testing.T) {
 
 	t.Run("invalid rulesets", func(t *testing.T) {
 		for name, content := range map[string]string{
-			"empty mapping":  "{}\n",
-			"no rule keys":   "description: nothing\n",
-			"top-level list": "- rules\n",
-			"does not parse": "rules: [\n",
+			"empty mapping":      "{}\n",
+			"no rule keys":       "description: nothing\n",
+			"top-level list":     "- rules\n",
+			"does not parse":     "rules: [\n",
+			"empty rules":        "rules: {}\n",
+			"empty extends":      "extends: []\n",
+			"null extends":       "extends:\n",
+			"extends all off":    "extends: [[vacuum:oas, off], [spectral:owasp, off]]\n",
+			"every rule off":     "rules:\n  info-description: off\n  operation-tags: false\n",
+			"off extends, rules": "extends: [[spectral:oas, off]]\nrules: {}\n",
 		} {
 			t.Run(name, func(t *testing.T) {
 				files := openapiLintFiles()
@@ -191,7 +214,7 @@ func TestOpenapiLint(t *testing.T) {
 	})
 
 	t.Run("json ruleset with rules", func(t *testing.T) {
-		newOpenapiTestRepo(t, openapiLintFiles(), map[string]string{"rules/api.json": `{"rules": {"info-description": "off"}}`})
+		newOpenapiTestRepo(t, openapiLintFiles(), map[string]string{"rules/api.json": `{"rules": {"info-description": "error"}}`})
 		t.Setenv(EnvOpenapiLintRuleset, "rules/api.json")
 		h := newOpenapiTestHarness(t, false, nil)
 		require.NoError(t, h.runner.lint(t.Context(), nil))

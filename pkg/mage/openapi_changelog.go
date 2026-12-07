@@ -27,6 +27,9 @@ func (r *openapiRunner) changelog(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	if err = checkRepoPathForTools(root, true); err != nil {
+		return err
+	}
 	cmp, skip, err := r.prepareComparison(ctx, openapiCmdChangelog, root, cfg)
 	if err != nil || skip {
 		return err
@@ -35,11 +38,16 @@ func (r *openapiRunner) changelog(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	emptyConfig, removeEmptyConfig, err := writeEmptyConfigFile("magex-oasdiff-*.yaml")
+	if err != nil {
+		return err
+	}
+	defer removeEmptyConfig()
 
 	utils.Info("Building the OpenAPI changelog since %s", cmp.base)
 	var sections, unchanged []string
 	err = WithWorktree(ctx, cmp.base.Commit, func(baseDir string) error {
-		baseSpecs, discoverErr := r.discoverSpecs(baseDir, cfg.specs.patterns)
+		baseSpecs, discoverErr := r.discoverSpecs(baseDir, cfg.specs.patterns, true)
 		if discoverErr != nil {
 			return discoverErr
 		}
@@ -50,11 +58,15 @@ func (r *openapiRunner) changelog(ctx context.Context, args []string) error {
 		if len(pairs) == 0 {
 			return noOpenapiSpecsError(cfg.specs)
 		}
+		invoker, invokerErr := r.newOasdiffInvoker(oasdiff, baseDir, emptyConfig)
+		if invokerErr != nil {
+			return invokerErr
+		}
 
 		for _, pair := range pairs {
 			switch {
 			case pair.base != nil && pair.head != nil:
-				section, changed, specErr := r.specChangelog(ctx, oasdiff, baseDir, root, pair)
+				section, changed, specErr := invoker.changelog(ctx, root, pair)
 				if specErr != nil {
 					return specErr
 				}
@@ -116,20 +128,18 @@ func truncateChangelogSummary(markdown string) (string, bool) {
 	return cut + note, true
 }
 
-// specChangelog returns the markdown changelog section for one spec pair, and
+// changelog returns the markdown changelog section for one spec pair, and
 // whether oasdiff found any change. A JSON run decides that first, so
 // unchanged specs are listed briefly instead of with an empty changelog.
-//
-// Like openapi:breaking, oasdiff runs in the base worktree so only the base's
-// .oasdiff configuration applies.
-func (r *openapiRunner) specChangelog(ctx context.Context, bin, baseDir, root string, pair openapiSpecPair) (string, bool, error) {
+// Like openapi:breaking, oasdiff runs with the base's configuration only.
+func (o *oasdiffInvoker) changelog(ctx context.Context, root string, pair openapiSpecPair) (string, bool, error) {
 	basePath := filepath.FromSlash(pair.baseSpec)
 	headPath := filepath.Join(root, filepath.FromSlash(pair.spec))
 	common := []string{"--open=false", "--composed=false"}
 
-	run, err := r.runTool(ctx, baseDir, bin, append([]string{"changelog", basePath, headPath, "--format", "json"}, common...))
+	run, err := o.run(ctx, pair.spec, append([]string{"changelog", basePath, headPath, "--format", "json"}, common...))
 	if err != nil {
-		return "", false, fmt.Errorf("oasdiff changelog %s: %w", pair.spec, err)
+		return "", false, err
 	}
 	changes, err := parseOasdiffChanges(run, "changelog", pair.spec)
 	if err != nil {
@@ -139,9 +149,9 @@ func (r *openapiRunner) specChangelog(ctx context.Context, bin, baseDir, root st
 		return changelogSpecHeading(pair), false, nil
 	}
 
-	run, err = r.runTool(ctx, baseDir, bin, append([]string{"changelog", basePath, headPath, "--format", "markdown"}, common...))
+	run, err = o.run(ctx, pair.spec, append([]string{"changelog", basePath, headPath, "--format", "markdown"}, common...))
 	if err != nil {
-		return "", false, fmt.Errorf("oasdiff changelog %s: %w", pair.spec, err)
+		return "", false, err
 	}
 	if run.exitCode != 0 && run.exitCode != oasdiffExitFailOn {
 		return "", false, toolFailure("oasdiff changelog", pair.spec, run)

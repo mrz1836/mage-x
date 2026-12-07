@@ -1,6 +1,7 @@
 package mage
 
 import (
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -79,9 +80,11 @@ func TestOpenapiChangelog(t *testing.T) {
 		assert.Contains(t, out, "### `api/openapi.yaml`\n\n#### API Changelog 1.4.0 vs. 1.5.0\n")
 
 		require.Len(t, h.tools.calls, 2)
-		assert.Equal(t, []string{"--format", "json", "--open=false", "--composed=false"}, h.tools.calls[0][4:])
-		assert.Equal(t, []string{"--format", "markdown", "--open=false", "--composed=false"}, h.tools.calls[1][4:])
+		assert.Equal(t, []string{"--format", "json", "--open=false", "--composed=false", "--config"}, h.tools.calls[0][4:9])
+		assert.Equal(t, []string{"--format", "markdown", "--open=false", "--composed=false", "--config"}, h.tools.calls[1][4:9])
+		assert.True(t, strings.HasPrefix(filepath.Base(h.tools.calls[0][9]), "magex-oasdiff-"))
 		assert.Equal(t, "changelog", h.tools.calls[0][1])
+		assert.Equal(t, "tree", filepath.Base(h.tools.dirs[0]), "the changelog also runs in the base worktree")
 	})
 
 	t.Run("job summary in actions", func(t *testing.T) {

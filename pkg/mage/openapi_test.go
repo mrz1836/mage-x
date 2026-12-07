@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	osexec "os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -14,6 +15,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/mrz1836/mage-x/pkg/exec"
 )
 
 // errFakeToolStart is returned by fake tool runners that simulate a tool that
@@ -111,7 +114,7 @@ func testOpenapiSpec(version string, paths ...string) string {
 // discoverTestSpecs runs spec discovery with a runner whose notices are discarded.
 func discoverTestSpecs(t *testing.T, root string, patterns []string) (map[string]openapiDocument, error) {
 	t.Helper()
-	return newOpenapiTestHarness(t, false, nil).runner.discoverSpecs(root, patterns)
+	return newOpenapiTestHarness(t, false, nil).runner.discoverSpecs(root, patterns, false)
 }
 
 // readOpenapiSample reads a real tool output sample from testdata/openapi. Call
@@ -370,6 +373,17 @@ func TestDiscoverOpenapiSpecsRejectsUnsafePaths(t *testing.T) {
 		assert.Contains(t, err.Error(), "git revision")
 	})
 
+	t.Run("a colon on the base side is skipped with a warning", func(t *testing.T) {
+		root := t.TempDir()
+		writeSpec(t, root, "openapi.yaml")
+		writeSpec(t, root, "main:openapi.yaml")
+		h := newOpenapiTestHarness(t, false, nil)
+		specs, err := h.runner.discoverSpecs(root, patterns, true)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"api/openapi.yaml"}, slices.Sorted(maps.Keys(specs)))
+		assert.Contains(t, h.out.String(), `warning: Skipping the base version of "api/main:openapi.yaml"`)
+	})
+
 	t.Run("symlinked specs are not read", func(t *testing.T) {
 		root := t.TempDir()
 		writeSpec(t, root, "openapi.yaml")
@@ -409,10 +423,13 @@ func TestOpenapiHandleMissingBase(t *testing.T) {
 		return h
 	}
 
+	// A full (not shallow) clone.
+	newGitTestRepo(t)
+
 	for _, event := range []string{"pull_request", "merge_group"} {
 		t.Run("fails for a "+event+" event in actions", func(t *testing.T) {
 			h := newHarness(t, true, event)
-			err := h.runner.handleMissingBase(openapiCmdBreaking, prBase, "no base")
+			err := h.runner.handleMissingBase(t.Context(), openapiCmdBreaking, prBase, "no base")
 			require.ErrorIs(t, err, errOpenapiNoBase)
 			assert.Contains(t, err.Error(), "fetch-depth: 0")
 			assert.Contains(t, err.Error(), EnvBaseRef)
@@ -421,29 +438,104 @@ func TestOpenapiHandleMissingBase(t *testing.T) {
 
 	t.Run("fails for a pull_request_target event in actions", func(t *testing.T) {
 		h := newHarness(t, true, "pull_request_target")
-		err := h.runner.handleMissingBase(openapiCmdBreaking, prBase, "no base")
+		err := h.runner.handleMissingBase(t.Context(), openapiCmdBreaking, prBase, "no base")
 		require.ErrorIs(t, err, errOpenapiNoBase)
-		assert.Contains(t, err.Error(), "check out the pull request head and set "+EnvBaseRef)
+		assert.Contains(t, err.Error(), "run this check on pull_request events instead")
+		assert.NotContains(t, err.Error(), "check out the pull request")
 	})
 
 	t.Run("warns for a push in actions", func(t *testing.T) {
 		h := newHarness(t, true, "push")
-		require.NoError(t, h.runner.handleMissingBase(openapiCmdBreaking, prBase, "no base found"))
+		require.NoError(t, h.runner.handleMissingBase(t.Context(), openapiCmdBreaking, prBase, "no base found"))
 		assert.Equal(t, "::warning::openapi:breaking skipped: no base found\n", h.out.String())
 		assert.Equal(t, "## OpenAPI breaking changes\n\nSkipped: no base found.\n", h.summaryText(t))
 	})
 
 	t.Run("notice locally, even for a pull request event", func(t *testing.T) {
 		h := newHarness(t, false, "pull_request")
-		require.NoError(t, h.runner.handleMissingBase(openapiCmdChangelog, prBase, "no base found"))
+		require.NoError(t, h.runner.handleMissingBase(t.Context(), openapiCmdChangelog, prBase, "no base found"))
 		assert.Equal(t, "notice: openapi:changelog skipped: no base found\n", h.out.String())
 	})
 
 	t.Run("notice for a first release with last-tag", func(t *testing.T) {
 		h := newHarness(t, true, "pull_request")
-		require.NoError(t, h.runner.handleMissingBase(openapiCmdBreaking, openapiCompareSettings{baseMode: OpenapiBaseLastTag}, "no tag"))
+		require.NoError(t, h.runner.handleMissingBase(t.Context(), openapiCmdBreaking,
+			openapiCompareSettings{baseMode: OpenapiBaseLastTag}, "no tag"))
 		assert.Equal(t, "::notice::openapi:breaking skipped: no tag\n", h.out.String())
 	})
+}
+
+func TestOpenapiHandleMissingBaseShallowClone(t *testing.T) {
+	isolateOpenapiEnv(t)
+	origin, _ := newGitTestRepo(t)
+	runGit(t, origin, "tag", "v1.0.0")
+	commitFiles(t, origin, "release", map[string]string{"a.txt": "a\n"})
+	runGit(t, origin, "tag", "v1.1.0")
+	shallow := filepath.Join(t.TempDir(), "shallow")
+	runGit(t, origin, "clone", "-q", "--depth", "1", "file://"+filepath.ToSlash(origin), shallow)
+	t.Chdir(shallow)
+	lastTag := openapiCompareSettings{baseMode: OpenapiBaseLastTag}
+
+	_, found, reason, err := resolveOpenapiBase(t.Context(), lastTag)
+	require.NoError(t, err)
+	require.False(t, found, "a depth-1 tag checkout has no earlier release in its history")
+
+	t.Run("error in actions", func(t *testing.T) {
+		h := newOpenapiTestHarness(t, true, nil)
+		err := h.runner.handleMissingBase(t.Context(), openapiCmdBreaking, lastTag, reason)
+		require.ErrorIs(t, err, errOpenapiNoBase)
+		assert.Contains(t, err.Error(), "shallow checkout")
+		assert.Contains(t, err.Error(), "fetch-depth: 0")
+	})
+
+	t.Run("warning locally", func(t *testing.T) {
+		h := newOpenapiTestHarness(t, false, nil)
+		require.NoError(t, h.runner.handleMissingBase(t.Context(), openapiCmdBreaking, lastTag, reason))
+		assert.Contains(t, h.out.String(), "warning: openapi:breaking skipped: no earlier vX.Y.Z release tag")
+		assert.Contains(t, h.out.String(), "this clone is shallow")
+	})
+}
+
+func TestCheckRepoPathForTools(t *testing.T) {
+	require.NoError(t, checkRepoPathForTools("/home/runner/work/repo", true))
+	require.NoError(t, checkRepoPathForTools(`C:\work\repo`, true), "a drive letter is not a git revision")
+	require.NoError(t, checkRepoPathForTools("/work/a:b", false), "vacuum does not read ref:path")
+
+	err := checkRepoPathForTools("/work/a:b", true)
+	require.ErrorIs(t, err, errOpenapiSpecPath)
+	assert.Contains(t, err.Error(), "git revision")
+
+	err = checkRepoPathForTools("/work/a;b", false)
+	require.ErrorIs(t, err, errOpenapiSpecPath)
+	assert.Contains(t, err.Error(), "cannot be passed to the tools")
+}
+
+func TestOpenapiToolEnv(t *testing.T) {
+	env := []string{
+		"PATH=/bin", "OASDIFF_CONFIG=/tmp/loose.yaml", "oasdiff_lang=ru", "VACUUM_RULESET=/tmp/none.yaml",
+		"VACUUMED=keep", "MAGE_X_OPENAPI_SPECS=api/*.yaml", "NOEQUALS",
+	}
+	assert.Equal(t, []string{"PATH=/bin", "VACUUMED=keep", "MAGE_X_OPENAPI_SPECS=api/*.yaml", "NOEQUALS"}, openapiToolEnv(env))
+}
+
+func TestRunOpenapiToolStripsToolVariables(t *testing.T) {
+	envBin, err := osexec.LookPath("env")
+	if err != nil {
+		t.Skip("no env command on this platform")
+	}
+	t.Setenv("OASDIFF_CONFIG", "/tmp/loose.yaml")
+	t.Setenv("VACUUM_RULESET", "/tmp/none.yaml")
+	t.Setenv("MAGEX_OPENAPI_PROBE", "kept")
+
+	run, err := runOpenapiTool(t.Context(), t.TempDir(), envBin, nil)
+	require.NoError(t, err)
+	out := string(run.stdout)
+	assert.Contains(t, out, "MAGEX_OPENAPI_PROBE=kept")
+	assert.NotContains(t, out, "OASDIFF_CONFIG")
+	assert.NotContains(t, out, "VACUUM_RULESET")
+
+	_, err = runOpenapiTool(t.Context(), t.TempDir(), "/bin/../bin/env", nil)
+	require.ErrorIs(t, err, exec.ErrCommandPathTraversal)
 }
 
 func TestRepoRelativePath(t *testing.T) {

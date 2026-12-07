@@ -213,6 +213,13 @@ func TestOpenapiChecksWithRealTools(t *testing.T) {
 		assert.Contains(t, err.Error(), "breaking OpenAPI changes are not allowed")
 		assert.Contains(t, out, `notice: openapi:breaking: ".oasdiff.yaml" changed since the base`)
 		assert.Contains(t, out, "schemas/user.yaml:6:5: error: [response-property-type-changed] GET /v1/users/{id}")
+
+		// An environment file in the checkout could set OASDIFF_CONFIG to the
+		// new configuration; magex keeps such variables away from the tools.
+		t.Setenv("OASDIFF_CONFIG", filepath.Join(other, ".oasdiff.yaml"))
+		out = captureStdout(t, func() { err = mage.Openapi{}.Breaking("base=" + otherBase) })
+		require.Error(t, err, "OASDIFF_CONFIG does not reach oasdiff")
+		assert.Contains(t, out, "error: [response-property-type-changed]")
 	})
 
 	t.Run("lint applies the fail severity", func(t *testing.T) {
@@ -221,6 +228,13 @@ func TestOpenapiChecksWithRealTools(t *testing.T) {
 		require.Error(t, err, "the spec has no info.description, an error in vacuum's recommended rules")
 		assert.Contains(t, err.Error(), "OpenAPI lint findings at or above the fail severity")
 		assert.Contains(t, out, "api/openapi.yaml:2:1: error: [info-description]")
+
+		// VACUUM_RULESET would swap in a ruleset with no rules; it does not
+		// reach vacuum, so the finding still fails the check.
+		noRules := filepath.Join(t.TempDir(), "no-rules.yaml")
+		require.NoError(t, os.WriteFile(noRules, []byte("rules: {}\n"), 0o600))
+		t.Setenv("VACUUM_RULESET", noRules)
+		require.Error(t, mage.Openapi{}.Lint(), "VACUUM_RULESET does not reach vacuum")
 
 		t.Setenv(mage.EnvOpenapiLintFailSeverity, "none")
 		require.NoError(t, mage.Openapi{}.Lint())

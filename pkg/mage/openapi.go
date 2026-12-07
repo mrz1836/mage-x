@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	osexec "os/exec"
@@ -103,9 +104,9 @@ const (
 	// baseRefFromLastTag is the BaseRef source for MAGE_X_OPENAPI_BASE=last-tag.
 	baseRefFromLastTag BaseRefSource = "last-tag"
 
-	// oasdiffConfigGlob matches the configuration files oasdiff looks up in
-	// its working directory (.oasdiff.yaml, .oasdiff.json, ...).
-	oasdiffConfigGlob = ".oasdiff.*"
+	// oasdiffConfigLoadError is how oasdiff starts the error for a
+	// configuration file it cannot load.
+	oasdiffConfigLoadError = "failed to load config file"
 
 	// openapiSummaryRowLimit caps the table rows and notes a command writes to
 	// the job summary; annotations and the log always carry everything.
@@ -244,9 +245,16 @@ func newOpenapiRunner() *openapiRunner {
 	}
 }
 
-// runOpenapiTool runs bin with args in dir through the validating executor,
-// capturing stdout and stderr separately, under checkToolTimeout's limit.
+// runOpenapiTool runs bin with args in dir, capturing stdout and stderr
+// separately, under checkToolTimeout's limit.
+//
+// The arguments are validated like the validating executor does, and the
+// tool gets the process environment without the variables oasdiff and vacuum
+// read their configuration from (see openapiToolEnv).
 func runOpenapiTool(ctx context.Context, dir, bin string, args []string) (toolRun, error) {
+	if err := validateToolCommand(bin, args); err != nil {
+		return toolRun{}, err
+	}
 	timeout, ok := checkToolTimeout(bin)
 	if !ok {
 		timeout = openapiToolTimeout
@@ -255,8 +263,15 @@ func runOpenapiTool(ctx context.Context, dir, bin string, args []string) (toolRu
 	defer cancel()
 
 	var stdout, stderr bytes.Buffer
-	executor := exec.NewValidatingExecutor(exec.NewBase(exec.WithWorkingDir(dir)))
-	err := executor.ExecuteStreaming(runCtx, &stdout, &stderr, bin, args...)
+	cmd := osexec.CommandContext(runCtx, bin, args...) //nolint:gosec // G204: bin is the absolute path EnsureGoTool returned and every argument was validated
+	cmd.Dir = dir
+	cmd.Env = openapiToolEnv(os.Environ())
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if err != nil {
+		err = fmt.Errorf("run %s: %w", filepath.Base(bin), err)
+	}
 	run := toolRun{stdout: stdout.Bytes(), stderr: strings.TrimSpace(stderr.String())}
 	if err == nil {
 		return run, nil
@@ -268,6 +283,38 @@ func runOpenapiTool(ctx context.Context, dir, bin string, args []string) (toolRu
 		return run, nil
 	}
 	return run, wrapTimeoutError(err, runCtx, CommandContext{Name: filepath.Base(bin), Dir: dir, Timeout: timeout})
+}
+
+// validateToolCommand applies the validating executor's checks: the command
+// name must not contain ".." and no argument may carry shell metacharacters.
+func validateToolCommand(bin string, args []string) error {
+	if strings.Contains(bin, "..") {
+		return fmt.Errorf("%w: %s", exec.ErrCommandPathTraversal, bin)
+	}
+	for _, arg := range args {
+		if err := exec.ValidateCommandArg(arg); err != nil {
+			return fmt.Errorf("invalid argument %q for %s: %w", arg, filepath.Base(bin), err)
+		}
+	}
+	return nil
+}
+
+// openapiToolEnv returns env without the variables oasdiff and vacuum read
+// their configuration from: every OASDIFF_* and VACUUM_* variable (for
+// example OASDIFF_CONFIG or VACUUM_RULESET). magex loads environment files
+// from the checkout, so a change could otherwise reconfigure the tools behind
+// the settings magex reports. Names are compared case-insensitively.
+func openapiToolEnv(env []string) []string {
+	kept := make([]string, 0, len(env))
+	for _, entry := range env {
+		name, _, _ := strings.Cut(entry, "=")
+		upper := strings.ToUpper(name)
+		if strings.HasPrefix(upper, "OASDIFF_") || strings.HasPrefix(upper, "VACUUM_") {
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	return kept
 }
 
 // annotateFailure returns err unchanged. In GitHub Actions it first reports a
@@ -459,7 +506,11 @@ func mappingKeys(node *yaml.Node) []string {
 // such an argument as a git revision (ref:path). Files are read with
 // ReadRegularFile; one that turns out to be a symlink or not a regular file is
 // skipped with a notice.
-func (r *openapiRunner) discoverSpecs(root string, patterns []string) (map[string]openapiDocument, error) {
+//
+// baseSide marks the base worktree. A problem there (a spec path with ":")
+// is reported as a warning and the spec skipped, so a base that a change is
+// fixing does not block every change, including the fix.
+func (r *openapiRunner) discoverSpecs(root string, patterns []string, baseSide bool) (map[string]openapiDocument, error) {
 	files, err := ExpandGlobs(root, patterns)
 	if err != nil {
 		return nil, fmt.Errorf("find OpenAPI specs: %w", err)
@@ -484,6 +535,14 @@ func (r *openapiRunner) discoverSpecs(root string, patterns []string) (map[strin
 		doc, isSpec, parseErr := parseOpenapiDocument(data)
 		looksLikeSpec := (parseErr == nil && isSpec) || (parseErr != nil && openapiKeyPattern.Match(data))
 		if looksLikeSpec && strings.Contains(file, ":") {
+			if baseSide {
+				if warnErr := r.out.emitAnnotation(AnnotationWarning, Annotation{Message: fmt.Sprintf(
+					"Skipping the base version of %q: oasdiff reads a path with \":\" as a git revision", file,
+				)}); warnErr != nil {
+					return nil, warnErr
+				}
+				continue
+			}
 			return nil, fmt.Errorf("%w: %q contains \":\", which oasdiff reads as a git revision (ref:path); rename the file",
 				errOpenapiSpecPath, file)
 		}
@@ -625,13 +684,14 @@ type openapiComparison struct {
 // anything to compare. It returns skip=true after reporting why the command
 // did nothing.
 //
-// The comparison runs whenever any committed file differs between the base
-// and HEAD (git diff base..HEAD). Narrowing that to "spec-like" paths would
-// miss breaking changes in external $ref targets outside the globs, and
-// oasdiff is cheap. With spec=, the named specs are compared even when nothing
-// is committed, which also covers uncommitted edits.
+// The comparison runs whenever the HEAD tree differs from the base tree.
+// Narrowing that to "spec-like" paths would miss breaking changes in external
+// $ref targets outside the globs, and oasdiff is cheap. The trees are compared
+// directly because ChangedFiles leaves out symlinks, and retargeting a
+// symlinked schema is a real change. With spec=, the named specs are compared
+// even when nothing is committed, which also covers uncommitted edits.
 func (r *openapiRunner) prepareComparison(ctx context.Context, command, root string, cfg openapiCompareSettings) (openapiComparison, bool, error) {
-	headSpecs, err := r.discoverSpecs(root, cfg.specs.patterns)
+	headSpecs, err := r.discoverSpecs(root, cfg.specs.patterns, false)
 	if err != nil {
 		return openapiComparison{}, false, err
 	}
@@ -644,21 +704,27 @@ func (r *openapiRunner) prepareComparison(ctx context.Context, command, root str
 		if len(headSpecs) == 0 {
 			return openapiComparison{}, false, noOpenapiSpecsError(cfg.specs)
 		}
-		return openapiComparison{}, true, r.handleMissingBase(command, cfg, reason)
+		return openapiComparison{}, true, r.handleMissingBase(ctx, command, cfg, reason)
+	}
+
+	same, err := sameTreeAsHead(ctx, base.Commit)
+	if err != nil {
+		return openapiComparison{}, false, err
+	}
+	if same && !cfg.specs.explicit {
+		if len(headSpecs) == 0 {
+			return openapiComparison{}, false, noOpenapiSpecsError(cfg.specs)
+		}
+		return openapiComparison{}, true, r.skip(command, fmt.Sprintf("nothing changed since %s", base), AnnotationNotice)
 	}
 
 	changes, err := ChangedFiles(ctx, base.Commit, nil)
 	if err != nil {
 		return openapiComparison{}, false, err
 	}
-	if len(changes) == 0 && !cfg.specs.explicit {
-		if len(headSpecs) == 0 {
-			return openapiComparison{}, false, noOpenapiSpecsError(cfg.specs)
-		}
-		return openapiComparison{}, true, r.skip(command, fmt.Sprintf("nothing changed since %s", base), false)
-	}
+	configNames := oasdiffConfigNames()
 	for _, change := range changes {
-		if MatchGlob(oasdiffConfigGlob, change.Path) {
+		if slices.Contains(configNames, change.Path) {
 			if err := r.notice("%s: %q changed since the base; oasdiff uses the base version of its configuration, "+
 				"so the change takes effect once it is merged", command, change.Path); err != nil {
 				return openapiComparison{}, false, err
@@ -668,44 +734,138 @@ func (r *openapiRunner) prepareComparison(ctx context.Context, command, root str
 	return openapiComparison{root: root, base: base, headSpecs: headSpecs}, false, nil
 }
 
-// handleMissingBase decides what a missing comparison base means. A pull
-// request or merge queue always has a base, so failing to find one there is
-// a checkout problem and an error. ResolveBaseRef does not use
-// pull_request_target events, whose default checkout is the base branch, so
-// there the error asks for MAGE_X_BASE_REF with the pull request head checked
-// out. Elsewhere (a push that created a branch, a local clone, a first
-// release) the check is skipped: with a notice locally, and with a warning
-// annotation and a job summary line in GitHub Actions.
-func (r *openapiRunner) handleMissingBase(command string, cfg openapiCompareSettings, reason string) error {
-	if cfg.baseMode == OpenapiBaseLastTag {
-		return r.skip(command, reason, false)
+// sameTreeAsHead reports whether commit and HEAD have the same tree, i.e. no
+// committed file, symlink, or submodule differs between them.
+func sameTreeAsHead(ctx context.Context, commit string) (bool, error) {
+	out, err := gitOutput(ctx, "rev-parse", commit+"^{tree}", "HEAD^{tree}")
+	if err != nil {
+		return false, fmt.Errorf("compare the trees of %s and HEAD: %w", commit, err)
 	}
-	if r.out.inGitHubActions() {
-		switch event := r.out.getenv(envGitHubEventName); event {
-		case "pull_request", "merge_group":
-			return fmt.Errorf("%w: %s found no base for this %s event; check out the base history "+
-				"(actions/checkout with fetch-depth: 0) or set %s to the base commit",
-				errOpenapiNoBase, command, event, EnvBaseRef)
-		case "pull_request_target":
-			return fmt.Errorf("%w: %s found no base for this pull_request_target event, whose default checkout "+
-				"is the base branch; check out the pull request head and set %s to the base commit "+
-				"(github.event.pull_request.base.sha)", errOpenapiNoBase, command, EnvBaseRef)
-		}
+	trees := strings.Fields(out)
+	if len(trees) != 2 {
+		return false, fmt.Errorf("compare the trees of %s and HEAD: %w: %q", commit, errGitDiffUnparseable, out)
 	}
-	return r.skip(command, reason, true)
+	return trees[0] == trees[1], nil
 }
 
-// skip reports that command did nothing and why: a notice, or a warning
-// annotation in GitHub Actions when warnInActions is set, plus a job summary line.
-func (r *openapiRunner) skip(command, reason string, warnInActions bool) error {
-	level := AnnotationNotice
-	if warnInActions && r.out.inGitHubActions() {
-		level = AnnotationWarning
+// isShallowRepository reports whether the current repository is a shallow
+// clone, whose history (and so the base) may simply not have been fetched.
+func isShallowRepository(ctx context.Context) (bool, error) {
+	out, err := gitOutput(ctx, "rev-parse", "--is-shallow-repository")
+	if err != nil {
+		return false, fmt.Errorf("check for a shallow clone: %w", err)
 	}
+	return strings.TrimSpace(out) == trueValue, nil
+}
+
+// handleMissingBase decides what a missing comparison base means.
+//
+// - In a shallow clone the base may only be missing because it was not
+// fetched: an error in GitHub Actions (asking for fetch-depth: 0), a warning
+// locally. This also covers last-tag on a depth-1 tag checkout.
+// - With last-tag and full history, there is no earlier release (a first
+// release): a notice.
+// - A pull request or merge queue always has a base, so failing to find one in
+// GitHub Actions is a checkout problem and an error. A pull_request_target job
+// is the wrong place for the check: it has secrets and must not run code from
+// the pull request, so the error asks for a pull_request job instead.
+// - Elsewhere (a push that created a branch, a local clone): a warning
+// annotation and a job summary line in GitHub Actions, a notice locally.
+func (r *openapiRunner) handleMissingBase(ctx context.Context, command string, cfg openapiCompareSettings, reason string) error {
+	shallow, err := isShallowRepository(ctx)
+	if err != nil {
+		return err
+	}
+	if shallow {
+		if r.out.inGitHubActions() {
+			return fmt.Errorf("%w: %s found no base in this shallow checkout (%s); fetch the full history and tags "+
+				"(actions/checkout with fetch-depth: 0)", errOpenapiNoBase, command, reason)
+		}
+		return r.skip(command, reason+"; this clone is shallow, so the base may not have been fetched "+
+			"(git fetch --unshallow --tags)", AnnotationWarning)
+	}
+	if cfg.baseMode == OpenapiBaseLastTag {
+		return r.skip(command, reason, AnnotationNotice)
+	}
+	if !r.out.inGitHubActions() {
+		return r.skip(command, reason, AnnotationNotice)
+	}
+	switch event := r.out.getenv(envGitHubEventName); event {
+	case "pull_request", "merge_group":
+		return fmt.Errorf("%w: %s found no base for this %s event; check out the base history "+
+			"(actions/checkout with fetch-depth: 0) or set %s to the base commit",
+			errOpenapiNoBase, command, event, EnvBaseRef)
+	case "pull_request_target":
+		return fmt.Errorf("%w: %s found no base for this pull_request_target event; run this check on "+
+			"pull_request events instead, because a pull_request_target job has access to secrets and must not "+
+			"check out or run code from the pull request", errOpenapiNoBase, command)
+	default:
+		return r.skip(command, reason, AnnotationWarning)
+	}
+}
+
+// skip reports that command did nothing and why: an annotation at level, plus
+// a job summary line.
+func (r *openapiRunner) skip(command, reason string, level AnnotationLevel) error {
 	if err := r.out.emitAnnotation(level, Annotation{Message: command + " skipped: " + reason}); err != nil {
 		return err
 	}
 	return r.out.appendStepSummary(fmt.Sprintf("## %s\n\nSkipped: %s.\n", openapiSummaryTitle(command), markdownCell(reason)))
+}
+
+// writeEmptyConfigFile creates an empty YAML file from the temp-file pattern
+// and returns its path with a function that removes it. The openapi commands
+// pass it as a tool's --config, so no configuration file the tool would look
+// up on its own applies.
+func writeEmptyConfigFile(pattern string) (string, func(), error) {
+	f, err := os.CreateTemp("", pattern)
+	if err != nil {
+		return "", func() {}, fmt.Errorf("create empty tool config: %w", err)
+	}
+	name := f.Name()
+	remove := func() {
+		if removeErr := os.Remove(name); removeErr != nil && !errors.Is(removeErr, fs.ErrNotExist) {
+			utils.Debug("Could not remove %s: %v", name, removeErr)
+		}
+	}
+	if err := f.Close(); err != nil {
+		remove()
+		return "", func() {}, fmt.Errorf("close empty tool config: %w", err)
+	}
+	return name, remove, nil
+}
+
+// oasdiffConfigNames are the configuration files oasdiff looks up in its
+// working directory, in its order: .oasdiff.* before the legacy oasdiff.*,
+// each with every extension its configuration loader (viper) supports.
+func oasdiffConfigNames() []string {
+	extensions := []string{"json", "toml", "yaml", "yml", "properties", "props", "prop", "hcl", "tfvars", "dotenv", "env", "ini"}
+	names := make([]string, 0, 2*len(extensions))
+	for _, base := range []string{".oasdiff", "oasdiff"} {
+		for _, ext := range extensions {
+			names = append(names, base+"."+ext)
+		}
+	}
+	return names
+}
+
+// checkRepoPathForTools fails early when the repository path cannot be passed
+// to the tools as part of an absolute path: oasdiff reads an argument with
+// ":" (other than a Windows drive letter) as a git revision (ref:path), and
+// the argument validator rejects shell metacharacters.
+func checkRepoPathForTools(root string, forOasdiff bool) error {
+	rest := root
+	if hasDriveLetter(rest) {
+		rest = rest[2:]
+	}
+	if forOasdiff && strings.Contains(rest, ":") {
+		return fmt.Errorf("%w: the repository path %q contains \":\", which oasdiff reads as a git revision "+
+			"(ref:path); use a checkout path without \":\"", errOpenapiSpecPath, root)
+	}
+	if err := exec.ValidateCommandArg(root); err != nil {
+		return fmt.Errorf("%w: the repository path %q cannot be passed to the tools: %w", errOpenapiSpecPath, root, err)
+	}
+	return nil
 }
 
 // openapiSummaryTitle is the job summary heading of command.

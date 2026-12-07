@@ -261,6 +261,22 @@ func TestEvaluateBreakingChangesAllowRules(t *testing.T) {
 			wantNotes: []string{`api.yaml: the major version rule does not apply because the HEAD info.version "2024.11.0" is a date or calendar version, not a semantic version`},
 		},
 		{
+			name:   "two-digit-year calendar versions read as semantic versions",
+			rules:  openapiAllowRules{majorBump: true},
+			base:   doc("24.11.0"),
+			head:   head("25.1.0"),
+			change: change("/a"),
+			want:   []string{"major version bump (24.11.0 -> 25.1.0)"},
+		},
+		{
+			name:      "a major of 1000 or more is not a semantic version",
+			rules:     openapiAllowRules{majorBump: true},
+			base:      doc("1000.0.0"),
+			head:      head("1001.0.0"),
+			change:    change("/a"),
+			wantNotes: []string{`api.yaml: the major version rule does not apply because the base info.version "1000.0.0" has a major version of 1000 or more, which is not treated as a semantic version`},
+		},
+		{
 			name:   "path version bump in the change's family",
 			rules:  openapiAllowRules{pathVersion: true},
 			base:   doc("1.0.0", "/v1/users"),
@@ -594,35 +610,132 @@ func TestOpenapiBreakingBlocksUnallowedChanges(t *testing.T) {
 	assert.Equal(t, []string{"oasdiff"}, h.tools.installs)
 	require.Len(t, h.tools.calls, 1, "no ignore file means a single oasdiff run")
 	call := h.tools.calls[0]
+	require.Len(t, call, 12)
 	assert.Equal(t, []string{
 		"/fake/bin/oasdiff", "breaking", filepath.FromSlash("api/openapi.yaml"),
 		filepath.Join(realPath(t, dir), "api", "openapi.yaml"),
-		"--format", "json", "--open=false", "--composed=false", "--err-ignore=", "--warn-ignore=",
-	}, call)
+		"--format", "json", "--open=false", "--composed=false", "--err-ignore=", "--warn-ignore=", "--config",
+	}, call[:11])
+	assert.True(t, strings.HasPrefix(filepath.Base(call[11]), "magex-oasdiff-"), "without a base configuration, an empty one: %s", call[11])
+	assert.NoFileExists(t, call[11], "the empty configuration is removed")
 	worktree := h.tools.dirs[0]
-	assert.Equal(t, "tree", filepath.Base(worktree), "oasdiff runs in the base worktree, so only the base's .oasdiff config applies")
+	assert.Equal(t, "tree", filepath.Base(worktree), "oasdiff runs in the base worktree")
 	assert.NoDirExists(t, worktree, "the base worktree is removed")
+}
+
+func TestOpenapiBreakingOasdiffConfig(t *testing.T) {
+	sample := readOpenapiSample(t, "oasdiff_breaking.json")
+	configArg := func(call []string) string {
+		for i, arg := range call {
+			if arg == "--config" && i+1 < len(call) {
+				return call[i+1]
+			}
+		}
+		return ""
+	}
+
+	for _, name := range []string{".oasdiff.yaml", "oasdiff.yml"} {
+		t.Run("base "+name+" is passed explicitly", func(t *testing.T) {
+			baseFiles := openapiBreakingBaseFiles("1.4.0")
+			baseFiles[name] = "deprecation-days-stable: 30\n"
+			_, base := newOpenapiTestRepo(t, baseFiles, openapiBreakingHeadFiles("1.5.0"))
+			h := newOpenapiTestHarness(t, false, oasdiffSampleHandler(sample, sample))
+
+			require.ErrorIs(t, h.runner.breaking(t.Context(), []string{"base=" + base}), errOpenapiBreaking)
+			require.Len(t, h.tools.calls, 1)
+			assert.Equal(t, filepath.Join(h.tools.dirs[0], name), configArg(h.tools.calls[0]))
+		})
+	}
+
+	t.Run("a base config that does not load is skipped with a warning", func(t *testing.T) {
+		baseFiles := openapiBreakingBaseFiles("1.4.0")
+		baseFiles[".oasdiff.yaml"] = "unmatch-path: [\n"
+		_, base := newOpenapiTestRepo(t, baseFiles, openapiBreakingHeadFiles("1.5.0"))
+		h := newOpenapiTestHarness(t, false, nil)
+		h.tools.handler = func(_ string, args []string) (toolRun, error) {
+			if strings.HasSuffix(configArg(args), ".oasdiff.yaml") {
+				return toolRun{exitCode: 107, stderr: "Error: failed to load config file: read error: yaml: line 1\nUsage: ..."}, nil
+			}
+			return toolRun{stdout: sample}, nil
+		}
+
+		require.ErrorIs(t, h.runner.breaking(t.Context(), []string{"base=" + base}), errOpenapiBreaking)
+		require.Len(t, h.tools.calls, 2, "the run is repeated without the configuration")
+		assert.True(t, strings.HasPrefix(filepath.Base(configArg(h.tools.calls[1])), "magex-oasdiff-"))
+		assert.Contains(t, h.out.String(), "warning: oasdiff cannot load the base .oasdiff.yaml "+
+			"(Error: failed to load config file: read error: yaml: line 1); comparing without an oasdiff configuration\n")
+	})
+
+	t.Run("a symlinked base config is ignored", func(t *testing.T) {
+		dir, _ := newOpenapiTestRepo(t, openapiBreakingBaseFiles("1.4.0"), nil)
+		if err := os.Symlink("api/openapi.yaml", filepath.Join(dir, ".oasdiff.yaml")); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		runGit(t, dir, "add", ".oasdiff.yaml")
+		runGit(t, dir, "commit", "-q", "-m", "link")
+		newBase := runGit(t, dir, "rev-parse", "HEAD")
+		commitFiles(t, dir, "head", openapiBreakingHeadFiles("1.5.0"))
+		h := newOpenapiTestHarness(t, false, oasdiffSampleHandler(sample, sample))
+
+		require.ErrorIs(t, h.runner.breaking(t.Context(), []string{"base=" + newBase}), errOpenapiBreaking)
+		assert.Contains(t, h.out.String(), "warning: Ignoring the base .oasdiff.yaml: it is a symlink or not a regular file")
+		assert.True(t, strings.HasPrefix(filepath.Base(configArg(h.tools.calls[0])), "magex-oasdiff-"))
+	})
+}
+
+func TestOpenapiBreakingSymlinkRetargetIsAChange(t *testing.T) {
+	sample := readOpenapiSample(t, "oasdiff_breaking.json")
+	isolateOpenapiEnv(t)
+	dir, _ := newGitTestRepo(t)
+	files := map[string]string{
+		"api/openapi.yaml":         testOpenapiSpec("1.4.0", "/v1/users"),
+		"api/schemas/user_v1.yaml": "type: object\n",
+		"api/schemas/user_v2.yaml": "type: string\n",
+	}
+	commitFiles(t, dir, "schemas", files)
+	link := filepath.Join(dir, "api", "schemas", "user.yaml")
+	if err := os.Symlink("user_v1.yaml", link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	runGit(t, dir, "add", "api/schemas/user.yaml")
+	runGit(t, dir, "commit", "-q", "-m", "link")
+	base := runGit(t, dir, "rev-parse", "HEAD")
+	require.NoError(t, os.Remove(link))
+	require.NoError(t, os.Symlink("user_v2.yaml", link))
+	runGit(t, dir, "add", "api/schemas/user.yaml")
+	runGit(t, dir, "commit", "-q", "-m", "retarget")
+	h := newOpenapiTestHarness(t, false, oasdiffSampleHandler(sample, sample))
+
+	require.ErrorIs(t, h.runner.breaking(t.Context(), []string{"base=" + base}), errOpenapiBreaking)
+	assert.Len(t, h.tools.calls, 1, "a retargeted symlink is a change, so the comparison runs")
+	assert.NotContains(t, h.out.String(), "nothing changed")
 }
 
 func TestOpenapiBreakingUsesBaseOasdiffConfig(t *testing.T) {
 	sample := readOpenapiSample(t, "oasdiff_breaking.json")
-	head := openapiBreakingHeadFiles("1.5.0")
-	head[".oasdiff.yaml"] = "unmatch-path: \".*\"\n"
-	_, base := newOpenapiTestRepo(t, openapiBreakingBaseFiles("1.4.0"), head)
 
-	var configSeen []bool
-	h := newOpenapiTestHarness(t, false, nil)
-	h.tools.handler = func(string, []string) (toolRun, error) {
-		_, err := os.Stat(filepath.Join(h.tools.dirs[len(h.tools.dirs)-1], ".oasdiff.yaml"))
-		configSeen = append(configSeen, err == nil)
-		return toolRun{stdout: sample}, nil
+	for _, name := range []string{".oasdiff.yaml", "oasdiff.yml"} {
+		t.Run(name, func(t *testing.T) {
+			head := openapiBreakingHeadFiles("1.5.0")
+			head[name] = "unmatch-path: \".*\"\n"
+			_, base := newOpenapiTestRepo(t, openapiBreakingBaseFiles("1.4.0"), head)
+
+			var configs []string
+			h := newOpenapiTestHarness(t, false, nil)
+			h.tools.handler = func(_ string, args []string) (toolRun, error) {
+				configs = append(configs, args[len(args)-1])
+				return toolRun{stdout: sample}, nil
+			}
+
+			err := h.runner.breaking(t.Context(), []string{"base=" + base})
+			require.ErrorIs(t, err, errOpenapiBreaking, "a configuration added by the change is not applied before it merges")
+			require.Len(t, configs, 1)
+			assert.True(t, strings.HasPrefix(filepath.Base(configs[0]), "magex-oasdiff-"),
+				"the base has no configuration, so oasdiff gets an empty one, not the new file: %s", configs[0])
+			assert.Contains(t, h.out.String(), `notice: openapi:breaking: "`+name+`" changed since the base; `+
+				"oasdiff uses the base version of its configuration, so the change takes effect once it is merged\n")
+		})
 	}
-
-	err := h.runner.breaking(t.Context(), []string{"base=" + base})
-	require.ErrorIs(t, err, errOpenapiBreaking, "a configuration added by the change cannot loosen its own check")
-	assert.Equal(t, []bool{false}, configSeen, "oasdiff's working directory is the base tree, without the new config")
-	assert.Contains(t, h.out.String(), `notice: openapi:breaking: ".oasdiff.yaml" changed since the base; `+
-		"oasdiff uses the base version of its configuration, so the change takes effect once it is merged\n")
 }
 
 func TestOpenapiBreakingRunsForChangesOutsideTheGlobs(t *testing.T) {
