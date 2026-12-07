@@ -1105,19 +1105,8 @@ func TestLoadStartupEnv(t *testing.T) {
 
 		err = LoadStartupEnv()
 		require.NoError(t, err)
-		// Child .env is loaded first (cwd), then parent .env
-		// Since loadEnvFile always sets (no "only if not set" logic),
-		// the last loaded file wins - which is from parent directory
-		// because searchPaths order is [cwd, parent1, parent2, parent3]
-		// Actually, looking at the code, all paths are loaded, and later
-		// files override earlier ones within each path. So the parent
-		// directory's .env is loaded after the child's, overriding it.
-		// Let me verify the actual behavior:
-		// searchPaths = [cwd, parent1, parent2, parent3]
-		// For each path, it loads envFiles in order
-		// So: cwd/.env is loaded, then parent1/.env, etc.
-		// Last write wins, so parent value should win.
-		require.Equal(t, "parent_value", os.Getenv("OVERRIDE_VAR"))
+		// Parent directories load first, so the current directory's value wins
+		require.Equal(t, "child_value", os.Getenv("OVERRIDE_VAR"))
 	})
 
 	t.Run("no_env_files_no_error", func(t *testing.T) {
@@ -1171,6 +1160,17 @@ func unsetEnvForTest(t *testing.T, keys ...string) {
 	for _, key := range keys {
 		t.Setenv(key, "")
 		require.NoError(t, os.Unsetenv(key))
+	}
+}
+
+// writeEnvFiles writes each file, keyed by its slash-separated path relative to
+// root, creating parent directories as needed.
+func writeEnvFiles(t *testing.T, root string, files map[string]string) {
+	t.Helper()
+	for rel, content := range files {
+		path := filepath.Join(root, filepath.FromSlash(rel))
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o750))
+		require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
 	}
 }
 
@@ -1324,6 +1324,212 @@ func TestLoadEnvFileQuotingAndExpansion(t *testing.T) {
 			for key, want := range tt.expected {
 				require.Equal(t, want, os.Getenv(key), "key %s", key)
 			}
+		})
+	}
+}
+
+// TestLoadStartupEnvNearestDirectoryWins verifies that LoadStartupEnv loads parent
+// directories before the current directory, so the nearest definition of a variable
+// wins and variables defined only in a parent are still loaded.
+func TestLoadStartupEnvNearestDirectoryWins(t *testing.T) {
+	// The test runs from childDir, so LoadStartupEnv covers childDir, "grand/parent",
+	// "grand", and the temporary root directory itself
+	const childDir = "grand/parent/child"
+
+	tests := []struct {
+		name     string
+		files    map[string]string
+		expected map[string]string
+	}{
+		{
+			name: "child_overrides_parent",
+			files: map[string]string{
+				"grand/parent/.env":       "LP_VALUE=parent",
+				"grand/parent/child/.env": "LP_VALUE=child",
+			},
+			expected: map[string]string{"LP_VALUE": "child"},
+		},
+		{
+			name: "parent_only_key_still_loaded",
+			files: map[string]string{
+				"grand/parent/.env":       "LP_PARENT_ONLY=parent\nLP_VALUE=parent",
+				"grand/parent/child/.env": "LP_VALUE=child",
+			},
+			expected: map[string]string{"LP_PARENT_ONLY": "parent", "LP_VALUE": "child"},
+		},
+		{
+			name: "nearest_parent_overrides_farther_parents",
+			files: map[string]string{
+				".env":              "LP_ROOT_ONLY=root\nLP_VALUE=root",
+				"grand/.env":        "LP_VALUE=grand",
+				"grand/parent/.env": "LP_VALUE=parent",
+			},
+			expected: map[string]string{"LP_ROOT_ONLY": "root", "LP_VALUE": "parent"},
+		},
+		{
+			name: "modular_child_overrides_legacy_parent",
+			files: map[string]string{
+				"grand/parent/.env":                          "LP_VALUE=parent",
+				"grand/parent/child/.github/env/00-core.env": "LP_VALUE=child",
+			},
+			expected: map[string]string{"LP_VALUE": "child"},
+		},
+		{
+			name: "lowest_priority_child_file_overrides_modular_parent",
+			files: map[string]string{
+				"grand/parent/.github/env/90-project.env": "LP_VALUE=parent",
+				"grand/parent/child/.github/.env.base":    "LP_VALUE=child",
+			},
+			expected: map[string]string{"LP_VALUE": "child"},
+		},
+		{
+			name: "child_value_references_parent_value",
+			files: map[string]string{
+				"grand/parent/.env":       "LP_BASE=/opt/app",
+				"grand/parent/child/.env": "LP_VALUE=${LP_BASE}/bin",
+			},
+			expected: map[string]string{"LP_BASE": "/opt/app", "LP_VALUE": "/opt/app/bin"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			cwd := filepath.Join(root, filepath.FromSlash(childDir))
+			require.NoError(t, os.MkdirAll(cwd, 0o750))
+			writeEnvFiles(t, root, tt.files)
+			for key := range tt.expected {
+				unsetEnvForTest(t, key)
+			}
+			t.Chdir(cwd)
+
+			require.NoError(t, LoadStartupEnv())
+			for key, want := range tt.expected {
+				require.Equal(t, want, os.Getenv(key), "key %s", key)
+			}
+		})
+	}
+}
+
+// TestLoadStartupEnvLegacyOrderWithinDirectory verifies that the legacy flat files
+// within one directory still load from lowest to highest priority.
+func TestLoadStartupEnvLegacyOrderWithinDirectory(t *testing.T) {
+	tests := []struct {
+		name     string
+		files    []string
+		expected string
+	}{
+		{
+			name:     "env_base_overrides_github_env_base",
+			files:    []string{".github/.env.base", ".env.base"},
+			expected: ".env.base",
+		},
+		{
+			name:     "github_env_custom_overrides_env_base",
+			files:    []string{".env.base", ".github/.env.custom"},
+			expected: ".github/.env.custom",
+		},
+		{
+			name:     "env_custom_overrides_github_env_custom",
+			files:    []string{".github/.env.custom", ".env.custom"},
+			expected: ".env.custom",
+		},
+		{
+			name:     "env_local_overrides_env_custom",
+			files:    []string{".env.custom", ".env.local"},
+			expected: ".env.local",
+		},
+		{
+			name:     "env_overrides_env_local",
+			files:    []string{".env.local", ".env"},
+			expected: ".env",
+		},
+		{
+			name:     "env_overrides_all_legacy_files",
+			files:    []string{".github/.env.base", ".env.base", ".github/.env.custom", ".env.custom", ".env.local", ".env"},
+			expected: ".env",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			files := make(map[string]string, len(tt.files))
+			for _, name := range tt.files {
+				files[name] = "LL_VALUE=" + name
+			}
+			writeEnvFiles(t, dir, files)
+			unsetEnvForTest(t, "LL_VALUE")
+			t.Chdir(dir)
+
+			require.NoError(t, LoadStartupEnv())
+			require.Equal(t, tt.expected, os.Getenv("LL_VALUE"))
+		})
+	}
+}
+
+// TestLoadStartupEnvModularOrderWithinDirectory verifies that the modular
+// .github/env files within one directory still load in lexicographic order.
+func TestLoadStartupEnvModularOrderWithinDirectory(t *testing.T) {
+	tests := []struct {
+		name     string
+		ci       string
+		files    map[string]string
+		expected string
+	}{
+		{
+			name: "later_file_overrides_earlier",
+			ci:   "false",
+			files: map[string]string{
+				"00-core.env":   "LM_VALUE=core",
+				"10-mage-x.env": "LM_VALUE=mage-x",
+			},
+			expected: "mage-x",
+		},
+		{
+			name: "project_file_overrides_tool_files",
+			ci:   "false",
+			files: map[string]string{
+				"00-core.env":    "LM_VALUE=core",
+				"10-mage-x.env":  "LM_VALUE=mage-x",
+				"90-project.env": "LM_VALUE=project",
+			},
+			expected: "project",
+		},
+		{
+			name: "local_file_overrides_project_outside_ci",
+			ci:   "false",
+			files: map[string]string{
+				"90-project.env": "LM_VALUE=project",
+				"99-local.env":   "LM_VALUE=local",
+			},
+			expected: "local",
+		},
+		{
+			name: "local_file_skipped_in_ci",
+			ci:   "true",
+			files: map[string]string{
+				"90-project.env": "LM_VALUE=project",
+				"99-local.env":   "LM_VALUE=local",
+			},
+			expected: "project",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			files := make(map[string]string, len(tt.files))
+			for name, content := range tt.files {
+				files[".github/env/"+name] = content
+			}
+			writeEnvFiles(t, dir, files)
+			unsetEnvForTest(t, "LM_VALUE")
+			t.Setenv("CI", tt.ci)
+			t.Chdir(dir)
+
+			require.NoError(t, LoadStartupEnv())
+			require.Equal(t, tt.expected, os.Getenv("LM_VALUE"))
 		})
 	}
 }

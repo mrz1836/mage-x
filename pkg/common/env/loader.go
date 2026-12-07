@@ -17,10 +17,17 @@ var (
 	ErrNoEnvFiles   = errors.New("no .env files found in directory")
 )
 
-// LoadEnvFiles loads environment variables from .env files in order of priority
-// Higher priority files override lower priority ones
+// LoadEnvFiles loads environment variables from .env files in order of priority.
 // For each basePath, it first tries modular .github/env/*.env files (preferred),
-// then falls back to legacy flat-file loading.
+// then falls back to legacy flat-file loading. With no basePaths, it uses the
+// current working directory.
+//
+// Precedence: a file loaded later overrides a file loaded earlier. basePaths are
+// loaded in the order given, so a later basePath wins over an earlier one. Within
+// a basePath, modular files load in lexicographic order and legacy files from
+// lowest to highest priority (see envFiles below). Callers passing a directory
+// hierarchy should list the farthest directory first so the nearest one wins, as
+// LoadStartupEnv does.
 func LoadEnvFiles(basePaths ...string) error {
 	// Default search paths if none provided
 	if len(basePaths) == 0 {
@@ -282,8 +289,10 @@ func expandVariables(value string, localVars map[string]string) string {
 	return value
 }
 
-// LoadStartupEnv is a convenience function for loading env files at application startup
-// It looks for .env files in the current directory and parent directories
+// LoadStartupEnv is a convenience function for loading env files at application startup.
+// It looks for env files in the current directory and up to three parent directories,
+// loading the farthest directory first so that the nearest directory's values win: a
+// repository's own env files override those of any directory above it.
 func LoadStartupEnv() error {
 	cwd, err := os.Getwd()
 	if err != nil {
@@ -301,6 +310,9 @@ func LoadStartupEnv() error {
 		searchPaths = append(searchPaths, parentPath)
 		currentPath = parentPath
 	}
+
+	// LoadEnvFiles lets later paths override earlier ones, so pass the farthest first
+	slices.Reverse(searchPaths)
 
 	return LoadEnvFiles(searchPaths...)
 }

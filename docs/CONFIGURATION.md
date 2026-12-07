@@ -570,6 +570,10 @@ three parent directories:
   legacy files, from lowest to highest priority: `.github/.env.base`, `.env.base`,
   `.github/.env.custom`, `.env.custom`, `.env.local`, `.env`. A later file overrides an
   earlier one.
+- **Across directories**, it loads the farthest parent first and the current directory
+  last, so when several directories define the same variable, **the nearest directory
+  wins**: a repository's own env files override those of any directory above it, and a
+  value can reference a variable defined in a parent directory.
 
 Values follow shell and dotenv quoting rules:
 
