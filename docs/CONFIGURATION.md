@@ -670,7 +670,9 @@ export MAGE_X_GENERATE_TIMEOUT="10m"              # limit for each go generate r
 >    place of `magex generate` when `MAGE_X_GENERATE_COMMAND` is set.
 >
 > The regenerated files are left in place, so after a local failure the fix is ready to
-> review and commit. The git index is never changed: untracked files appear in the diff
+> review and commit. When the generation command itself fails or times out, its partial
+> output is not something to commit: the check lists the files it left changed and prints
+> the exact `git restore` and `git clean` commands that discard them. The git index is never changed: untracked files appear in the diff
 > through a temporary copy of it. Invalid settings fail before anything runs, naming the
 > variable.
 

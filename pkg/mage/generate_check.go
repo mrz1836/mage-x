@@ -58,6 +58,17 @@ const (
 	// summary for the same reason.
 	maxSummaryFiles     = 500
 	maxSummaryListBytes = 64 << 10
+
+	// maxLeftoverListing caps the files listed after a failed generation, and
+	// maxCleanupPaths the paths a suggested cleanup command names.
+	maxLeftoverListing = 50
+	maxCleanupPaths    = 25
+
+	// leftoverInspectTimeout bounds the git commands run after a failed generation.
+	leftoverInspectTimeout = 30 * time.Second
+
+	// topPathspecPrefix is git's pathspec magic for the repository root.
+	topPathspecPrefix = ":/"
 )
 
 // Static errors for generate:check.
@@ -97,6 +108,8 @@ var (
 // - On drift, writes an error annotation per file, `git diff --stat`, and the
 // diff capped at MAGE_X_GENERATE_DIFF_LINES lines; in GitHub Actions it also
 // appends the file list and the capped diff to the step summary
+// - When the generation command fails or times out, lists the files it left
+// changed and the git restore and git clean commands that discard them
 //
 // Notes:
 // - Untracked files appear in the diff as new files. They are marked
@@ -271,7 +284,7 @@ func (c *generateChecker) run(ctx context.Context) error {
 	}
 	if len(before) > 0 {
 		c.reportDirtyTree(before)
-		return fmt.Errorf("%w: commit or stash %s before running generate:check",
+		return fmt.Errorf("%w: commit, stash, or discard %s before running generate:check",
 			errGenerateTreeDirty, countFiles(len(before)))
 	}
 
@@ -281,6 +294,7 @@ func (c *generateChecker) run(ctx context.Context) error {
 	}
 	utils.Info("Running `%s`", settings.line)
 	if err = c.runCommand(ctx, cmd); err != nil {
+		c.reportLeftovers(ctx)
 		return fmt.Errorf("code generation failed: %w", err)
 	}
 
@@ -346,12 +360,106 @@ func porcelainChangeStatus(code string) ChangeStatus {
 
 // reportDirtyTree lists the changes that keep generate:check from running.
 func (c *generateChecker) reportDirtyTree(changes []worktreeChange) {
-	utils.Error("generate:check needs a clean working tree; commit or stash these changes first:")
+	utils.Error("generate:check needs a clean working tree; commit, stash, or discard these changes first:")
+	c.writeRepoText(listChanges(changes, len(changes)))
+}
+
+// listChanges renders up to limit changes as "  XY path" lines.
+func listChanges(changes []worktreeChange, limit int) string {
 	var b strings.Builder
-	for _, change := range changes {
+	for i, change := range changes {
+		if i == limit {
+			b.WriteString("  ... and " + countFiles(len(changes)-limit) + " more\n")
+			break
+		}
 		b.WriteString("  " + change.Code + " " + change.Path + "\n")
 	}
+	return b.String()
+}
+
+// reportLeftovers lists the files a failed or timed-out generation command
+// left changed and prints the git commands that discard them, so the next
+// run does not invite committing partial output. It runs after a cancel too,
+// on a context of its own.
+func (c *generateChecker) reportLeftovers(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), leftoverInspectTimeout)
+	defer cancel()
+
+	changes, err := c.status(ctx)
+	if err != nil {
+		utils.Warn("Could not list the files the failed generation changed: %v", err)
+		return
+	}
+	if len(changes) == 0 {
+		return
+	}
+	prefix, err := c.gitOutput(ctx, "", nil, "rev-parse", "--show-prefix")
+	if err != nil {
+		prefix = topPathspecPrefix
+	}
+
+	utils.Error("The failed generation left %s changed:", countFiles(len(changes)))
+	c.writeRepoText(listChanges(changes, maxLeftoverListing))
+	utils.Info("Review them, or discard them with:")
+	var b strings.Builder
+	for _, command := range cleanupCommands(changes, strings.TrimSpace(prefix)) {
+		b.WriteString("  " + command + "\n")
+	}
 	c.writeRepoText(b.String())
+}
+
+// cleanupCommands returns the git commands that discard changes: git restore
+// for files in HEAD or staged by the command, git clean for untracked files.
+// Paths are made relative to prefix, the current directory's path inside the
+// repository as `git rev-parse --show-prefix` prints it; topPathspecPrefix
+// makes them relative to the repository root instead. Past maxCleanupPaths
+// paths a command uses the :/ pathspec (the whole repository), which is exact
+// here because generate:check only runs the command on a clean tree.
+func cleanupCommands(changes []worktreeChange, prefix string) []string {
+	var restore, clean []string
+	for _, change := range changes {
+		path := pathFromPrefix(change.Path, prefix)
+		if change.untracked() {
+			clean = append(clean, path)
+		} else {
+			restore = append(restore, path)
+		}
+	}
+
+	var commands []string
+	if len(restore) > 0 {
+		commands = append(commands, joinCommandLine(slices.Concat(
+			[]string{CmdGit, "restore", "--source=HEAD", "--staged", "--worktree", "--"}, cleanupPathspecs(restore))))
+	}
+	if len(clean) > 0 {
+		commands = append(commands, joinCommandLine(slices.Concat(
+			[]string{CmdGit, "clean", "-f", "--"}, cleanupPathspecs(clean))))
+	}
+	return commands
+}
+
+// cleanupPathspecs returns paths, or the whole-repository pathspec when there
+// are too many to list.
+func cleanupPathspecs(paths []string) []string {
+	if len(paths) > maxCleanupPaths {
+		return []string{topPathspecPrefix}
+	}
+	return paths
+}
+
+// pathFromPrefix makes a repository path relative to prefix (see cleanupCommands).
+func pathFromPrefix(path, prefix string) string {
+	switch prefix {
+	case "":
+		return path
+	case topPathspecPrefix:
+		return topPathspecPrefix + path
+	}
+	rel, err := filepath.Rel(filepath.FromSlash(prefix), filepath.FromSlash(path))
+	if err != nil {
+		return topPathspecPrefix + path
+	}
+	return filepath.ToSlash(rel)
 }
 
 // generationCommand builds the command that regenerates the code: generator

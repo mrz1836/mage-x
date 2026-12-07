@@ -36,8 +36,10 @@ type fakeGenerateRepo struct {
 	stat  string
 	patch string
 
-	// top is the repository root reported by git rev-parse.
-	top string
+	// top is the repository root and prefix the current directory inside it,
+	// as git rev-parse reports them.
+	top    string
+	prefix string
 
 	// gitCalls records every git invocation; addedPathspecs the paths given
 	// to `git add --intent-to-add`.
@@ -126,6 +128,8 @@ func (f *fakeGenerateRepo) git(_ context.Context, dir string, env []string, stdo
 		out = f.top + "\n"
 	case sub[0] == "rev-parse" && sub[1] == "--git-path":
 		out = ".git/index\n"
+	case sub[0] == "rev-parse" && sub[1] == "--show-prefix":
+		out = f.prefix + "\n"
 	case sub[0] == "add":
 		for _, arg := range sub {
 			if file, ok := strings.CutPrefix(arg, "--pathspec-from-file="); ok {
@@ -231,7 +235,7 @@ func TestGenerateCheckDirtyTreeRefused(t *testing.T) {
 	err := f.run()
 
 	require.ErrorIs(t, err, errGenerateTreeDirty)
-	assert.Contains(t, err.Error(), "commit or stash 2 files")
+	assert.Contains(t, err.Error(), "commit, stash, or discard 2 files")
 	assert.Empty(t, f.commands, "generation must not run on a dirty tree")
 	assert.Contains(t, f.out.String(), "   M README.md\n")
 	assert.Contains(t, f.out.String(), "  ?? scratch.txt\n")
@@ -519,7 +523,96 @@ func TestGenerateCheckCommandFailure(t *testing.T) {
 
 	require.ErrorIs(t, err, assert.AnError)
 	assert.Contains(t, err.Error(), "code generation failed")
-	assert.Equal(t, 1, f.statusCalls(), "the tree is not inspected after a failed generation")
+	assert.Equal(t, 2, f.statusCalls(), "the tree is inspected for leftovers, not for drift")
+	assert.NotContains(t, f.out.String(), "git restore", "nothing to discard")
+}
+
+// TestGenerateCheckFailureLeftovers tests the cleanup hint after a failed
+// generation that left files behind.
+func TestGenerateCheckFailureLeftovers(t *testing.T) {
+	tests := []struct {
+		name   string
+		prefix string
+		want   []string
+	}{
+		{
+			name: "from the repository root",
+			want: []string{
+				"  git restore --source=HEAD --staged --worktree -- pkg/a_gen.go pkg/old_gen.go\n",
+				"  git clean -f -- 'pkg/new gen.go'\n",
+			},
+		},
+		{
+			name:   "from a subdirectory",
+			prefix: "cmd/app/",
+			want: []string{
+				"  git restore --source=HEAD --staged --worktree -- ../../pkg/a_gen.go ../../pkg/old_gen.go\n",
+				"  git clean -f -- '../../pkg/new gen.go'\n",
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFakeGenerateRepo(t)
+			f.prefix = tt.prefix
+			f.statuses = []string{"", " M pkg/a_gen.go\x00?? pkg/new gen.go\x00 D pkg/old_gen.go\x00"}
+			f.runErr = assert.AnError
+
+			err := f.run()
+
+			require.ErrorIs(t, err, assert.AnError)
+			out := f.out.String()
+			assert.Contains(t, out, "   M pkg/a_gen.go\n  ?? pkg/new gen.go\n   D pkg/old_gen.go\n")
+			for _, want := range tt.want {
+				assert.Contains(t, out, want)
+			}
+		})
+	}
+}
+
+// TestCleanupCommands tests the cleanup command limits and fallbacks.
+func TestCleanupCommands(t *testing.T) {
+	many := make([]worktreeChange, maxCleanupPaths+1)
+	for i := range many {
+		many[i] = worktreeChange{Path: fmt.Sprintf("gen/f%02d.go", i), Code: "??", Status: ChangeAdded}
+	}
+	assert.Equal(t, []string{"git clean -f -- :/"}, cleanupCommands(many, ""),
+		"too many paths fall back to the whole repository")
+
+	tracked := []worktreeChange{{Path: "a.go", Code: " M", Status: ChangeModified}}
+	assert.Equal(t, []string{"git restore --source=HEAD --staged --worktree -- :/a.go"},
+		cleanupCommands(tracked, topPathspecPrefix), "an unknown prefix uses root-relative pathspecs")
+	assert.Empty(t, cleanupCommands(nil, ""))
+}
+
+// TestCleanupCommandsRealRepository runs the suggested commands with real git
+// from a subdirectory and checks that they leave a clean tree.
+func TestCleanupCommandsRealRepository(t *testing.T) {
+	dir, _ := newGitTestRepo(t)
+	commitFiles(t, dir, "seed", map[string]string{"sub/keep.txt": "keep\n", "gone.txt": "gone\n"})
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "README.md"), []byte("changed\n"), 0o600))
+	require.NoError(t, os.Remove(filepath.Join(dir, "gone.txt")))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "staged.txt"), []byte("staged\n"), 0o600))
+	runGit(t, dir, "add", "staged.txt")
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "gen dir"), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "gen dir", "new file.txt"), []byte("new\n"), 0o600))
+
+	sub := filepath.Join(dir, "sub")
+	t.Chdir(sub)
+	c := newGenerateChecker()
+	changes, err := c.status(t.Context())
+	require.NoError(t, err)
+	require.Len(t, changes, 4)
+	prefix, err := c.gitOutput(t.Context(), "", nil, "rev-parse", "--show-prefix")
+	require.NoError(t, err)
+
+	for _, command := range cleanupCommands(changes, strings.TrimSpace(prefix)) {
+		argv, parseErr := ParseCommandLine(command)
+		require.NoError(t, parseErr)
+		runGit(t, sub, argv[1:]...)
+	}
+
+	assert.Empty(t, runGit(t, dir, "status", "--porcelain", "--untracked-files=all"))
 }
 
 // driftStatus is a git status with a modified, an untracked, and a deleted file.
