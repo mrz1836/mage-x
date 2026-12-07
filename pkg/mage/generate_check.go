@@ -428,12 +428,12 @@ func cleanupCommands(changes []worktreeChange, prefix string) []string {
 
 	var commands []string
 	if len(restore) > 0 {
-		commands = append(commands, joinCommandLine(slices.Concat(
-			[]string{CmdGit, "restore", "--source=HEAD", "--staged", "--worktree", "--"}, cleanupPathspecs(restore))))
+		head := []string{CmdGit, "restore", "--source=HEAD", "--staged", "--worktree", "--"}
+		commands = append(commands, joinCommandLine(slices.Concat(head, cleanupPathspecs(restore))))
 	}
 	if len(clean) > 0 {
-		commands = append(commands, joinCommandLine(slices.Concat(
-			[]string{CmdGit, "clean", "-f", "--"}, cleanupPathspecs(clean))))
+		head := []string{CmdGit, "clean", "-f", "--"}
+		commands = append(commands, joinCommandLine(slices.Concat(head, cleanupPathspecs(clean))))
 	}
 	return commands
 }
