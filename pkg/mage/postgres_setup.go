@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -115,21 +113,15 @@ func createExtensionsSQL(extensions []string) string {
 	return b.String()
 }
 
-// runInitSQL streams one init SQL file to psql.
-func (p *postgresOps) runInitSQL(ctx context.Context, cfg PostgresConfig, client postgresSQLClient, rel string) (err error) {
+// runInitSQL feeds one init SQL file to psql. ReadRegularFile keeps the read
+// inside the repository and follows no symlink.
+func (p *postgresOps) runInitSQL(ctx context.Context, cfg PostgresConfig, client postgresSQLClient, rel string) error {
 	p.logf("Running %s", rel)
-	// OpenInRoot keeps the read inside the repository, symlinks included.
-	f, err := os.OpenInRoot(cfg.RepoRoot, filepath.FromSlash(rel))
+	data, err := ReadRegularFile(cfg.RepoRoot, rel)
 	if err != nil {
 		return fmt.Errorf("init SQL %s: %w", rel, err)
 	}
-	defer func() {
-		if closeErr := f.Close(); closeErr != nil && err == nil {
-			err = fmt.Errorf("init SQL %s: close: %w", rel, closeErr)
-		}
-	}()
-
-	if err = p.execSQL(ctx, cfg, client, cfg.Database, f); err != nil {
+	if err = p.execSQL(ctx, cfg, client, cfg.Database, bytes.NewReader(data)); err != nil {
 		return fmt.Errorf("init SQL %s: %w", rel, err)
 	}
 	return nil

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"net"
 	"net/url"
 	"os"
@@ -366,40 +365,31 @@ func postgresExtensionsSetting() ([]string, error) {
 }
 
 // postgresInitSQLSetting reads MAGE_X_POSTGRES_INIT_SQL and checks that every
-// entry is a regular file inside root. The check goes through os.Root, so a
-// symlink that leads out of the repository is rejected too.
-func postgresInitSQLSetting(root string) (files []string, err error) {
+// entry is a regular file inside root, read the way it will be executed:
+// through ReadRegularFile, which follows no symlink.
+func postgresInitSQLSetting(root string) ([]string, error) {
 	fields := splitCommaList(os.Getenv(EnvPostgresInitSQL))
 	if len(fields) == 0 {
 		return nil, nil
 	}
 
-	repo, err := os.OpenRoot(root)
-	if err != nil {
-		return nil, fmt.Errorf("%s: open repository root %s: %w", EnvPostgresInitSQL, root, err)
-	}
-	defer func() {
-		if closeErr := repo.Close(); closeErr != nil && err == nil {
-			err = fmt.Errorf("%s: close repository root: %w", EnvPostgresInitSQL, closeErr)
-		}
-	}()
-
-	files = make([]string, 0, len(fields))
+	files := make([]string, 0, len(fields))
 	for _, field := range fields {
 		rel := filepath.ToSlash(filepath.Clean(filepath.FromSlash(field)))
 		if !filepath.IsLocal(filepath.FromSlash(rel)) {
 			return nil, fmt.Errorf("%w: %s: %q must be a path inside the repository, relative to %s",
 				errEnvValueInvalid, EnvPostgresInitSQL, field, root)
 		}
-		info, statErr := repo.Stat(filepath.FromSlash(rel))
+		_, readErr := ReadRegularFile(root, rel)
 		switch {
-		case errors.Is(statErr, fs.ErrNotExist):
+		case isMissingPath(readErr):
 			return nil, fmt.Errorf("%w: %s: %s does not exist (paths are relative to %s)",
 				errEnvValueInvalid, EnvPostgresInitSQL, rel, root)
-		case statErr != nil:
-			return nil, fmt.Errorf("%w: %s: %s: %w", errEnvValueInvalid, EnvPostgresInitSQL, rel, statErr)
-		case !info.Mode().IsRegular():
-			return nil, fmt.Errorf("%w: %s: %s is not a regular file", errEnvValueInvalid, EnvPostgresInitSQL, rel)
+		case errors.Is(readErr, ErrNotRegularFile):
+			return nil, fmt.Errorf("%w: %s: %s is not a regular file, or a symlink is in its path (symlinks are not followed): %w",
+				errEnvValueInvalid, EnvPostgresInitSQL, rel, readErr)
+		case readErr != nil:
+			return nil, fmt.Errorf("%w: %s: %s: %w", errEnvValueInvalid, EnvPostgresInitSQL, rel, readErr)
 		}
 		files = append(files, rel)
 	}
@@ -513,35 +503,17 @@ func (c PostgresConfig) fingerprint() (string, error) {
 		b.WriteByte(0)
 	}
 	for _, rel := range c.InitSQL {
-		sum, err := hashFileInRoot(c.RepoRoot, rel)
+		// Read like the init SQL itself, so the hash covers what runs.
+		data, err := ReadRegularFile(c.RepoRoot, rel)
 		if err != nil {
 			return "", fmt.Errorf("hash %s: %w", rel, err)
 		}
-		b.WriteString(rel + "=" + sum)
+		fileSum := sha256.Sum256(data)
+		b.WriteString(rel + "=" + hex.EncodeToString(fileSum[:]))
 		b.WriteByte(0)
 	}
 	sum := sha256.Sum256([]byte(b.String()))
 	return hex.EncodeToString(sum[:])[:postgresFingerprintLength], nil
-}
-
-// hashFileInRoot returns the hex sha256 of the slash-separated path rel under
-// root, read through os.Root like the init SQL itself, so it cannot follow a
-// symlink out of root.
-func hashFileInRoot(root, rel string) (sum string, err error) {
-	f, err := os.OpenInRoot(root, filepath.FromSlash(rel))
-	if err != nil {
-		return "", err
-	}
-	defer func() {
-		if closeErr := f.Close(); closeErr != nil && err == nil {
-			err = closeErr
-		}
-	}()
-	hash := sha256.New()
-	if _, err = io.Copy(hash, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
 // quotePostgresIdentifier double-quotes an identifier for SQL, doubling any

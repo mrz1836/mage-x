@@ -257,6 +257,34 @@ func TestLoadPostgresConfigRejectsInitSQLSymlinkOutsideRepo(t *testing.T) {
 	assert.Contains(t, err.Error(), "link.sql")
 }
 
+func TestPostgresInitSQLNeverFollowsSymlinks(t *testing.T) {
+	if runtime.GOOS == OSWindows {
+		t.Skip("symlinks need extra privileges on Windows")
+	}
+	clearPostgresEnv(t)
+	root := t.TempDir()
+	pgWriteFile(t, root, "db/real.sql", "SELECT 1;")
+	require.NoError(t, os.Symlink("real.sql", filepath.Join(root, "db", "link.sql")))
+	require.NoError(t, os.Symlink("db", filepath.Join(root, "linkdir")))
+
+	for _, setting := range []string{"db/link.sql", "linkdir/real.sql"} {
+		t.Setenv(EnvPostgresInitSQL, setting)
+		_, err := loadPostgresConfig(root)
+		require.ErrorIs(t, err, ErrNotRegularFile, setting)
+		assert.Contains(t, err.Error(), "symlinks are not followed")
+	}
+
+	// A file swapped for a symlink after loading is refused when it runs too.
+	e := newPgTestEnv(t)
+	cfg := pgTestConfig(t)
+	cfg.RepoRoot = root
+	cfg.Container = "svc123"
+	cfg.InitSQL = []string{"db/link.sql"}
+	err := e.ops.setupStandalone(t.Context(), cfg)
+	require.ErrorIs(t, err, ErrNotRegularFile)
+	assert.NotContains(t, e.docker.kinds(), CmdPsql)
+}
+
 func TestPostgresImageReferences(t *testing.T) {
 	valid := []string{
 		DefaultPostgresImage,
