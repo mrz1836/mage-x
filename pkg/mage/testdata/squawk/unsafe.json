@@ -1,0 +1,86 @@
+[
+    {
+        "file": "db/migrations/002_unsafe.sql",
+        "line": 1,
+        "column": 0,
+        "level": "Warning",
+        "message": "missing `if not exists`, the migration can't be rerun if it fails part way through",
+        "note": null,
+        "help": null,
+        "rule_name": "prefer-robust-stmts",
+        "column_end": 48,
+        "line_end": 1
+    },
+    {
+        "file": "db/migrations/002_unsafe.sql",
+        "line": 1,
+        "column": 0,
+        "level": "Warning",
+        "message": "during normal index creation, table updates are blocked, but reads are still allowed",
+        "note": null,
+        "help": "use `concurrently` to avoid blocking writes",
+        "rule_name": "require-concurrent-index-creation",
+        "column_end": 48,
+        "line_end": 1
+    },
+    {
+        "file": "db/migrations/002_unsafe.sql",
+        "line": 1,
+        "column": 0,
+        "level": "Warning",
+        "message": "missing `set lock_timeout` before potentially slow `share` lock operations",
+        "note": "statement requires: `share` lock; blocking: writes, schema changes",
+        "help": "configure a `lock_timeout` before this statement",
+        "rule_name": "require-lock-timeout",
+        "column_end": 48,
+        "line_end": 1
+    },
+    {
+        "file": "db/migrations/002_unsafe.sql",
+        "line": 1,
+        "column": 0,
+        "level": "Warning",
+        "message": "missing `set statement_timeout` before potentially slow operations",
+        "note": null,
+        "help": "configure a `statement_timeout` before this statement",
+        "rule_name": "require-statement-timeout",
+        "column_end": 48,
+        "line_end": 1
+    },
+    {
+        "file": "db/migrations/002_unsafe.sql",
+        "line": 3,
+        "column": 20,
+        "level": "Warning",
+        "message": "missing transaction, the migration can't be rerun if it fails part way through",
+        "note": null,
+        "help": null,
+        "rule_name": "prefer-robust-stmts",
+        "column_end": 55,
+        "line_end": 3
+    },
+    {
+        "file": "db/migrations/002_unsafe.sql",
+        "line": 3,
+        "column": 38,
+        "level": "Warning",
+        "message": "changing a column type rewrites the table under an `access exclusive` lock",
+        "note": "the lock blocks reads and writes while the table is rewritten, and the new type may break other clients reading from the table",
+        "help": null,
+        "rule_name": "changing-column-type",
+        "column_end": 55,
+        "line_end": 3
+    },
+    {
+        "file": "db/migrations/002_unsafe.sql",
+        "line": 3,
+        "column": 43,
+        "level": "Warning",
+        "message": "changing the size of a `varchar` field requires an `access exclusive` lock, that will prevent all reads and writes to the table",
+        "note": null,
+        "help": "use a `text` field with a `check` constraint",
+        "rule_name": "prefer-text-field",
+        "column_end": 55,
+        "line_end": 3
+    }
+]

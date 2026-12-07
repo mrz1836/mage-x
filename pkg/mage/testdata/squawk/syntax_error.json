@@ -1,0 +1,38 @@
+[
+    {
+        "file": "db/migrations/005_broken.sql",
+        "line": 0,
+        "column": 13,
+        "level": "Error",
+        "message": "expected path name",
+        "note": null,
+        "help": null,
+        "rule_name": "syntax-error",
+        "column_end": 13,
+        "line_end": 0
+    },
+    {
+        "file": "db/migrations/005_broken.sql",
+        "line": 0,
+        "column": 19,
+        "level": "Error",
+        "message": "expected `)`",
+        "note": null,
+        "help": null,
+        "rule_name": "syntax-error",
+        "column_end": 19,
+        "line_end": 0
+    },
+    {
+        "file": "db/migrations/005_broken.sql",
+        "line": 0,
+        "column": 19,
+        "level": "Error",
+        "message": "missing column type",
+        "note": null,
+        "help": null,
+        "rule_name": "syntax-error",
+        "column_end": 19,
+        "line_end": 0
+    }
+]
