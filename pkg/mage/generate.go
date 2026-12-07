@@ -4,6 +4,7 @@ package mage
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -32,8 +33,10 @@ type Generate mg.Namespace
 // This function performs the following steps:
 // - Discovers the Go modules under the current directory and drops the ones
 // excluded from processing (test.exclude_modules or MAGE_X_TEST_EXCLUDE_MODULES),
-// like test and lint do
-// - Returns early when no file contains a //go:generate directive
+// like test and lint do, and the ones under testdata or a directory starting
+// with "_" or ".", which Go tooling ignores
+// - Returns early when no file outside those directories contains a
+// //go:generate directive
 // - Runs `go generate [-v] [-tags <build tags>] ./...` in each remaining
 // module, with the build tags from build.tags or MAGE_X_BUILD_TAGS and the
 // verbose setting (build.verbose, MAGE_X_VERBOSE, or magex -v) that lint,
@@ -67,6 +70,11 @@ func (Generate) Default() error {
 	if ctx == nil {
 		return nil
 	}
+	modules := generateModules(ctx.Modules)
+	if len(modules) == 0 {
+		utils.Warn("No modules to run code generation in")
+		return nil
+	}
 
 	hasGenerate, files := checkForGenerateDirectives()
 	if !hasGenerate {
@@ -80,7 +88,7 @@ func (Generate) Default() error {
 	}
 
 	args := goGenerateArgs(ctx.Config)
-	err = forEachModule(ctx.Modules, ModuleIteratorOptions{
+	err = forEachModule(modules, ModuleIteratorOptions{
 		Operation: "Code generation",
 		Verb:      "completed",
 	}, func(module ModuleInfo) error {
@@ -91,6 +99,40 @@ func (Generate) Default() error {
 		return fmt.Errorf("go generate failed: %w", err)
 	}
 	return nil
+}
+
+// generateModules drops the modules inside a directory that Go tooling
+// ignores, so the //go:generate lines of test fixtures and example modules
+// under testdata, _examples, or .github do not run.
+func generateModules(modules []ModuleInfo) []ModuleInfo {
+	kept := make([]ModuleInfo, 0, len(modules))
+	for _, module := range modules {
+		if module.Relative != "." && hasIgnoredGoDir(module.Relative) {
+			utils.Info("Skipping module %s (Go tooling ignores testdata and directories starting with _ or .)",
+				module.Relative)
+			continue
+		}
+		kept = append(kept, module)
+	}
+	return kept
+}
+
+// hasIgnoredGoDir reports whether a relative path has an element that Go
+// tooling ignores in ./... patterns.
+func hasIgnoredGoDir(rel string) bool {
+	for _, element := range strings.Split(filepath.ToSlash(rel), "/") {
+		if isIgnoredGoDir(element) {
+			return true
+		}
+	}
+	return false
+}
+
+// isIgnoredGoDir reports whether a directory name is one that Go tooling
+// ignores: testdata, vendor, or a name starting with "_" or ".".
+func isIgnoredGoDir(name string) bool {
+	return name == "testdata" || name == "vendor" ||
+		(name != "." && name != ".." && (strings.HasPrefix(name, "_") || strings.HasPrefix(name, ".")))
 }
 
 // All runs go generate across every module of the repository. It is the same
@@ -294,22 +336,22 @@ type Interface struct {
 	File    string
 }
 
-// checkForGenerateDirectives checks for //go:generate directives
+// checkForGenerateDirectives checks for //go:generate directives, skipping the
+// directories Go tooling ignores (vendor, testdata, and names starting with
+// "_" or "."), because go generate ./... never runs directives there.
 func checkForGenerateDirectives() (hasGenerate bool, files []string) {
 	hasGenerate = false
 
-	err := filepath.Walk(".", func(path string, info os.FileInfo, err error) error {
+	err := filepath.WalkDir(".", func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			// Log error but continue walking to find other generate directives
 			utils.Debug("generate check: skipping path %s due to error: %v", path, err)
 			return nil
 		}
-		if info.IsDir() {
-			return nil
-		}
-
-		// Skip vendor and common directories
-		if strings.Contains(path, "vendor/") || strings.Contains(path, ".git/") {
+		if entry.IsDir() {
+			if path != "." && isIgnoredGoDir(entry.Name()) {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 

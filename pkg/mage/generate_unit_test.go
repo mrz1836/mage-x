@@ -121,6 +121,32 @@ func TestGenerateDefaultUnit(t *testing.T) {
 		assert.Equal(t, generateDirCall{dir: filepath.Join(dir, "tools"), name: "go", args: want}, runner.calls[1])
 	})
 
+	t.Run("skips modules in directories Go tooling ignores", func(t *testing.T) {
+		dir, runner := setupGenerateProject(t, map[string]string{
+			"go.mod":                            "module example.com/root\n\ngo 1.22\n",
+			"main.go":                           "package main\n",
+			"testdata/fixture/go.mod":           "module example.com/fixture\n\ngo 1.22\n",
+			"testdata/fixture/gen.go":           generateDirective,
+			"_examples/demo/go.mod":             "module example.com/demo\n\ngo 1.22\n",
+			"_examples/demo/gen.go":             generateDirective,
+			".github/test-module/go.mod":        "module example.com/test-module\n\ngo 1.22\n",
+			".github/test-module/gen.go":        generateDirective,
+			"internal/testdata/nested/go.mod":   "module example.com/nested\n\ngo 1.22\n",
+			"internal/testdata/nested/gen.go":   generateDirective,
+			"services/api/go.mod":               "module example.com/api\n\ngo 1.22\n",
+			"services/api/handlers/handlers.go": "package handlers\n",
+		})
+
+		require.NoError(t, Generate{}.Default())
+		assert.Empty(t, runner.calls, "only ignored directories have directives")
+
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "services", "api", "gen.go"), []byte(generateDirective), 0o600))
+		require.NoError(t, Generate{}.Default())
+		require.Len(t, runner.calls, 2, "the root and services/api modules")
+		assert.Equal(t, dir, runner.calls[0].dir)
+		assert.Equal(t, filepath.Join(dir, "services", "api"), runner.calls[1].dir)
+	})
+
 	t.Run("passes the configured build tags", func(t *testing.T) {
 		_, runner := setupGenerateProject(t, map[string]string{
 			"go.mod":  "module example.com/root\n\ngo 1.22\n",
@@ -414,6 +440,33 @@ func main() {}
 		assert.False(t, hasGenerate)
 		assert.Empty(t, files)
 	})
+
+	t.Run("skips directories go generate ignores", func(t *testing.T) {
+		tempDir := t.TempDir()
+		t.Chdir(tempDir)
+		for _, dir := range []string{"testdata", "pkg/testdata/x", "_examples", ".hidden", "pkg/_old"} {
+			full := filepath.Join(tempDir, filepath.FromSlash(dir))
+			require.NoError(t, os.MkdirAll(full, 0o750))
+			require.NoError(t, os.WriteFile(filepath.Join(full, "gen.go"), []byte(generateDirective), 0o600))
+		}
+		require.NoError(t, os.MkdirAll(filepath.Join(tempDir, "pkg", "real"), 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(tempDir, "pkg", "real", "gen.go"), []byte(generateDirective), 0o600))
+
+		hasGenerate, files := checkForGenerateDirectives()
+
+		assert.True(t, hasGenerate)
+		assert.Equal(t, []string{filepath.Join("pkg", "real", "gen.go")}, files)
+	})
+}
+
+// TestIsIgnoredGoDir tests isIgnoredGoDir.
+func TestIsIgnoredGoDir(t *testing.T) {
+	for _, name := range []string{"testdata", "vendor", "_examples", ".github", "_"} {
+		assert.True(t, isIgnoredGoDir(name), name)
+	}
+	for _, name := range []string{".", "..", "pkg", "test_data", "data_", "tools"} {
+		assert.False(t, isIgnoredGoDir(name), name)
+	}
 }
 
 // TestFindInterfacesUnit tests findInterfaces function

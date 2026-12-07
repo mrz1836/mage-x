@@ -638,10 +638,13 @@ export MAGE_X_GENERATE_TIMEOUT="10m"              # limit for each go generate r
 ```
 
 > **`magex generate`** runs `go generate ./...` in every Go module of the repository, so
-> nested modules are covered too (`./...` stops at a nested `go.mod`, and `vendor`
-> directories are skipped). It passes the build tags from `build.tags` or
+> nested modules are covered too (`./...` stops at a nested `go.mod`). Like the Go
+> tooling, it skips modules and `//go:generate` lines under `vendor`, `testdata`, and
+> directories whose names start with `_` or `.` (such as `_examples` or `.github`), so
+> test fixtures are not regenerated. It passes the build tags from `build.tags` or
 > `MAGE_X_BUILD_TAGS`, skips modules listed in `test.exclude_modules` or
-> `MAGE_X_TEST_EXCLUDE_MODULES` as `test` and `lint` do, and adds `-v`, which lists every
+> `MAGE_X_TEST_EXCLUDE_MODULES` as `test` and `lint` do (so an excluded module is
+> neither generated nor checked by `generate:check`), and adds `-v`, which lists every
 > file processed, only in verbose mode (`magex -v`, `MAGE_X_VERBOSE`, or `build.verbose`).
 > Each `go generate` run (one per module) is limited by `MAGE_X_GENERATE_TIMEOUT`, which
 > also applies to `build:generate`; an invalid value fails `magex generate` before
