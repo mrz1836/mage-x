@@ -496,6 +496,57 @@ func getSpeckitCommands() []CommandDef {
 	}
 }
 
+func getOpenapiCommands() []CommandDef {
+	return []CommandDef{
+		{
+			Method: "breaking",
+			Desc:   "Fail on OpenAPI breaking changes since the base unless an allow rule covers them",
+			LongDesc: "Compare every OpenAPI spec matched by MAGE_X_OPENAPI_SPECS with the comparison base\n" +
+				"(MAGE_X_OPENAPI_BASE: pr-base or last-tag) using oasdiff, and fail on breaking changes.\n\n" +
+				"A breaking change passes, reported as a warning, when an enabled allow rule covers it:\n" +
+				"  - pre-v1: the base spec's info.version is below 1.0.0\n" +
+				"  - major bump: info.version gains a major version\n" +
+				"  - path version: the change's path family gains a higher /vN version\n" +
+				"  - ignore file: the change is listed in the oasdiff ignore file (.oasdiff-ignore)\n\n" +
+				"The check is skipped when nothing changed since the base, or when there is no base\n" +
+				"outside pull request and merge queue events (there, a missing base is an error).\n" +
+				"Parameters: base=<ref> compares against a ref; spec=<path> checks only that spec.",
+			Usage: "magex openapi:breaking [base=<ref>] [spec=<path>]",
+			Examples: []string{
+				"magex openapi:breaking",
+				"magex openapi:breaking base=origin/main",
+				"magex openapi:breaking spec=api/openapi.yaml",
+				"MAGE_X_OPENAPI_BASE=last-tag magex openapi:breaking",
+			},
+		},
+		{
+			Method: "changelog",
+			Desc:   "Print the oasdiff changelog of changed OpenAPI specs (job summary in Actions)",
+			LongDesc: "Write the oasdiff changelog of every changed OpenAPI spec as markdown: to the GitHub\n" +
+				"Actions job summary when GITHUB_STEP_SUMMARY is set, otherwise to stdout.\n" +
+				"It never fails on breaking changes; use openapi:breaking for that.",
+			Usage: "magex openapi:changelog [base=<ref>] [spec=<path>]",
+			Examples: []string{
+				"magex openapi:changelog",
+				"magex openapi:changelog base=v1.4.0",
+			},
+		},
+		{
+			Method: "lint",
+			Desc:   "Lint OpenAPI specs with vacuum and fail at MAGE_X_OPENAPI_LINT_FAIL_SEVERITY",
+			LongDesc: "Lint every OpenAPI spec matched by MAGE_X_OPENAPI_SPECS with vacuum, using\n" +
+				"MAGE_X_OPENAPI_LINT_RULESET (default: .vacuum.yaml, else .spectral.yaml, else vacuum's\n" +
+				"recommended rules), and fail when a finding meets MAGE_X_OPENAPI_LINT_FAIL_SEVERITY\n" +
+				"(error, warn, info, hint, or none; default error).",
+			Usage: "magex openapi:lint [spec=<path>]",
+			Examples: []string{
+				"magex openapi:lint",
+				"MAGE_X_OPENAPI_LINT_FAIL_SEVERITY=warn magex openapi:lint",
+			},
+		},
+	}
+}
+
 // ============================================================================
 // Method Bindings - Type-Safe Function References
 // ============================================================================
@@ -800,6 +851,14 @@ func speckitMethodBindings(s mage.Speckit) map[string]MethodBinding {
 	}
 }
 
+func openapiMethodBindings(o mage.Openapi) map[string]MethodBinding {
+	return map[string]MethodBinding{
+		"breaking":  {WithArgs: o.Breaking},
+		"changelog": {WithArgs: o.Changelog},
+		"lint":      {WithArgs: o.Lint},
+	}
+}
+
 // ============================================================================
 // Registration Functions
 // ============================================================================
@@ -843,6 +902,7 @@ func RegisterAll(reg *registry.Registry) {
 	registerBmadCommands(reg)
 	registerAWSCommands(reg)
 	registerSpeckitCommands(reg)
+	registerOpenapiCommands(reg)
 	registerTopLevelCommands(reg)
 }
 
@@ -1095,6 +1155,11 @@ func registerAWSCommands(reg *registry.Registry) {
 func registerSpeckitCommands(reg *registry.Registry) {
 	s := mage.Speckit{}
 	registerNamespaceCommands(reg, "speckit", "Specification", getSpeckitCommands(), speckitMethodBindings(s))
+}
+
+func registerOpenapiCommands(reg *registry.Registry) {
+	o := mage.Openapi{}
+	registerNamespaceCommands(reg, "openapi", "OpenAPI", getOpenapiCommands(), openapiMethodBindings(o))
 }
 
 func registerTopLevelCommands(reg *registry.Registry) {
