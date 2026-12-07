@@ -32,8 +32,11 @@
 //
 // The .env file format supports:
 //
-//	KEY=value
-//	QUOTED="value with spaces"
+//	KEY=value                      # inline comment after whitespace
+//	export KEY=value
+//	EXPANDED=${HOME}/bin           # unquoted and double-quoted values expand
+//	QUOTED="value with ${USER}"
+//	LITERAL='run ${DATABASE_URL}'  # single-quoted values are kept literally
 //	# Comments are ignored
 //
 // Files are searched in order: .env, .env.local

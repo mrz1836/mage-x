@@ -130,21 +130,30 @@ func findEnvDir(basePath string) string {
 }
 
 // processValue processes a raw value from an env file, handling quotes and inline comments.
-func processValue(value string) string {
+// It also reports whether the value is subject to variable expansion: single-quoted values
+// are literal, as in POSIX shells and dotenv, while double-quoted and unquoted values expand.
+//
+// A quoted value may be followed by whitespace and an inline comment. Neither quote style
+// processes escape sequences.
+func processValue(value string) (string, bool) {
 	value = strings.TrimSpace(value)
 
-	if len(value) == 0 {
-		return value
-	}
+	if len(value) >= 2 && (value[0] == '"' || value[0] == '\'') {
+		quote := value[0]
+		expand := quote == '"'
 
-	// Handle double-quoted values
-	if len(value) >= 2 && value[0] == '"' && value[len(value)-1] == '"' {
-		return value[1 : len(value)-1]
-	}
+		// A closing quote followed by whitespace and "#" ends the value and starts a comment
+		if end := strings.IndexByte(value[1:], quote) + 1; end > 0 {
+			rest := value[end+1:]
+			if trimmed := strings.TrimLeft(rest, " \t"); trimmed != rest && strings.HasPrefix(trimmed, "#") {
+				return value[1:end], expand
+			}
+		}
 
-	// Handle single-quoted values (no variable expansion, no inline comment stripping)
-	if len(value) >= 2 && value[0] == '\'' && value[len(value)-1] == '\'' {
-		return value[1 : len(value)-1]
+		// Otherwise the whole value must be wrapped in the quotes; inner quotes are kept
+		if value[len(value)-1] == quote {
+			return value[1 : len(value)-1], expand
+		}
 	}
 
 	// For unquoted values, strip inline comments (# preceded by whitespace)
@@ -155,7 +164,7 @@ func processValue(value string) string {
 		value = strings.TrimSpace(value[:idx])
 	}
 
-	return value
+	return value, true
 }
 
 // loadEnvFile loads a single env file, parsing variable expansions
@@ -202,10 +211,12 @@ func loadEnvFile(filePath string) error {
 		}
 
 		// Process value: handle quotes and inline comments
-		value := processValue(parts[1])
+		value, expand := processValue(parts[1])
 
-		// Expand variables in value (e.g., ${VAR} or $VAR)
-		value = expandVariables(value, loaded)
+		// Expand variables in value (e.g., ${VAR} or $VAR) unless it is single-quoted
+		if expand {
+			value = expandVariables(value, loaded)
+		}
 
 		// Store in our local map for future expansions
 		loaded[key] = value
@@ -220,14 +231,24 @@ func loadEnvFile(filePath string) error {
 	return scanner.Err()
 }
 
-// expandVariables expands ${VAR} and $VAR references in a value
+// expandVariables expands ${VAR} and $VAR references in a value.
+//
+// Each ${VAR} reference is replaced with the variable's value, looked up first in
+// localVars and then in the process environment; an unset variable expands to an
+// empty string. Substituted text is never expanded again, so a value holding a
+// literal reference (such as one loaded from a single-quoted value) stays literal
+// and a self-reference cannot loop forever. The bare $VAR form applies only when
+// the value contains no ${VAR} reference, starts with "$", and has no spaces; the
+// rest of the value is then taken as the variable name. A "$" anywhere else is kept.
 func expandVariables(value string, localVars map[string]string) string {
-	// Handle ${VAR} format
-	for strings.Contains(value, "${") {
-		start := strings.Index(value, "${")
+	// Handle ${VAR} format, resuming the scan after each substitution
+	substituted := false
+	for pos := 0; ; {
+		start := strings.Index(value[pos:], "${")
 		if start == -1 {
 			break
 		}
+		start += pos
 		end := strings.Index(value[start:], "}")
 		if end == -1 {
 			break
@@ -245,10 +266,12 @@ func expandVariables(value string, localVars map[string]string) string {
 		}
 
 		value = value[:start] + replacement + value[end+1:]
+		pos = start + len(replacement)
+		substituted = true
 	}
 
-	// Handle $VAR format (simpler case)
-	if strings.HasPrefix(value, "$") && !strings.Contains(value, " ") {
+	// Handle $VAR format (simpler case), never on substituted text
+	if !substituted && strings.HasPrefix(value, "$") && !strings.Contains(value, " ") {
 		varName := value[1:]
 		if localValue, exists := localVars[varName]; exists {
 			return localValue

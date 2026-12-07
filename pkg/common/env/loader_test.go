@@ -10,11 +10,13 @@ import (
 )
 
 // TestProcessValue tests the processValue function with various input formats.
+// literal marks values that must not be expanded (single-quoted values).
 func TestProcessValue(t *testing.T) {
 	tests := []struct {
 		name     string
 		input    string
 		expected string
+		literal  bool
 	}{
 		{
 			name:     "plain_value",
@@ -30,6 +32,7 @@ func TestProcessValue(t *testing.T) {
 			name:     "single_quoted",
 			input:    `'hello world'`,
 			expected: "hello world",
+			literal:  true,
 		},
 		{
 			name:     "inline_comment_space",
@@ -70,6 +73,7 @@ func TestProcessValue(t *testing.T) {
 			name:     "empty_single_quotes",
 			input:    `''`,
 			expected: "",
+			literal:  true,
 		},
 		{
 			name:     "hash_in_double_quotes",
@@ -80,13 +84,86 @@ func TestProcessValue(t *testing.T) {
 			name:     "hash_in_single_quotes",
 			input:    `'value # with hash'`,
 			expected: "value # with hash",
+			literal:  true,
+		},
+		{
+			name:     "single_quoted_reference",
+			input:    `'${HOME}'`,
+			expected: "${HOME}",
+			literal:  true,
+		},
+		{
+			name:     "single_quoted_inline_comment",
+			input:    `'value' # comment`,
+			expected: "value",
+			literal:  true,
+		},
+		{
+			name:     "single_quoted_inline_comment_tab",
+			input:    "'value'\t# comment",
+			expected: "value",
+			literal:  true,
+		},
+		{
+			name:     "single_quoted_inline_comment_with_quote",
+			input:    `'value' # it's a comment`,
+			expected: "value",
+			literal:  true,
+		},
+		{
+			name:     "double_quoted_inline_comment",
+			input:    `"value" # comment`,
+			expected: "value",
+		},
+		{
+			name:     "apostrophe_inside_single_quotes",
+			input:    `'it's'`,
+			expected: "it's",
+			literal:  true,
+		},
+		{
+			name:     "double_quotes_inside_single_quotes",
+			input:    `'say "hi"'`,
+			expected: `say "hi"`,
+			literal:  true,
+		},
+		{
+			name:     "single_quotes_inside_double_quotes",
+			input:    `"it's"`,
+			expected: "it's",
+		},
+		{
+			name:     "unterminated_single_quote_unquoted",
+			input:    `'value`,
+			expected: `'value`,
+		},
+		{
+			name:     "lone_single_quote_unquoted",
+			input:    `'`,
+			expected: `'`,
+		},
+		{
+			name:     "mismatched_quotes_unquoted",
+			input:    `'value"`,
+			expected: `'value"`,
+		},
+		{
+			name:     "text_after_closing_quote_unquoted",
+			input:    `'value' more`,
+			expected: `'value' more`,
+		},
+		{
+			name:     "hash_directly_after_closing_quote_unquoted",
+			input:    `'value'#tag`,
+			expected: `'value'#tag`,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := processValue(tt.input)
+			result, expand := processValue(tt.input)
 			require.Equal(t, tt.expected, result)
+			require.Equal(t, !tt.literal, expand, "expand flag for %q", tt.input)
 		})
 	}
 }
@@ -733,6 +810,43 @@ func TestExpandVariables(t *testing.T) {
 			envVars:   map[string]string{},
 			expected:  "",
 		},
+		{
+			name:      "substituted_reference_not_reexpanded",
+			input:     "run ${TEST_CMD}",
+			localVars: map[string]string{"TEST_CMD": "migrate ${TEST_URL} up"},
+			envVars:   map[string]string{"TEST_URL": "postgres://db"},
+			expected:  "run migrate ${TEST_URL} up",
+		},
+		{
+			name:      "self_reference_terminates",
+			input:     "${TEST_SELF}",
+			localVars: map[string]string{"TEST_SELF": "${TEST_SELF}"},
+			envVars:   map[string]string{},
+			expected:  "${TEST_SELF}",
+		},
+		{
+			name:      "substituted_bare_dollar_not_reexpanded",
+			input:     "${TEST_SECRET}",
+			localVars: map[string]string{},
+			envVars:   map[string]string{"TEST_SECRET": "$TEST_PATH", "TEST_PATH": "/usr/bin"},
+			expected:  "$TEST_PATH",
+		},
+		{
+			name:      "dollar_not_at_start_kept",
+			input:     "prefix$TEST_VAR",
+			localVars: map[string]string{"TEST_VAR": "value"},
+			envVars:   map[string]string{},
+			expected:  "prefix$TEST_VAR",
+		},
+		{
+			name:      "dollar_with_suffix_uses_whole_rest_as_name",
+			input:     "$TEST_HOME/bin",
+			localVars: map[string]string{"TEST_HOME": "/home/test"},
+			envVars:   map[string]string{},
+			// The bare form takes everything after "$" as the name ("TEST_HOME/bin"),
+			// which is unset; ${TEST_HOME}/bin is the supported spelling
+			expected: "",
+		},
 	}
 
 	for _, tt := range tests {
@@ -1048,6 +1162,170 @@ CONFIG_DIR=${BASE_DIR}/config`
 	require.Equal(t, "/opt/app", os.Getenv("BASE_DIR"))
 	require.Equal(t, "/opt/app/logs", os.Getenv("LOG_DIR"))
 	require.Equal(t, "/opt/app/config", os.Getenv("CONFIG_DIR"))
+}
+
+// unsetEnvForTest unsets the given variables for the rest of the test and
+// restores their previous values when the test ends.
+func unsetEnvForTest(t *testing.T, keys ...string) {
+	t.Helper()
+	for _, key := range keys {
+		t.Setenv(key, "")
+		require.NoError(t, os.Unsetenv(key))
+	}
+}
+
+// TestLoadEnvFileQuotingAndExpansion verifies that single-quoted values are kept
+// literally while double-quoted and unquoted values expand variable references.
+func TestLoadEnvFileQuotingAndExpansion(t *testing.T) {
+	tests := []struct {
+		name     string
+		content  string
+		expected map[string]string
+	}{
+		{
+			name:     "single_quoted_brace_reference_is_literal",
+			content:  `LQ_VALUE='${LQ_REF}'`,
+			expected: map[string]string{"LQ_VALUE": "${LQ_REF}"},
+		},
+		{
+			name:     "single_quoted_bare_reference_is_literal",
+			content:  `LQ_VALUE='$LQ_REF'`,
+			expected: map[string]string{"LQ_VALUE": "$LQ_REF"},
+		},
+		{
+			name:     "single_quoted_embedded_reference_is_literal",
+			content:  `LQ_VALUE='a ${LQ_REF} b'`,
+			expected: map[string]string{"LQ_VALUE": "a ${LQ_REF} b"},
+		},
+		{
+			name:     "single_quoted_unset_reference_is_literal",
+			content:  `LQ_VALUE='${LQ_UNSET}'`,
+			expected: map[string]string{"LQ_VALUE": "${LQ_UNSET}"},
+		},
+		{
+			name:     "single_quoted_command_line_is_literal",
+			content:  `LQ_VALUE='migrate -path db/migrations -database ${DATABASE_URL} up'`,
+			expected: map[string]string{"LQ_VALUE": "migrate -path db/migrations -database ${DATABASE_URL} up"},
+		},
+		{
+			name:     "single_quoted_reference_to_earlier_key_is_literal",
+			content:  "LQ_FIRST=first\nLQ_VALUE='${LQ_FIRST}'",
+			expected: map[string]string{"LQ_FIRST": "first", "LQ_VALUE": "${LQ_FIRST}"},
+		},
+		{
+			name:     "export_single_quoted_is_literal",
+			content:  `export LQ_VALUE='${LQ_REF}'`,
+			expected: map[string]string{"LQ_VALUE": "${LQ_REF}"},
+		},
+		{
+			name:     "double_quoted_brace_reference_expands",
+			content:  `LQ_VALUE="${LQ_REF}"`,
+			expected: map[string]string{"LQ_VALUE": "ref"},
+		},
+		{
+			name:     "double_quoted_bare_reference_expands",
+			content:  `LQ_VALUE="$LQ_REF"`,
+			expected: map[string]string{"LQ_VALUE": "ref"},
+		},
+		{
+			name:     "double_quoted_embedded_reference_expands",
+			content:  `LQ_VALUE="a ${LQ_REF} b"`,
+			expected: map[string]string{"LQ_VALUE": "a ref b"},
+		},
+		{
+			name:     "unquoted_brace_reference_expands",
+			content:  `LQ_VALUE=${LQ_REF}`,
+			expected: map[string]string{"LQ_VALUE": "ref"},
+		},
+		{
+			name:     "unquoted_bare_reference_expands",
+			content:  `LQ_VALUE=$LQ_REF`,
+			expected: map[string]string{"LQ_VALUE": "ref"},
+		},
+		{
+			name:     "unquoted_embedded_reference_expands",
+			content:  `LQ_VALUE=a ${LQ_REF} b`,
+			expected: map[string]string{"LQ_VALUE": "a ref b"},
+		},
+		{
+			name:     "unquoted_bare_reference_with_space_kept",
+			content:  `LQ_VALUE=$LQ_REF b`,
+			expected: map[string]string{"LQ_VALUE": "$LQ_REF b"},
+		},
+		{
+			name:     "unquoted_unset_reference_is_empty",
+			content:  `LQ_VALUE=${LQ_UNSET}`,
+			expected: map[string]string{"LQ_VALUE": ""},
+		},
+		{
+			name:     "empty_single_quotes",
+			content:  `LQ_VALUE=''`,
+			expected: map[string]string{"LQ_VALUE": ""},
+		},
+		{
+			name:     "double_quotes_inside_single_quotes_are_literal",
+			content:  `LQ_VALUE='say "${LQ_REF}"'`,
+			expected: map[string]string{"LQ_VALUE": `say "${LQ_REF}"`},
+		},
+		{
+			name:     "single_quote_inside_double_quotes_expands",
+			content:  `LQ_VALUE="it's ${LQ_REF}"`,
+			expected: map[string]string{"LQ_VALUE": "it's ref"},
+		},
+		{
+			name:     "single_quoted_inline_comment_is_literal",
+			content:  `LQ_VALUE='${LQ_REF}' # run-time expansion`,
+			expected: map[string]string{"LQ_VALUE": "${LQ_REF}"},
+		},
+		{
+			name:     "single_quoted_hash_inside_is_literal",
+			content:  `LQ_VALUE='a # ${LQ_REF}'`,
+			expected: map[string]string{"LQ_VALUE": "a # ${LQ_REF}"},
+		},
+		{
+			name:     "double_quoted_inline_comment_expands",
+			content:  `LQ_VALUE="${LQ_REF}" # expanded at load time`,
+			expected: map[string]string{"LQ_VALUE": "ref"},
+		},
+		{
+			name:     "unterminated_single_quote_expands",
+			content:  `LQ_VALUE='${LQ_REF}`,
+			expected: map[string]string{"LQ_VALUE": "'ref"},
+		},
+		{
+			name:     "literal_value_not_reexpanded_when_referenced",
+			content:  "LQ_FIRST='${LQ_REF}'\nLQ_VALUE=${LQ_FIRST}",
+			expected: map[string]string{"LQ_FIRST": "${LQ_REF}", "LQ_VALUE": "${LQ_REF}"},
+		},
+		{
+			name:     "literal_bare_reference_not_reexpanded_when_referenced",
+			content:  "LQ_FIRST='$LQ_REF'\nLQ_VALUE=${LQ_FIRST}",
+			expected: map[string]string{"LQ_FIRST": "$LQ_REF", "LQ_VALUE": "$LQ_REF"},
+		},
+		{
+			name:     "literal_self_reference_terminates",
+			content:  "LQ_FIRST='${LQ_FIRST}'\nLQ_VALUE=${LQ_FIRST}",
+			expected: map[string]string{"LQ_FIRST": "${LQ_FIRST}", "LQ_VALUE": "${LQ_FIRST}"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("LQ_REF", "ref")
+			unsetEnvForTest(t, "LQ_UNSET")
+			for key := range tt.expected {
+				unsetEnvForTest(t, key)
+			}
+
+			envFile := filepath.Join(t.TempDir(), ".env")
+			require.NoError(t, os.WriteFile(envFile, []byte(tt.content), 0o600))
+
+			require.NoError(t, loadEnvFile(envFile))
+			for key, want := range tt.expected {
+				require.Equal(t, want, os.Getenv(key), "key %s", key)
+			}
+		})
+	}
 }
 
 // Benchmark tests

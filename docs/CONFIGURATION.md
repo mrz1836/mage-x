@@ -560,6 +560,37 @@ magex bench:cpu time=30s      # CPU profiling with custom duration
 magex bench time=2s count=5   # With custom count
 ```
 
+### Environment Files
+
+At startup, `magex` loads variables from env files in the current directory and up to
+three parent directories:
+
+- **Within a directory**, it loads the modular `.github/env/*.env` files in lexicographic
+  order (skipping `99-local.env` when `CI=true`). A directory without them falls back to the
+  legacy files, from lowest to highest priority: `.github/.env.base`, `.env.base`,
+  `.github/.env.custom`, `.env.custom`, `.env.local`, `.env`. A later file overrides an
+  earlier one.
+
+Values follow shell and dotenv quoting rules:
+
+| Form          | Example                                      | Result                                                         |
+|---------------|----------------------------------------------|----------------------------------------------------------------|
+| Unquoted      | `KEY=${HOME}/bin # comment`                  | Variables expand; whitespace followed by `#` starts a comment  |
+| Double-quoted | `KEY="${HOME}/my dir"`                       | Quotes are removed; variables expand                           |
+| Single-quoted | `KEY='migrate -database ${DATABASE_URL} up'` | Quotes are removed; the value is kept literally                |
+
+- `${NAME}` is replaced with the value of `NAME` from an earlier line of the same file or
+  from the process environment (which includes files loaded before it). An unset variable
+  becomes an empty string. Substituted text is never expanded again.
+- `$NAME` without braces expands only when it is the whole value, such as `KEY=$HOME`: the
+  value starts with `$`, contains no spaces and no `${...}`, and everything after the `$` is
+  the name. Write `${HOME}/bin`, not `$HOME/bin` (which looks up a variable named
+  `HOME/bin`). A `$` anywhere else is kept as written.
+- Use single quotes for a value that must stay unexpanded, such as a command line whose
+  `${...}` references are resolved later by whatever runs it.
+- A quoted value may be followed by whitespace and a `# comment`. Neither quote style
+  processes escape sequences, and an `export ` prefix is accepted.
+
 ## ⚙️ Advanced Configuration
 
 ### Multi-Environment Configuration
