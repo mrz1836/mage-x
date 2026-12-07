@@ -6,7 +6,7 @@ This example demonstrates how to override built-in MAGE-X commands with custom i
 
 **Key Understanding**: `magex` runs a repo target in place of a built-in command only when the target's mage name matches the command:
 
-- **Matching targets win**: a method on an `mg.Namespace` type, such as `func (Lint) Default()` on `type Lint mg.Namespace`, overrides `magex lint:default`, and a top-level `func Generate()` overrides `magex generate`. magex prints one warning line on stderr and runs the target through `mage`, which must be installed
+- **Matching targets win**: a method on an `mg.Namespace` type, such as `func (Lint) Default()` on `type Lint mg.Namespace`, overrides `magex lint:default` and its alias `magex lint`, and a top-level `func Generate()` overrides `magex generate`. magex prints one warning line on stderr and runs the target through `mage`, which must be installed
 - **Escape hatch**: set `MAGE_X_PREFER_BUILTINS=true` to run the built-in commands instead
 - **Other functions don't match**: `LintDefault()` is not named `lint`, and `type Build struct{}` or `type Test struct{ mage.Test }` are not mage namespaces, so in this example `magex lint`, `magex build`, and `magex test:unit` still run the built-in commands
 - **Custom commands** with new names, like `CustomLintStrict()`, are discovered and executed via delegation to `mage`

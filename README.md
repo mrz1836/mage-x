@@ -266,13 +266,13 @@ This means:
 
 #### Command Precedence
 
-When your magefile (`magefile.go` or `magefiles/`) defines a target whose name matches a built-in command, `magex` runs your target instead of the built-in. Names are matched the way `magex` normalizes commands, so `Deps.Update` overrides `magex deps:update` and a top-level `Generate` overrides `magex generate`. `magex` prints one warning line on stderr, so piped stdout is unaffected:
+When your magefile (`magefile.go` or `magefiles/`) defines a target whose name matches a built-in command, `magex` runs your target instead of the built-in. Names are matched the way `magex` normalizes commands, across all spellings of a command, so `Deps.Update` overrides `magex deps:update`, `Build.Default` overrides both `magex build:default` and its alias `magex build`, and a top-level `Generate` overrides `magex generate`. Only targets in files `mage` itself would build count. `magex` prints one warning line on stderr, so piped stdout is unaffected:
 
 ```text
 ⚠️  magex: repo target "deps:update" overrides the built-in command (set MAGE_X_PREFER_BUILTINS=true to run the built-in)
 ```
 
-- Set `MAGE_X_PREFER_BUILTINS=true` (also `1`, `yes`, `on`) to run the built-in commands first, as before
+- Set `MAGE_X_PREFER_BUILTINS=true` (also `1`, `yes`, `on`) to run the built-in commands first, as before. Env files override the shell, so set it in `.github/env/99-local.env` (just you) or `.github/env/90-project.env` (the whole repo); a one-off `MAGE_X_PREFER_BUILTINS=true magex <command>` works only when no env file sets it
 - Overriding targets run through `mage`, so the `mage` binary must be on `PATH` (`go install github.com/magefile/mage@latest`); without it, `magex` fails with an error rather than silently running the built-in
 - `magex -l`, `magex -n`, and `magex -h <command>` note which built-in commands your repo overrides
 

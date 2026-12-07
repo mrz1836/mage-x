@@ -536,7 +536,11 @@ export MAGE_X_PREFER_BUILTINS="true"   # run built-in commands even when the mag
 > such as `Deps.Update` for `magex deps:update`. By default the repo target runs, through
 > `mage`, and magex prints one warning line on stderr. Set this to `true` (also `1`, `yes`,
 > or `on`, in any case) to run the built-in command instead, with no warning, as magex did
-> before v1.32.0. Unset, empty, `false`, or unrecognized values keep repo targets first. See
+> before v1.32.0. Unset, empty, `false`, or unrecognized values keep repo targets first.
+> The env files magex loads at startup override the shell environment, so set it in one of
+> them, such as `.github/env/99-local.env` for your machine or `.github/env/90-project.env`
+> for the repository; prefixing a single call (`MAGE_X_PREFER_BUILTINS=true magex <command>`)
+> works only when no env file sets it. See
 > [Overriding a Built-in Command](MAGEX_BINARY.md#overriding-a-built-in-command).
 
 ### Security Variables

@@ -279,13 +279,22 @@ magex devsetup   # Your custom command
 
 #### Overriding a Built-in Command
 
-A repo target with the same name as a built-in command runs **instead of** the built-in. magex matches names after normalizing them the same way it normalizes the command you type (lowercase, with `.` and `-` read as `:`):
+A repo target with the same name as a built-in command runs **instead of** the built-in. magex matches names after normalizing them the same way it normalizes the command you type (lowercase, with `.` and `-` read as `:`), and a target that matches any name of a built-in command (its full name or one of its aliases) overrides every spelling of that command:
 
-| Repo target                              | Overrides                                         |
-|------------------------------------------|---------------------------------------------------|
-| `func (Deps) Update()` on `mg.Namespace` | `magex deps:update` (also `Deps.Update`)          |
-| `func Generate()` (top level)            | `magex generate`, a built-in alias                |
-| `func Aws()` (top level)                 | `magex aws`, which otherwise shows namespace help |
+| Repo target                                | Overrides                                                |
+|--------------------------------------------|----------------------------------------------------------|
+| `func (Deps) Update()` on `mg.Namespace`   | `magex deps:update` (also `Deps.Update`)                 |
+| `func (Build) Default()` on `mg.Namespace` | `magex build:default` and its alias `magex build`        |
+| `func Generate()` (top level)              | `magex generate`, an alias, and `magex generate:default` |
+| `func Aws()` (top level)                   | `magex aws`, which otherwise shows namespace help        |
+
+If your magefile defines targets for two spellings of one command, such as both `Build` and `Build.Default`, each spelling runs its own target.
+
+Only targets that `mage` itself would build count, because those are the ones magex can run:
+
+- **Project root** (next to a `magefile.go`): every file tagged `//go:build mage`, not just `magefile.go`. A `magefile.go` without the `mage` tag is not a magefile, as for `mage`.
+- **`magefiles/` directory**: every Go file whose build constraints match, with or without the `mage` tag. When a `magefile.go` sits next to `magefiles/`, magex moves it aside while mage runs; if other `mage`-tagged files remain in the root, mage builds the root instead, and so does discovery.
+- Files excluded by their build constraints, such as `//go:build ignore` or a `_windows.go` file on macOS (judged by `GOOS`/`GOARCH`), and test files don't count.
 
 ```go
 //go:build mage
@@ -310,12 +319,12 @@ $ magex deps:update
 ```
 
 - **One warning, on stderr.** magex prints the warning line above on stderr each time a repo target overrides a built-in, so `magex <command> | jq` and other pipes see only the target's own output.
-- **Escape hatch.** `MAGE_X_PREFER_BUILTINS=true` (also `1`, `yes`, `on`) restores the earlier precedence: the built-in runs and no warning is printed. Set it per call (`MAGE_X_PREFER_BUILTINS=true magex deps:update`) or for the whole repository in an env file magex loads at startup, such as `.github/env/90-project.env` (or `.env` in a repository without `.github/env/`). Unset, empty, `false`, or unrecognized values keep repo targets first.
-- **Needs mage.** An overriding target runs through the `mage` binary, which compiles your magefile with the Go toolchain. If `mage` or `go` is not on `PATH`, magex stops with an error that names the missing tool, how to install it (`go install github.com/magefile/mage@latest`), and the `MAGE_X_PREFER_BUILTINS=true` alternative; it never falls back to the built-in silently.
+- **Escape hatch.** `MAGE_X_PREFER_BUILTINS=true` (also `1`, `yes`, `on`) restores the earlier precedence: the built-in runs and no warning is printed. Unset, empty, `false`, or unrecognized values keep repo targets first. The env files magex loads at startup override the shell environment, so set it in one of them: `.github/env/99-local.env` for just your machine, `.github/env/90-project.env` for the whole repository (or `.env` in a repository without `.github/env/`). Prefixing a single call (`MAGE_X_PREFER_BUILTINS=true magex deps:update`) works only when no env file sets the variable.
+- **Needs mage.** An overriding target runs through the `mage` binary, which compiles your magefile with the Go toolchain: `go` on `PATH`, or the go command `MAGEFILE_GOCMD` names, as mage uses it. If either is missing, magex stops with an error that names the missing tool, how to install it (`go install github.com/magefile/mage@latest`), and how to run the built-in instead; it never falls back to the built-in silently.
 - **Arguments and timeout.** Parameters after the command reach the target through `MAGE_ARGS` and `MAGE_ARGS_JSON` (read them with `utils.MageArgs()`), and `-t` limits how long it may run, as for any custom command.
-- **Exact names only.** A target overrides the command with its own name, nothing else: `Build.Default` overrides `magex build:default` but not the `magex build` alias, and mage `Aliases` in your magefile are not read. `magex help` is always magex's own help.
-- **Listings.** `magex -l`, `magex --list`, and `magex -n` end with the built-in commands your repository overrides, and `magex -h <command>` repeats the warning for an overridden command.
-- **Cost.** magex finds repo targets by parsing the magefile once at startup (no compilation), as it already did to list custom commands; deciding whether to override is a lookup in that result. Without a magefile, the check is one environment lookup and a file-existence check: nothing is parsed or compiled.
+- **What is not matched.** mage `Aliases` maps in your magefile are not read, and a function such as `BuildDefault` does not override `build:default`; it keeps its own name. `magex help` is always magex's own help.
+- **Listings and help.** `magex -l`, `magex --list`, and `magex -n` end with the built-in commands your repository overrides. `magex -h <command>` for an overridden command starts with the warning and the repo target that runs, and says that the built-in help below describes a command that does not run.
+- **Cost.** magex finds repo targets once at startup, as it already did to list custom commands: it reads the build constraints of the Go files where mage looks and parses the files mage would build, without compiling them. Deciding whether to override is a lookup in that result. Without a magefile, the check is one environment lookup and a file-existence check: nothing is parsed or compiled.
 
 > **Behavior change (v1.32.0):** earlier versions always ran the built-in command and delegated to the magefile only when magex had no built-in of that name, so a repo target named like a built-in was silently ignored. Repositories that keep a magefile mirroring the built-ins for plain `mage` users can set `MAGE_X_PREFER_BUILTINS=true` to keep the earlier behavior.
 
