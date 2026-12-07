@@ -641,7 +641,10 @@ export MAGE_X_GENERATE_TIMEOUT="10m"              # limit for each go generate r
 > nested modules are covered too (`./...` stops at a nested `go.mod`). Like the Go
 > tooling, it skips modules and `//go:generate` lines under `vendor`, `testdata`, and
 > directories whose names start with `_` or `.` (such as `_examples` or `.github`), so
-> test fixtures are not regenerated. It passes the build tags from `build.tags` or
+> test fixtures are not regenerated. It runs only in modules that contain a directive,
+> which it recognizes the way `go generate` does: a line that starts with
+> `//go:generate` followed by a space or tab, so a mention in a comment or string does
+> not count. It passes the build tags from `build.tags` or
 > `MAGE_X_BUILD_TAGS`, skips modules listed in `test.exclude_modules` or
 > `MAGE_X_TEST_EXCLUDE_MODULES` as `test` and `lint` do (so an excluded module is
 > neither generated nor checked by `generate:check`), and adds `-v`, which lists every

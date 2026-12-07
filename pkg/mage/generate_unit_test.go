@@ -100,15 +100,17 @@ const generateDirective = "package main\n\n//go:generate echo hello\n\nfunc main
 func TestGenerateDefaultUnit(t *testing.T) {
 	t.Run("runs go generate on every package of every module", func(t *testing.T) {
 		dir, runner := setupGenerateProject(t, map[string]string{
-			"go.mod":              "module example.com/root\n\ngo 1.22\n",
-			"main.go":             generateDirective,
-			"tools/go.mod":        "module example.com/root/tools\n\ngo 1.22\n",
-			"tools/tools.go":      "package tools\n",
-			"magefiles/go.mod":    "module example.com/root/magefiles\n\ngo 1.22\n",
-			"magefiles/mage.go":   "package main\n",
-			"vendor/x/go.mod":     "module example.com/x\n\ngo 1.22\n",
-			"vendor/x/vendor.go":  "package x\n",
-			"internal/pkg/pkg.go": "package pkg\n",
+			"go.mod":               "module example.com/root\n\ngo 1.22\n",
+			"main.go":              "package main\n",
+			"internal/pkg/pkg.go":  "package pkg\n\n//go:generate echo pkg\n",
+			"tools/go.mod":         "module example.com/root/tools\n\ngo 1.22\n",
+			"tools/tools.go":       "package tools\n\n//go:generate echo tools\n",
+			"magefiles/go.mod":     "module example.com/root/magefiles\n\ngo 1.22\n",
+			"magefiles/mage.go":    generateDirective,
+			"vendor/x/go.mod":      "module example.com/x\n\ngo 1.22\n",
+			"vendor/x/vendor.go":   generateDirective,
+			"nodirective/go.mod":   "module example.com/root/nodirective\n\ngo 1.22\n",
+			"nodirective/plain.go": "package nodirective\n",
 		})
 		t.Setenv("MAGE_X_TEST_EXCLUDE_MODULES", "magefiles")
 		TestResetConfig()
@@ -116,9 +118,24 @@ func TestGenerateDefaultUnit(t *testing.T) {
 		require.NoError(t, Generate{}.Default())
 
 		want := []string{"generate", "./..."}
-		require.Len(t, runner.calls, 2, "root and tools modules, not the excluded or vendored ones")
+		require.Len(t, runner.calls, 2,
+			"root (directive in a subpackage) and tools, not the excluded, vendored, or directive-free ones")
 		assert.Equal(t, generateDirCall{dir: dir, name: "go", args: want}, runner.calls[0])
 		assert.Equal(t, generateDirCall{dir: filepath.Join(dir, "tools"), name: "go", args: want}, runner.calls[1])
+	})
+
+	t.Run("does not scan excluded modules for directives", func(t *testing.T) {
+		_, runner := setupGenerateProject(t, map[string]string{
+			"go.mod":            "module example.com/root\n\ngo 1.22\n",
+			"main.go":           "package main\n",
+			"magefiles/go.mod":  "module example.com/root/magefiles\n\ngo 1.22\n",
+			"magefiles/mage.go": generateDirective,
+		})
+		t.Setenv("MAGE_X_TEST_EXCLUDE_MODULES", "magefiles")
+		TestResetConfig()
+
+		require.NoError(t, Generate{}.Default())
+		assert.Empty(t, runner.calls, "the only directive is in an excluded module")
 	})
 
 	t.Run("skips modules in directories Go tooling ignores", func(t *testing.T) {
@@ -142,9 +159,8 @@ func TestGenerateDefaultUnit(t *testing.T) {
 
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "services", "api", "gen.go"), []byte(generateDirective), 0o600))
 		require.NoError(t, Generate{}.Default())
-		require.Len(t, runner.calls, 2, "the root and services/api modules")
-		assert.Equal(t, dir, runner.calls[0].dir)
-		assert.Equal(t, filepath.Join(dir, "services", "api"), runner.calls[1].dir)
+		require.Len(t, runner.calls, 1, "only services/api has a directive")
+		assert.Equal(t, filepath.Join(dir, "services", "api"), runner.calls[0].dir)
 	})
 
 	t.Run("passes the configured build tags", func(t *testing.T) {
@@ -197,6 +213,7 @@ func TestGenerateDefaultUnit(t *testing.T) {
 			"go.mod":       "module example.com/root\n\ngo 1.22\n",
 			"main.go":      generateDirective,
 			"tools/go.mod": "module example.com/root/tools\n\ngo 1.22\n",
+			"tools/gen.go": generateDirective,
 		})
 		runner.err = assert.AnError
 
@@ -376,87 +393,98 @@ func TestGenerateCleanUnit(t *testing.T) {
 	})
 }
 
-// TestCheckForGenerateDirectivesUnit tests checkForGenerateDirectives function
-func TestCheckForGenerateDirectivesUnit(t *testing.T) {
-	t.Run("finds generate directives", func(t *testing.T) {
-		tempDir := t.TempDir()
-		originalWd, err := os.Getwd()
-		require.NoError(t, err)
-		require.NoError(t, os.Chdir(tempDir))
-		defer func() {
-			require.NoError(t, os.Chdir(originalWd))
-		}()
+// writeTree writes files (slash path to content) under dir.
+func writeTree(t *testing.T, dir string, files map[string]string) {
+	t.Helper()
+	for name, content := range files {
+		full := filepath.Join(dir, filepath.FromSlash(name))
+		require.NoError(t, os.MkdirAll(filepath.Dir(full), 0o750))
+		require.NoError(t, os.WriteFile(full, []byte(content), 0o600))
+	}
+}
 
-		// Create file with generate directive
-		content := `package main
+// TestGenerateDirectiveFilesUnit tests generateDirectiveFiles.
+func TestGenerateDirectiveFilesUnit(t *testing.T) {
+	t.Run("finds directives in the module's packages", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTree(t, dir, map[string]string{
+			"go.mod":          "module example.com/root\n\ngo 1.22\n",
+			"main.go":         generateDirective,
+			"pkg/real/gen.go": "package real\n\n//go:generate\tstringer -type=Kind\n",
+			"pkg/none/x.go":   "package none\n",
+			"README.md":       "//go:generate echo not go\n",
+		})
 
-//go:generate echo hello
+		files := generateDirectiveFiles(ModuleInfo{Path: dir, Relative: "."})
 
-func main() {}
-`
-		require.NoError(t, os.WriteFile("main.go", []byte(content), 0o600))
-
-		hasGenerate, files := checkForGenerateDirectives()
-
-		assert.True(t, hasGenerate)
-		assert.Len(t, files, 1)
-		assert.Contains(t, files[0], "main.go")
+		assert.Equal(t, []string{"main.go", filepath.Join("pkg", "real", "gen.go")}, files)
 	})
 
-	t.Run("returns false when no directives", func(t *testing.T) {
-		tempDir := t.TempDir()
-		originalWd, err := os.Getwd()
-		require.NoError(t, err)
-		require.NoError(t, os.Chdir(tempDir))
-		defer func() {
-			require.NoError(t, os.Chdir(originalWd))
-		}()
+	t.Run("reports paths with the module's relative path", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTree(t, dir, map[string]string{"api/go.mod": "module example.com/api\n", "api/gen.go": generateDirective})
 
-		// Create file without generate directive
-		require.NoError(t, os.WriteFile("main.go", []byte("package main\n\nfunc main() {}\n"), 0o600))
+		files := generateDirectiveFiles(ModuleInfo{Path: filepath.Join(dir, "api"), Relative: "api"})
 
-		hasGenerate, files := checkForGenerateDirectives()
-
-		assert.False(t, hasGenerate)
-		assert.Empty(t, files)
+		assert.Equal(t, []string{filepath.Join("api", "gen.go")}, files)
 	})
 
-	t.Run("skips vendor directory", func(t *testing.T) {
-		tempDir := t.TempDir()
-		originalWd, err := os.Getwd()
-		require.NoError(t, err)
-		require.NoError(t, os.Chdir(tempDir))
-		defer func() {
-			require.NoError(t, os.Chdir(originalWd))
-		}()
+	t.Run("skips nested modules and directories go generate ignores", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTree(t, dir, map[string]string{
+			"go.mod":                "module example.com/root\n\ngo 1.22\n",
+			"vendor/pkg/gen.go":     generateDirective,
+			"testdata/gen.go":       generateDirective,
+			"pkg/testdata/x/gen.go": generateDirective,
+			"_examples/gen.go":      generateDirective,
+			".hidden/gen.go":        generateDirective,
+			"pkg/_old/gen.go":       generateDirective,
+			"nested/go.mod":         "module example.com/nested\n",
+			"nested/gen.go":         generateDirective,
+			"pkg/real/gen.go":       generateDirective,
+		})
 
-		// Create vendor directory with generate directive
-		vendorDir := filepath.Join(tempDir, "vendor", "pkg")
-		require.NoError(t, os.MkdirAll(vendorDir, 0o750))
-		require.NoError(t, os.WriteFile(filepath.Join(vendorDir, "gen.go"), []byte("package pkg\n\n//go:generate echo test\n"), 0o600))
+		files := generateDirectiveFiles(ModuleInfo{Path: dir, Relative: "."})
 
-		hasGenerate, files := checkForGenerateDirectives()
-
-		assert.False(t, hasGenerate)
-		assert.Empty(t, files)
-	})
-
-	t.Run("skips directories go generate ignores", func(t *testing.T) {
-		tempDir := t.TempDir()
-		t.Chdir(tempDir)
-		for _, dir := range []string{"testdata", "pkg/testdata/x", "_examples", ".hidden", "pkg/_old"} {
-			full := filepath.Join(tempDir, filepath.FromSlash(dir))
-			require.NoError(t, os.MkdirAll(full, 0o750))
-			require.NoError(t, os.WriteFile(filepath.Join(full, "gen.go"), []byte(generateDirective), 0o600))
-		}
-		require.NoError(t, os.MkdirAll(filepath.Join(tempDir, "pkg", "real"), 0o750))
-		require.NoError(t, os.WriteFile(filepath.Join(tempDir, "pkg", "real", "gen.go"), []byte(generateDirective), 0o600))
-
-		hasGenerate, files := checkForGenerateDirectives()
-
-		assert.True(t, hasGenerate)
 		assert.Equal(t, []string{filepath.Join("pkg", "real", "gen.go")}, files)
 	})
+
+	t.Run("finds nothing without directives", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTree(t, dir, map[string]string{"main.go": "package main\n\n// Run //go:generate echo hi to refresh.\n"})
+
+		assert.Empty(t, generateDirectiveFiles(ModuleInfo{Path: dir, Relative: "."}))
+	})
+}
+
+// TestHasGenerateDirective tests that directives are recognized the way go
+// generate recognizes them.
+func TestHasGenerateDirective(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		want    bool
+	}{
+		{name: "directive with a space", content: "package a\n//go:generate stringer -type=Kind\n", want: true},
+		{name: "directive with a tab", content: "package a\n//go:generate\tstringer\n", want: true},
+		{name: "directive on the last line without a newline", content: "package a\n//go:generate echo", want: true},
+		{name: "directive with CRLF line endings", content: "package a\r\n//go:generate echo\r\n", want: true},
+		{name: "line in a raw string at column 1, as go generate also sees it", content: "var s = `\n//go:generate echo\n`\n", want: true},
+		{name: "indented directive", content: "package a\n  //go:generate echo\n", want: false},
+		{name: "tab-indented directive", content: "package a\n\t//go:generate echo\n", want: false},
+		{name: "space after the slashes", content: "package a\n// go:generate echo\n", want: false},
+		{name: "mention inside a comment", content: "package a\n// Run //go:generate echo to refresh.\n", want: false},
+		{name: "mention inside a string", content: "package a\nvar s = \"//go:generate echo\"\n", want: false},
+		{name: "mention inside a block comment", content: "package a\n/* //go:generate echo */\n", want: false},
+		{name: "directive without a command", content: "package a\n//go:generate\n", want: false},
+		{name: "longer directive name", content: "package a\n//go:generatex echo\n", want: false},
+		{name: "empty file", content: "", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, hasGenerateDirective([]byte(tt.content)))
+		})
+	}
 }
 
 // TestIsIgnoredGoDir tests isIgnoredGoDir.

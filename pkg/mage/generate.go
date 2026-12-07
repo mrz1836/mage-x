@@ -2,6 +2,7 @@
 package mage
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -35,10 +36,11 @@ type Generate mg.Namespace
 // excluded from processing (test.exclude_modules or MAGE_X_TEST_EXCLUDE_MODULES),
 // like test and lint do, and the ones under testdata or a directory starting
 // with "_" or ".", which Go tooling ignores
-// - Returns early when no file outside those directories contains a
-// //go:generate directive
-// - Runs `go generate [-v] [-tags <build tags>] ./...` in each remaining
-// module, with the build tags from build.tags or MAGE_X_BUILD_TAGS and the
+// - Scans each remaining module for //go:generate directives the way
+// `go generate ./...` run there would find them, and returns early when
+// none has any
+// - Runs `go generate [-v] [-tags <build tags>] ./...` in each module that
+// has a directive, with the build tags from build.tags or MAGE_X_BUILD_TAGS and the
 // verbose setting (build.verbose, MAGE_X_VERBOSE, or magex -v) that lint,
 // vet, and build:generate use. Each run is limited by
 // MAGE_X_GENERATE_TIMEOUT (default 10m; 0 means no limit)
@@ -76,19 +78,28 @@ func (Generate) Default() error {
 		return nil
 	}
 
-	hasGenerate, files := checkForGenerateDirectives()
-	if !hasGenerate {
+	// Only modules with a directive need go generate; scanning per module
+	// also keeps excluded and ignored modules out of the scan.
+	var targets []ModuleInfo
+	var files []string
+	for _, module := range modules {
+		if found := generateDirectiveFiles(module); len(found) > 0 {
+			targets = append(targets, module)
+			files = append(files, found...)
+		}
+	}
+	if len(files) == 0 {
 		utils.Info("No //go:generate directives found")
 		return nil
 	}
 
-	utils.Info("Found generate directives in %d files", len(files))
+	utils.Info("Found generate directives in %s", countFiles(len(files)))
 	for _, file := range files {
 		utils.Info("  - %s", file)
 	}
 
 	args := goGenerateArgs(ctx.Config)
-	err = forEachModule(modules, ModuleIteratorOptions{
+	err = forEachModule(targets, ModuleIteratorOptions{
 		Operation: "Code generation",
 		Verb:      "completed",
 	}, func(module ModuleInfo) error {
@@ -336,47 +347,82 @@ type Interface struct {
 	File    string
 }
 
-// checkForGenerateDirectives checks for //go:generate directives, skipping the
-// directories Go tooling ignores (vendor, testdata, and names starting with
-// "_" or "."), because go generate ./... never runs directives there.
-func checkForGenerateDirectives() (hasGenerate bool, files []string) {
-	hasGenerate = false
-
-	err := filepath.WalkDir(".", func(path string, entry fs.DirEntry, err error) error {
+// generateDirectiveFiles returns the Go files of module that hold a
+// //go:generate directive, as `go generate ./...` run in the module would
+// find them: it skips nested modules (each is scanned on its own when it is
+// generated) and the directories Go tooling ignores (vendor, testdata, and
+// names starting with "_" or "."). Paths are the module's relative path
+// joined with the file's path inside the module.
+func generateDirectiveFiles(module ModuleInfo) []string {
+	var files []string
+	fileOps := fileops.New()
+	err := filepath.WalkDir(module.Path, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			// Log error but continue walking to find other generate directives
 			utils.Debug("generate check: skipping path %s due to error: %v", path, err)
 			return nil
 		}
 		if entry.IsDir() {
-			if path != "." && isIgnoredGoDir(entry.Name()) {
+			if path == module.Path {
+				return nil
+			}
+			if isIgnoredGoDir(entry.Name()) || fileOps.File.Exists(filepath.Join(path, "go.mod")) {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-
-		if strings.HasSuffix(path, ".go") {
-			fileOps := fileops.New()
-			content, err := fileOps.File.ReadFile(path)
-			if err != nil {
-				// Log error but continue to check other files
-				utils.Debug("generate check: failed to read file %s: %v", path, err)
-				return nil
-			}
-
-			if strings.Contains(string(content), "//go:generate") {
-				hasGenerate = true
-				files = append(files, path)
-			}
+		if !strings.HasSuffix(path, ".go") {
+			return nil
 		}
 
+		content, err := fileOps.File.ReadFile(path)
+		if err != nil {
+			// Log error but continue to check other files
+			utils.Debug("generate check: failed to read file %s: %v", path, err)
+			return nil
+		}
+		if hasGenerateDirective(content) {
+			rel, relErr := filepath.Rel(module.Path, path)
+			if relErr != nil {
+				rel = path
+			}
+			files = append(files, filepath.Join(module.Relative, rel))
+		}
 		return nil
 	})
 	if err != nil {
-		utils.Warn("Error walking directory for generate directives: %v", err)
+		utils.Warn("Error walking %s for generate directives: %v", module.Path, err)
 	}
+	return files
+}
 
-	return hasGenerate, files
+// goGenerateDirectivePrefixes are the line prefixes go generate recognizes
+// as a directive: "//go:generate" at the start of a line, followed by a space
+// or a tab (see `go help generate`).
+func goGenerateDirectivePrefixes() [][]byte {
+	return [][]byte{[]byte("//go:generate "), []byte("//go:generate\t")}
+}
+
+// hasGenerateDirective reports whether content has a line that go generate
+// treats as a directive. Like go generate, it does not parse Go, so a
+// matching line inside a multi-line string counts too; text such as
+// "//go:generate" inside a comment or after code on a line does not.
+func hasGenerateDirective(content []byte) bool {
+	prefixes := goGenerateDirectivePrefixes()
+	for len(content) > 0 {
+		line := content
+		if end := bytes.IndexByte(content, '\n'); end >= 0 {
+			line, content = content[:end], content[end+1:]
+		} else {
+			content = nil
+		}
+		for _, prefix := range prefixes {
+			if bytes.HasPrefix(line, prefix) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // findInterfaces finds interfaces in the codebase

@@ -295,15 +295,14 @@ func (ts *GenerateTestSuite) TestGenerateConfig() {
 
 // TestGenerateHelperFunctions tests the helper functions
 func (ts *GenerateTestSuite) TestGenerateHelperFunctions() {
-	ts.Run("checkForGenerateDirectives function", func() {
+	ts.Run("generateDirectiveFiles function", func() {
 		// Create files with and without generate directives
 		ts.env.CreateFile("normal.go", "package main\n\nfunc main() {}\n")
 		ts.env.CreateFile("with_generate.go", "package main\n\n//go:generate echo test\n\nfunc main() {}\n")
 
-		hasGenerate, files := checkForGenerateDirectives()
+		files := generateDirectiveFiles(ModuleInfo{Path: ts.env.TempDir, Relative: "."})
 
-		ts.Require().True(hasGenerate)
-		ts.Require().GreaterOrEqual(len(files), 1)
+		ts.Require().Equal([]string{"with_generate.go"}, files)
 	})
 
 	ts.Run("findInterfaces function", func() {
