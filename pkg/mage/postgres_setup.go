@@ -270,7 +270,7 @@ func (p *postgresOps) resolveContainer(ctx context.Context, cfg PostgresConfig) 
 		return "", nil
 	}
 	fingerprint, fpErr := cfg.fingerprint()
-	if fpErr == nil && state.usable(fingerprint) {
+	if fpErr == nil && state.usable(fingerprint, cfg.Password) {
 		return state.ref(name), nil
 	}
 	p.warn(fmt.Sprintf("Container %s was started with other settings (run magex postgres:up to recreate it); not using it, trying the PostgreSQL client on PATH", name))

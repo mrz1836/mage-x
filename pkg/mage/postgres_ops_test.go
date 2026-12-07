@@ -88,6 +88,7 @@ type pgFakeDocker struct {
 	paused       bool
 	status       string
 	labels       map[string]string
+	containerEnv []string
 	imageMissing bool
 	volumes      string
 	fail         map[string]pgResponse
@@ -144,6 +145,8 @@ func (d *pgFakeDocker) simulate(call pgCall) pgResponse {
 	case "create":
 		d.exists, d.id, d.running, d.paused, d.status = true, pgTestContainerID, false, false, "created"
 		d.labels = pgRunLabels(call.args)
+		// The name-only --env flags copy these from the docker CLI environment.
+		d.containerEnv = append([]string{"PATH=/usr/local/bin:/usr/bin"}, call.env...)
 		return pgResponse{stdout: pgTestContainerID + "\n"}
 	case "start":
 		d.running, d.status = true, "running"
@@ -160,7 +163,7 @@ func (d *pgFakeDocker) inspectResponse() pgResponse {
 	out, err := json.Marshal([]map[string]any{{
 		"Id":     d.id,
 		"State":  map[string]any{"Status": d.status, "Running": d.running, "Paused": d.paused},
-		"Config": map[string]any{"Labels": d.labels},
+		"Config": map[string]any{"Labels": d.labels, "Env": d.containerEnv},
 	}})
 	require.NoError(d.t, err)
 	return pgResponse{stdout: string(out) + "\n"}
@@ -169,6 +172,7 @@ func (d *pgFakeDocker) inspectResponse() pgResponse {
 // setContainer makes the fake hold an existing container.
 func (d *pgFakeDocker) setContainer(running bool, status string, labels map[string]string) {
 	d.exists, d.id, d.running, d.status, d.labels = true, pgTestContainerID, running, status, labels
+	d.containerEnv = []string{"PATH=/usr/local/bin:/usr/bin", "POSTGRES_USER=test", "POSTGRES_PASSWORD=" + DefaultPostgresPassword}
 }
 
 // write copies s to w when both are set.
@@ -564,6 +568,56 @@ func TestPostgresUpRecreatesOutdatedContainer(t *testing.T) {
 			assert.Equal(t, fingerprint, e.docker.labels[postgresConfigLabel])
 		})
 	}
+}
+
+func TestPostgresUpRecreatesContainerWhosePasswordChanged(t *testing.T) {
+	tests := []struct {
+		name string
+		env  []string
+	}{
+		{name: "other password", env: []string{"POSTGRES_USER=test", "POSTGRES_PASSWORD=0ld-p4ss"}},
+		{name: "no password", env: []string{"POSTGRES_USER=test"}},
+		{name: "password with a different case", env: []string{"POSTGRES_PASSWORD=TEST"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newPgTestEnv(t)
+			cfg := pgTestConfig(t)
+			// Everything else matches, including the finished-setup record.
+			e.docker.setContainer(true, "running", pgOwnedLabels(pgFingerprint(t, cfg)))
+			e.docker.containerEnv = tt.env
+			e.markSetupFinished(t, cfg)
+
+			result, err := e.ops.up(t.Context(), cfg, true)
+
+			require.NoError(t, err)
+			assert.True(t, result.created)
+			assert.Equal(t, []string{"inspect", "rm", "image", "create", "start", CmdPgIsReady, "inspect"}, e.docker.kinds())
+			assert.Contains(t, e.stderr.String(), "because its settings changed")
+			assert.NotContains(t, e.stderr.String(), "0ld-p4ss", "the password never appears in output")
+			assert.Contains(t, e.docker.containerEnv, "POSTGRES_PASSWORD=test", "the new container has the configured password")
+		})
+	}
+}
+
+func TestPostgresUpReusesContainerWithTheSamePassword(t *testing.T) {
+	e := newPgTestEnv(t)
+	cfg := pgTestConfig(t)
+	cfg.Password = "s3cret-but-fixed"
+	e.docker.setContainer(true, "running", pgOwnedLabels(pgFingerprint(t, cfg)))
+	e.docker.containerEnv = []string{"PATH=/usr/bin", "POSTGRES_PASSWORD=s3cret-but-fixed"}
+	e.markSetupFinished(t, cfg)
+
+	result, err := e.ops.up(t.Context(), cfg, true)
+
+	require.NoError(t, err)
+	assert.False(t, result.created)
+	assert.Equal(t, []string{"inspect", CmdPgIsReady, "inspect"}, e.docker.kinds())
+	for _, call := range e.docker.calls {
+		assert.NotContains(t, strings.Join(call.args, " "), "s3cret-but-fixed", "the password never appears in argv")
+	}
+	assert.NotContains(t, e.stderr.String(), "s3cret-but-fixed")
 }
 
 func TestPostgresUpRefusesForeignContainer(t *testing.T) {
@@ -1046,6 +1100,40 @@ func TestPostgresSetupSkipsUpContainerWithOtherSettings(t *testing.T) {
 	assert.Equal(t, []string{"inspect", CmdPgIsReady, CmdPsql}, e.docker.kinds())
 	assert.Equal(t, "/usr/lib/pg/psql", e.docker.callsOf(CmdPsql)[0].name)
 	assert.Contains(t, e.stderr.String(), "was started with other settings")
+}
+
+func TestPostgresSetupSkipsUpContainerWithOtherPassword(t *testing.T) {
+	e := newPgTestEnv(t)
+	e.paths[CmdPgIsReady] = "/usr/lib/pg/pg_isready"
+	cfg := pgTestConfig(t)
+	e.docker.setContainer(true, "running", pgOwnedLabels(pgFingerprint(t, cfg)))
+	e.docker.containerEnv = []string{"POSTGRES_PASSWORD=0ld-p4ss"}
+
+	require.NoError(t, e.ops.setupStandalone(t.Context(), cfg))
+
+	assert.Equal(t, []string{"inspect", CmdPgIsReady}, e.docker.kinds())
+	assert.Equal(t, "/usr/lib/pg/pg_isready", e.docker.callsOf(CmdPgIsReady)[0].name, "falls back to the host tools")
+	assert.Contains(t, e.stderr.String(), "was started with other settings")
+	assert.NotContains(t, e.stderr.String(), "0ld-p4ss")
+}
+
+func TestContainerEnvValue(t *testing.T) {
+	vars := []string{"PATH=/bin", "POSTGRES_PASSWORD=a=b", "EMPTY=", "NOEQUALS"}
+
+	value, ok := containerEnvValue(vars, "POSTGRES_PASSWORD")
+	assert.True(t, ok)
+	assert.Equal(t, "a=b", value, "only the first = separates the name")
+	value, ok = containerEnvValue(vars, "EMPTY")
+	assert.True(t, ok)
+	assert.Empty(t, value)
+	_, ok = containerEnvValue(vars, "NOEQUALS")
+	assert.False(t, ok)
+	_, ok = containerEnvValue(vars, "MISSING")
+	assert.False(t, ok)
+
+	state := postgresContainerState{password: "", hasPassword: true}
+	assert.True(t, state.passwordMatches(""), "an empty password set in the container matches an empty one")
+	assert.False(t, postgresContainerState{}.passwordMatches(""), "no POSTGRES_PASSWORD never matches")
 }
 
 func TestPostgresSetupIgnoresPausedOrStoppedUpContainer(t *testing.T) {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -171,6 +172,11 @@ type postgresContainerState struct {
 	paused  bool
 	status  string
 	labels  map[string]string
+
+	// password is the container's POSTGRES_PASSWORD, which the fingerprint
+	// leaves out; hasPassword is false when the container does not set it.
+	password    string
+	hasPassword bool
 }
 
 // ownedByMagex reports whether postgres:up created the container.
@@ -179,9 +185,26 @@ func (s postgresContainerState) ownedByMagex() bool {
 }
 
 // usable reports whether the container is a running, unpaused magex
-// container created with fingerprint.
-func (s postgresContainerState) usable(fingerprint string) bool {
-	return s.exists && s.running && !s.paused && s.ownedByMagex() && s.labels[postgresConfigLabel] == fingerprint
+// container created with fingerprint and password.
+func (s postgresContainerState) usable(fingerprint, password string) bool {
+	return s.exists && s.running && !s.paused && s.ownedByMagex() &&
+		s.labels[postgresConfigLabel] == fingerprint && s.passwordMatches(password)
+}
+
+// passwordMatches compares password with the container's POSTGRES_PASSWORD
+// in constant time.
+func (s postgresContainerState) passwordMatches(password string) bool {
+	return s.hasPassword && subtle.ConstantTimeCompare([]byte(s.password), []byte(password)) == 1
+}
+
+// containerEnvValue returns the value of name in a container's Config.Env.
+func containerEnvValue(vars []string, name string) (string, bool) {
+	for _, entry := range vars {
+		if key, value, ok := strings.Cut(entry, "="); ok && key == name {
+			return value, true
+		}
+	}
+	return "", false
 }
 
 // ref returns the container id, or name when the id is unknown.
@@ -320,7 +343,8 @@ func (p *postgresOps) reuseOrRemove(ctx context.Context, cfg PostgresConfig, nam
 		return postgresUpResult{}, false,
 			fmt.Errorf("%w: %s; remove it with `docker rm -f %s` if it is not needed", errPostgresForeignContainer, name, name)
 	}
-	if state.usable(fingerprint) && p.setupFinished(name, state.id) {
+	usable := state.usable(fingerprint, cfg.Password)
+	if usable && p.setupFinished(name, state.id) {
 		// The run that created the container recorded that its setup, including
 		// the init SQL, finished.
 		p.logf("Reusing running container %s on %s", name, cfg.Address())
@@ -331,8 +355,10 @@ func (p *postgresOps) reuseOrRemove(ctx context.Context, cfg PostgresConfig, nam
 		return postgresUpResult{id: id}, true, p.verifyContainer(ctx, name, id)
 	}
 
+	// A changed password falls under "its settings changed"; the message never
+	// says which setting, so it cannot hint at the password.
 	reason := staleContainerReason(state)
-	if state.usable(fingerprint) {
+	if usable {
 		reason = "its setup never finished (a magex run was probably killed)"
 	}
 	p.logf("Recreating container %s because %s", name, reason)
@@ -630,6 +656,7 @@ func (p *postgresOps) inspectContainer(ctx context.Context, name string) (postgr
 		} `json:"State"`
 		Config struct {
 			Labels map[string]string `json:"Labels"`
+			Env    []string          `json:"Env"`
 		} `json:"Config"`
 	}
 	if err = json.Unmarshal([]byte(stdout), &parsed); err != nil {
@@ -638,13 +665,16 @@ func (p *postgresOps) inspectContainer(ctx context.Context, name string) (postgr
 	if len(parsed) != 1 {
 		return postgresContainerState{}, fmt.Errorf("%w for %s: %d entries", errPostgresInspect, name, len(parsed))
 	}
+	password, hasPassword := containerEnvValue(parsed[0].Config.Env, envPostgresImagePassword)
 	return postgresContainerState{
-		exists:  true,
-		id:      parsed[0].ID,
-		running: parsed[0].State.Running,
-		paused:  parsed[0].State.Paused,
-		status:  parsed[0].State.Status,
-		labels:  parsed[0].Config.Labels,
+		exists:      true,
+		id:          parsed[0].ID,
+		running:     parsed[0].State.Running,
+		paused:      parsed[0].State.Paused,
+		status:      parsed[0].State.Status,
+		labels:      parsed[0].Config.Labels,
+		password:    password,
+		hasPassword: hasPassword,
 	}, nil
 }
 

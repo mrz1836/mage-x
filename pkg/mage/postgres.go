@@ -492,13 +492,15 @@ func (c PostgresConfig) ContainerName() string {
 	return postgresContainerPrefix + hex.EncodeToString(sum[:])[:postgresContainerHashLength]
 }
 
-// fingerprint hashes every setting that shapes the postgres:up container and
+// fingerprint hashes the settings that shape the postgres:up container and
 // its initial contents, including the init SQL files' contents, so a change
-// to any of them makes postgres:up recreate the container.
+// to any of them makes postgres:up recreate the container. The password is
+// left out: nothing hashes it, and postgres:up compares it with the
+// container's POSTGRES_PASSWORD instead (see postgresContainerState.usable).
 func (c PostgresConfig) fingerprint() (string, error) {
 	var b strings.Builder
 	for _, part := range []string{
-		c.Image, c.Database, c.User, c.Password, strconv.Itoa(c.Port), c.InitDBArgs, strings.Join(c.Extensions, ","),
+		c.Image, c.Database, c.User, strconv.Itoa(c.Port), c.InitDBArgs, strings.Join(c.Extensions, ","),
 	} {
 		b.WriteString(part)
 		b.WriteByte(0)

@@ -378,6 +378,14 @@ func TestPostgresFingerprintTracksSettingsAndInitSQL(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotEqual(t, base, changedFP)
 
+	// The password is never hashed; postgres:up compares it with the
+	// container's POSTGRES_PASSWORD instead.
+	otherPassword := cfg
+	otherPassword.Password = "another-password"
+	passwordFP, err := otherPassword.fingerprint()
+	require.NoError(t, err)
+	assert.Equal(t, base, passwordFP, "the fingerprint does not depend on the password")
+
 	withExtension := cfg
 	withExtension.Extensions = []string{"pgcrypto"}
 	extensionFP, err := withExtension.fingerprint()
