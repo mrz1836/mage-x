@@ -361,6 +361,72 @@ func TestGenerateCheckRunsCurrentMagex(t *testing.T) {
 	})
 }
 
+// TestGenerateCheckExpandsVariables tests that MAGE_X_GENERATE_COMMAND follows
+// the command-setting rules: variables expand once, before the magex and tool
+// lookups, and shell syntax reaches the program as written.
+func TestGenerateCheckExpandsVariables(t *testing.T) {
+	tests := []struct {
+		name    string
+		command string
+		env     map[string]string
+		want    []string
+	}{
+		{
+			name:    "a variable naming magex runs the magex binary",
+			command: "${GEN_TOOL} generate -o $OUT_DIR",
+			env:     map[string]string{"GEN_TOOL": "magex", "OUT_DIR": "gen dir"},
+			want:    []string{"/usr/local/bin/magex", "generate", "-o", "gen dir"},
+		},
+		{
+			name:    "an expanded value is not expanded again",
+			command: "tool -p $PATTERN",
+			env:     map[string]string{"PATTERN": `$HOME\*.go`},
+			want:    []string{"tool", "-p", `$HOME\*.go`},
+		},
+		{
+			name:    "the check's own settings are visible",
+			command: "tool --timeout ${MAGE_X_GENERATE_TIMEOUT}",
+			env:     map[string]string{envGenerateTimeout: "90s"},
+			want:    []string{"tool", "--timeout", "1m30s"},
+		},
+		{
+			name:    "shell syntax is passed through",
+			command: "go generate ./... && echo done; true",
+			want:    []string{"go", "generate", "./...", "&&", "echo", "done;", "true"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFakeGenerateRepo(t)
+			t.Setenv(envGenerateCommand, tt.command)
+			for name, value := range tt.env {
+				t.Setenv(name, value)
+			}
+
+			require.NoError(t, f.run())
+
+			require.Len(t, f.commands, 1)
+			got, err := ExpandCommandLine(f.commands[0].Line, envLookup(append(os.Environ(), f.commands[0].Env...)))
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got, "RunConfiguredCommand sees the expanded argv")
+		})
+	}
+
+	t.Run("an unset variable fails before anything runs", func(t *testing.T) {
+		f := newFakeGenerateRepo(t)
+		require.NoError(t, os.Unsetenv("MAGE_X_TEST_UNSET_GENERATOR"))
+		t.Setenv(envGenerateCommand, "$MAGE_X_TEST_UNSET_GENERATOR generate")
+
+		err := f.run()
+
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), envGenerateCommand)
+		assert.Contains(t, err.Error(), "MAGE_X_TEST_UNSET_GENERATOR")
+		assert.Empty(t, f.gitCalls)
+		assert.Empty(t, f.commands)
+	})
+}
+
 // TestFindMagexExecutable tests how magexExecutable picks the binary.
 func TestFindMagexExecutable(t *testing.T) {
 	buildInfo := func(path string, ok bool) func() (*debug.BuildInfo, bool) {
@@ -809,10 +875,17 @@ func TestJoinCommandLineRoundTrip(t *testing.T) {
 		{`C:\Program Files\magex\magex.exe`, "generate"},
 		{"go", "generate", "-tags", "a,b", "./..."},
 		{"tool", "", "--name=a b", `quote"inside`, "ünïcödé"},
+		{"tool", "$HOME/x", "${SET}", "$$", `C:\tools\gen.exe`, `back\slash\`, "a;b", "x|y"},
 	}
+	// A lookup that knows every name proves nothing is expanded again.
+	expandAll := func(string) (string, bool) { return "EXPANDED", true }
 	for _, argv := range tests {
 		t.Run(strings.Join(argv, " "), func(t *testing.T) {
-			got, err := ParseCommandLine(joinCommandLine(argv))
+			line := joinCommandLine(argv)
+			got, err := ParseCommandLine(line)
+			require.NoError(t, err)
+			assert.Equal(t, argv, got)
+			got, err = ExpandCommandLine(line, expandAll)
 			require.NoError(t, err)
 			assert.Equal(t, argv, got)
 		})

@@ -656,13 +656,16 @@ export MAGE_X_GENERATE_TIMEOUT="10m"              # limit for each go generate r
 >    --untracked-files=all` prints nothing) and lists the files to commit or stash.
 > 2. It runs `MAGE_X_GENERATE_COMMAND` directly, without a shell, under
 >    `MAGE_X_GENERATE_TIMEOUT`, and passes that timeout to the command's environment so
->    a child `magex generate` uses it too. The value is split into arguments (quotes group them),
->    and shell syntax such as `&&`, `|`, `;`, `>`, or `$(...)` is rejected. A command
->    starting with `magex` runs the magex binary performing the check, so the same
->    version generates and checks, and that magex resolves `generate` exactly as when you
->    run `magex generate` yourself. When the check runs inside another program, such as
->    a compiled magefile that calls `Generate.Check`, `magex` is taken from `PATH`
->    instead, and the check fails before generating anything if it is not there.
+>    a child `magex generate` uses it too. The value follows the **Command settings**
+>    rules above: it is split like shell words, `$NAME` and `${NAME}` expand from the
+>    environment the command gets (an unset variable fails the check before anything
+>    runs), and shell syntax such as `&&` reaches the program as plain arguments. A
+>    command that starts with `magex` after expansion runs the magex binary performing
+>    the check, so the same version generates and checks, and that magex resolves
+>    `generate` exactly as when you run `magex generate` yourself. When the check runs
+>    inside another program, such as a compiled magefile that calls `Generate.Check`,
+>    `magex` is taken from `PATH` instead, and the check fails before generating anything
+>    if it is not there.
 > 3. Any file the command modified, added (untracked), or deleted fails the check, whether
 >    or not the command staged it. Each gets an error annotation titled
 >    `generated code drift`, followed by `git diff --stat` and the diff against `HEAD`,

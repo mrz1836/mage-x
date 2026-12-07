@@ -89,10 +89,11 @@ var (
 // empty, and lists the uncommitted files
 // - Installs the MAGE_X_GENERATE_TOOLS entries (exact module@vX.Y.Z) and puts
 // their directories first on PATH for the generation command only
-// - Runs MAGE_X_GENERATE_COMMAND without a shell under the timeout; when it
-// starts with "magex", the magex binary running the check runs it, so the
-// same version generates and checks. When the check runs inside another
-// program, such as a compiled magefile, magex is taken from PATH instead
+// - Runs MAGE_X_GENERATE_COMMAND without a shell under the timeout, with
+// $NAME and ${NAME} expanded like every command setting. When the expanded
+// command starts with "magex", the magex binary running the check runs it,
+// so the same version generates and checks; when the check runs inside
+// another program, such as a compiled magefile, magex is taken from PATH
 // - Runs git status again: no changes passes; any modified, added, or deleted
 // file is drift
 //
@@ -120,11 +121,16 @@ func (Generate) Check() error {
 
 // generateCheckSettings holds the validated generate:check settings.
 type generateCheckSettings struct {
-	// line is the generation command line as configured.
+	// line is the generation command line as configured. Only line is ever
+	// printed: argv may hold expanded secrets.
 	line string
 
-	// argv is line split by ParseCommandLine.
+	// argv is line split and expanded by ExpandCommandLine.
 	argv []string
+
+	// env holds the entries the generation command gets on top of the
+	// inherited environment, before any tool directories are added to PATH.
+	env []string
 
 	// tools is the MAGE_X_GENERATE_TOOLS list; empty installs nothing.
 	tools string
@@ -137,28 +143,40 @@ type generateCheckSettings struct {
 }
 
 // loadGenerateCheckSettings reads and validates the generate:check settings
-// before anything runs, so a typo fails fast and names its variable.
+// before anything runs, so a typo or an unset variable fails fast and names
+// its setting.
 func loadGenerateCheckSettings() (generateCheckSettings, error) {
 	s := generateCheckSettings{line: defaultGenerateCommand}
 	if v := strings.TrimSpace(os.Getenv(envGenerateCommand)); v != "" {
 		s.line = v
 	}
-	argv, err := ParseCommandLine(s.line)
-	if err != nil {
-		return s, fmt.Errorf("invalid %s: %w", envGenerateCommand, err)
-	}
-	s.argv = argv
 
+	var err error
 	s.tools = strings.TrimSpace(os.Getenv(envGenerateTools))
 	if _, err = parseGoToolList(s.tools); err != nil {
 		return s, fmt.Errorf("invalid %s: %w", envGenerateTools, err)
 	}
-
 	if s.diffLines, err = envNonNegativeInt(envGenerateDiffLines, defaultGenerateDiffLines); err != nil {
 		return s, err
 	}
 	if s.timeout, err = EnvDuration(envGenerateTimeout, defaultGenerateTimeout); err != nil {
 		return s, err
+	}
+
+	// The generation command gets these entries. Its own timeout is passed
+	// down, so every `go generate` that a child magex runs is limited by the
+	// same validated value.
+	s.env = []string{
+		envGenerateCheckRunning + "=" + trueValue,
+		envGenerateTimeout + "=" + s.timeout.String(),
+	}
+
+	// Expand $NAME and ${NAME} here, from the environment the command gets,
+	// as RunConfiguredCommand would, so that a leading magex and tool names
+	// are recognized after expansion. generationCommand quotes the result, so
+	// RunConfiguredCommand does not expand it a second time.
+	if s.argv, err = ExpandCommandLine(s.line, envLookup(append(os.Environ(), s.env...))); err != nil {
+		return s, fmt.Errorf("invalid %s: %w", envGenerateCommand, err)
 	}
 	return s, nil
 }
@@ -462,17 +480,12 @@ func pathFromPrefix(path, prefix string) string {
 	return filepath.ToSlash(rel)
 }
 
-// generationCommand builds the command that regenerates the code: generator
-// tools installed and first on its PATH, and a leading "magex" replaced by
-// the running binary.
+// generationCommand builds the command that regenerates the code from the
+// expanded argv: generator tools installed and first on its PATH, and a
+// leading "magex" replaced by the magex binary.
 func (c *generateChecker) generationCommand(ctx context.Context, s generateCheckSettings) (ConfiguredCommand, error) {
 	argv := slices.Clone(s.argv)
-	// The child gets the check's own timeout, so every `go generate` that a
-	// child magex runs is limited by the same validated value.
-	env := []string{
-		envGenerateCheckRunning + "=" + trueValue,
-		envGenerateTimeout + "=" + s.timeout.String(),
-	}
+	env := slices.Clone(s.env)
 
 	var toolDirs []string
 	if s.tools != "" {
@@ -535,8 +548,10 @@ func lookPathIn(name string, dirs []string) string {
 	return name
 }
 
-// joinCommandLine renders argv as a command line that ParseCommandLine splits
-// back into the same arguments.
+// joinCommandLine renders argv as a command line that ParseCommandLine and
+// ExpandCommandLine split back into the same arguments: any argument with a
+// character outside letters, digits, and -_./:=@%+, (a $ or a backslash
+// included) is single-quoted, so nothing in it is escaped or expanded again.
 func joinCommandLine(argv []string) string {
 	quoted := make([]string, len(argv))
 	for i, arg := range argv {
