@@ -848,8 +848,8 @@ status 1.
 | `MAGE_X_OPENAPI_ALLOW_BREAKING_PRE_V1`         | `true`                                      | Allow breaking changes while the base spec's `info.version` is below `1.0.0`.                                                                      |
 | `MAGE_X_OPENAPI_ALLOW_BREAKING_ON_MAJOR`       | `true`                                      | Allow breaking changes when `info.version` gains a major version.                                                                                  |
 | `MAGE_X_OPENAPI_ALLOW_BREAKING_ON_PATH_VERSION` | `true`                                     | Allow breaking changes on a versioned path when its path family gains a higher version.                                                            |
-| `MAGE_X_OPENAPI_IGNORE_FILE`                   | empty: `.oasdiff-ignore` if it exists       | oasdiff ignore file, relative to the repository root; a path that does not exist is an error.                                                       |
-| `MAGE_X_OPENAPI_LINT_RULESET`                  | empty: `.vacuum.yaml`, else `.spectral.yaml` | vacuum or Spectral ruleset. With neither file (`.yml` and `.spectral.json` are also found), vacuum's recommended rules apply.                      |
+| `MAGE_X_OPENAPI_IGNORE_FILE`                   | empty: `.oasdiff-ignore` if it exists       | oasdiff ignore file inside the repository (relative to its root); a missing file, a symlink, or a path outside the repository is an error.          |
+| `MAGE_X_OPENAPI_LINT_RULESET`                  | empty: `.vacuum.yaml`, else `.spectral.yaml` | vacuum or Spectral ruleset inside the repository, with the same rules as the ignore file. With neither default file (`.yml` and `.spectral.json` are also found), vacuum's recommended rules apply; a default file that is a symlink is skipped with a notice. |
 | `MAGE_X_OPENAPI_LINT_FAIL_SEVERITY`            | `error`                                     | Lowest vacuum severity that fails `openapi:lint`: `error`, `warn`, `info`, `hint`, or `none`.                                                      |
 | `MAGE_X_OASDIFF_VERSION`, `MAGE_X_VACUUM_VERSION` | `v1.42.0`, `v0.43.0`                     | Tool versions; see [CI Check Tool Variables](#ci-check-tool-variables).                                                                            |
 
@@ -864,22 +864,26 @@ specs).
 - **Specs.** Every file the globs match that has a top-level `openapi` or `swagger` key
   (YAML or JSON). Shared schema files and other YAML under `api/` are skipped as specs. A
   file that does not parse but looks like a spec is still checked, so a syntax error
-  fails in the tool instead of reading as a removed spec. Paths with control characters
-  are skipped with a warning, and a spec path containing `:` is an error, because oasdiff
-  reads `ref:path` as a git revision. When the globs match no spec at all, the command
-  fails with a configuration error that names the setting.
+  fails in the tool instead of reading as a removed spec. Like every change-based check,
+  the commands never read through a symlink: symlinked specs are not matched, and a file
+  that turns out not to be a regular file is skipped with a notice. Paths with control
+  characters are skipped with a warning, and a spec path containing `:` is an error,
+  because oasdiff reads `ref:path` as a git revision. When the globs match no spec at all,
+  the command fails with a configuration error that names the setting.
 - **Base.** With `pr-base`, the base comes from `MAGE_X_BASE_REF`, the pull request or push
   event, or `origin/HEAD` (see [`MAGE_X_BASE_REF`](#ci-check-tool-variables)). With
   `last-tag` it is the highest release tag reachable from `HEAD` that does not point at
   `HEAD` itself, so a tag push compares the new release with the previous one;
   `MAGE_X_BASE_REF` is not used.
-- **No base.** In GitHub Actions, a `pull_request`, `pull_request_target`, or
-  `merge_group` event always has a base, so not finding it is an error that asks for the
-  base history (`actions/checkout` with `fetch-depth: 0`) or `MAGE_X_BASE_REF`; in a merge
-  queue, set `MAGE_X_BASE_REF: ${{ github.event.merge_group.base_sha }}`. Elsewhere (a
-  push that created a branch, a local clone) the check is skipped with a `warning`
-  annotation and a job summary line in Actions, or a notice locally. With `last-tag` and
-  no earlier release (the first release), it is skipped with a notice.
+- **No base.** In GitHub Actions, a `pull_request` or `merge_group` event always has a
+  base, so not finding it is an error that asks for the base history (`actions/checkout`
+  with `fetch-depth: 0`) or `MAGE_X_BASE_REF`. A `pull_request_target` event checks out
+  the base branch by default and is not used to find a base, so without one it is an
+  error that asks you to check out the pull request head and set `MAGE_X_BASE_REF` to
+  `github.event.pull_request.base.sha`. Elsewhere (a push that created a branch, a local
+  clone) the check is skipped with a `warning` annotation and a job summary line in
+  Actions, or a notice locally. With `last-tag` and no earlier release (the first
+  release), it is skipped with a notice.
 - **When it runs.** The comparison runs whenever any committed file differs between the
   base and `HEAD` (`git diff <base> HEAD`). Narrowing that to spec-like paths would miss
   breaking changes in external `$ref` targets outside the globs, such as
@@ -977,7 +981,7 @@ line, since the other rules need a `HEAD` spec to compare with.
 | Only compatible changes                                       | No annotations; the summary says "No breaking changes."                                  | 0    |
 | Nothing changed since the base                                | `notice` saying the check was skipped, and a job summary line                           | 0    |
 | No base: push to a new branch, local clone, or first release  | `warning` annotation and job summary line in Actions; `notice` locally                  | 0    |
-| No base in a `pull_request`, `pull_request_target`, or `merge_group` event | `no comparison base` error explaining `fetch-depth: 0` and `MAGE_X_BASE_REF` | 1    |
+| No base in a `pull_request`, `merge_group`, or `pull_request_target` event | `no comparison base` error explaining `fetch-depth: 0` and `MAGE_X_BASE_REF` | 1    |
 | The globs match no spec                                       | Configuration error naming `MAGE_X_OPENAPI_SPECS` (or `spec=`)                           | 1    |
 | Invalid setting or parameter, or git, oasdiff, or vacuum fails | The error, also as an `error` annotation in GitHub Actions                              | 1    |
 

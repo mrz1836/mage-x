@@ -39,7 +39,7 @@ func (r *openapiRunner) changelog(ctx context.Context, args []string) error {
 	utils.Info("Building the OpenAPI changelog since %s", cmp.base)
 	var sections, unchanged []string
 	err = WithWorktree(ctx, cmp.base.Commit, func(baseDir string) error {
-		baseSpecs, discoverErr := discoverOpenapiSpecs(baseDir, cfg.specs.patterns)
+		baseSpecs, discoverErr := r.discoverSpecs(baseDir, cfg.specs.patterns)
 		if discoverErr != nil {
 			return discoverErr
 		}

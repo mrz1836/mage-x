@@ -108,6 +108,12 @@ func testOpenapiSpec(version string, paths ...string) string {
 	return b.String()
 }
 
+// discoverTestSpecs runs spec discovery with a runner whose notices are discarded.
+func discoverTestSpecs(t *testing.T, root string, patterns []string) (map[string]openapiDocument, error) {
+	t.Helper()
+	return newOpenapiTestHarness(t, false, nil).runner.discoverSpecs(root, patterns)
+}
+
 // readOpenapiSample reads a real tool output sample from testdata/openapi. Call
 // it before a test changes the working directory.
 func readOpenapiSample(t *testing.T, name string) []byte {
@@ -220,7 +226,7 @@ func TestDiscoverOpenapiSpecs(t *testing.T) {
 
 	patterns, err := ParseGlobList(DefaultOpenapiSpecs)
 	require.NoError(t, err)
-	specs, err := discoverOpenapiSpecs(root, patterns)
+	specs, err := discoverTestSpecs(t, root, patterns)
 	require.NoError(t, err)
 
 	assert.Equal(t, []string{
@@ -231,7 +237,7 @@ func TestDiscoverOpenapiSpecs(t *testing.T) {
 	assert.Empty(t, specs["api/broken.yaml"].version, "an unparseable spec is kept without details")
 
 	t.Run("missing root", func(t *testing.T) {
-		_, err := discoverOpenapiSpecs(filepath.Join(root, "missing"), patterns)
+		_, err := discoverTestSpecs(t, filepath.Join(root, "missing"), patterns)
 		require.Error(t, err)
 	})
 }
@@ -351,7 +357,7 @@ func TestDiscoverOpenapiSpecsRejectsUnsafePaths(t *testing.T) {
 		root := t.TempDir()
 		writeSpec(t, root, "openapi.yaml")
 		writeSpec(t, root, "x\n::warning::y.yaml")
-		specs, err := discoverOpenapiSpecs(root, patterns)
+		specs, err := discoverTestSpecs(t, root, patterns)
 		require.NoError(t, err)
 		assert.Equal(t, []string{"api/openapi.yaml"}, slices.Sorted(maps.Keys(specs)))
 	})
@@ -359,9 +365,22 @@ func TestDiscoverOpenapiSpecsRejectsUnsafePaths(t *testing.T) {
 	t.Run("a colon is an error", func(t *testing.T) {
 		root := t.TempDir()
 		writeSpec(t, root, "main:openapi.yaml")
-		_, err := discoverOpenapiSpecs(root, patterns)
+		_, err := discoverTestSpecs(t, root, patterns)
 		require.ErrorIs(t, err, errOpenapiSpecPath)
 		assert.Contains(t, err.Error(), "git revision")
+	})
+
+	t.Run("symlinked specs are not read", func(t *testing.T) {
+		root := t.TempDir()
+		writeSpec(t, root, "openapi.yaml")
+		outside := filepath.Join(t.TempDir(), "elsewhere.yaml")
+		require.NoError(t, os.WriteFile(outside, []byte(testOpenapiSpec("9.9.9")), 0o600))
+		if err := os.Symlink(outside, filepath.Join(root, "api", "linked.yaml")); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		specs, err := discoverTestSpecs(t, root, patterns)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"api/openapi.yaml"}, slices.Sorted(maps.Keys(specs)))
 	})
 
 	t.Run("a colon in a non-spec file is fine", func(t *testing.T) {
@@ -370,7 +389,7 @@ func TestDiscoverOpenapiSpecsRejectsUnsafePaths(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(root, "api", "a:b.yaml"), []byte("name: x\n"), 0o600); err != nil {
 			t.Skipf("this file system does not allow colons: %v", err)
 		}
-		specs, err := discoverOpenapiSpecs(root, patterns)
+		specs, err := discoverTestSpecs(t, root, patterns)
 		require.NoError(t, err)
 		assert.Empty(t, specs)
 	})
@@ -390,7 +409,7 @@ func TestOpenapiHandleMissingBase(t *testing.T) {
 		return h
 	}
 
-	for _, event := range []string{"pull_request", "pull_request_target", "merge_group"} {
+	for _, event := range []string{"pull_request", "merge_group"} {
 		t.Run("fails for a "+event+" event in actions", func(t *testing.T) {
 			h := newHarness(t, true, event)
 			err := h.runner.handleMissingBase(openapiCmdBreaking, prBase, "no base")
@@ -399,6 +418,13 @@ func TestOpenapiHandleMissingBase(t *testing.T) {
 			assert.Contains(t, err.Error(), EnvBaseRef)
 		})
 	}
+
+	t.Run("fails for a pull_request_target event in actions", func(t *testing.T) {
+		h := newHarness(t, true, "pull_request_target")
+		err := h.runner.handleMissingBase(openapiCmdBreaking, prBase, "no base")
+		require.ErrorIs(t, err, errOpenapiNoBase)
+		assert.Contains(t, err.Error(), "check out the pull request head and set "+EnvBaseRef)
+	})
 
 	t.Run("warns for a push in actions", func(t *testing.T) {
 		h := newHarness(t, true, "push")
@@ -463,46 +489,82 @@ func TestResolveRepoFile(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(root, ".spectral.yaml"), []byte("extends: []\n"), 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(root, "rules.yaml"), []byte("rules: {}\n"), 0o600))
 	require.NoError(t, os.Mkdir(filepath.Join(root, "dir"), 0o750))
+	outside := filepath.Join(t.TempDir(), "secret.txt")
+	require.NoError(t, os.WriteFile(outside, []byte("token"), 0o600))
+	h := newOpenapiTestHarness(t, false, nil)
 
 	t.Run("explicit relative file", func(t *testing.T) {
-		got, err := resolveRepoFile(root, EnvOpenapiLintRuleset, "rules.yaml")
+		got, ok, err := h.runner.resolveRepoFile(root, EnvOpenapiLintRuleset, "rules.yaml")
 		require.NoError(t, err)
-		assert.Equal(t, filepath.Join(root, "rules.yaml"), got)
+		require.True(t, ok)
+		assert.Equal(t, repoFile{rel: "rules.yaml", abs: filepath.Join(root, "rules.yaml"), data: []byte("rules: {}\n")}, got)
 	})
 
-	t.Run("explicit absolute file", func(t *testing.T) {
-		abs := filepath.Join(root, "rules.yaml")
-		got, err := resolveRepoFile(root, EnvOpenapiLintRuleset, abs)
+	t.Run("explicit absolute file inside the repository", func(t *testing.T) {
+		got, ok, err := h.runner.resolveRepoFile(root, EnvOpenapiLintRuleset, filepath.Join(root, "rules.yaml"))
 		require.NoError(t, err)
-		assert.Equal(t, abs, got)
+		require.True(t, ok)
+		assert.Equal(t, "rules.yaml", got.rel)
+	})
+
+	t.Run("explicit file outside the repository", func(t *testing.T) {
+		for _, value := range []string{outside, "../" + filepath.Base(filepath.Dir(outside)) + "/secret.txt"} {
+			_, _, err := h.runner.resolveRepoFile(root, EnvOpenapiLintRuleset, value)
+			require.ErrorIs(t, err, errOpenapiSetting)
+			assert.Contains(t, err.Error(), "inside the repository")
+		}
 	})
 
 	t.Run("explicit missing file names the setting", func(t *testing.T) {
-		_, err := resolveRepoFile(root, EnvOpenapiIgnoreFile, "missing-ignore.txt")
+		_, _, err := h.runner.resolveRepoFile(root, EnvOpenapiIgnoreFile, "missing-ignore.txt")
 		require.ErrorIs(t, err, errOpenapiSetting)
 		assert.Contains(t, err.Error(), EnvOpenapiIgnoreFile)
+		assert.Contains(t, err.Error(), "does not exist")
 	})
 
 	t.Run("explicit directory", func(t *testing.T) {
-		_, err := resolveRepoFile(root, EnvOpenapiIgnoreFile, "dir")
+		_, _, err := h.runner.resolveRepoFile(root, EnvOpenapiIgnoreFile, "dir")
 		require.ErrorIs(t, err, errOpenapiSetting)
+		assert.Contains(t, err.Error(), "not a regular file")
+	})
+
+	t.Run("explicit symlink", func(t *testing.T) {
+		if err := os.Symlink(outside, filepath.Join(root, "link.yaml")); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		_, _, err := h.runner.resolveRepoFile(root, EnvOpenapiLintRuleset, "link.yaml")
+		require.ErrorIs(t, err, errOpenapiSetting)
+		assert.Contains(t, err.Error(), "symlink")
 	})
 
 	t.Run("first existing default", func(t *testing.T) {
-		got, err := resolveRepoFile(root, EnvOpenapiLintRuleset, "", openapiRulesetDefaults()...)
+		got, ok, err := h.runner.resolveRepoFile(root, EnvOpenapiLintRuleset, "", openapiRulesetDefaults()...)
 		require.NoError(t, err)
-		assert.Equal(t, filepath.Join(root, ".spectral.yaml"), got)
+		require.True(t, ok)
+		assert.Equal(t, ".spectral.yaml", got.rel)
 
 		require.NoError(t, os.WriteFile(filepath.Join(root, ".vacuum.yaml"), []byte("rules: {}\n"), 0o600))
-		got, err = resolveRepoFile(root, EnvOpenapiLintRuleset, "", openapiRulesetDefaults()...)
+		got, _, err = h.runner.resolveRepoFile(root, EnvOpenapiLintRuleset, "", openapiRulesetDefaults()...)
 		require.NoError(t, err)
-		assert.Equal(t, filepath.Join(root, ".vacuum.yaml"), got, ".vacuum.yaml takes precedence over .spectral.yaml")
+		assert.Equal(t, ".vacuum.yaml", got.rel, ".vacuum.yaml takes precedence over .spectral.yaml")
+	})
+
+	t.Run("symlinked default is skipped with a notice", func(t *testing.T) {
+		linkRoot := t.TempDir()
+		if err := os.Symlink(outside, filepath.Join(linkRoot, DefaultOpenapiIgnoreFile)); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		fresh := newOpenapiTestHarness(t, false, nil)
+		_, ok, err := fresh.runner.resolveRepoFile(linkRoot, EnvOpenapiIgnoreFile, "", DefaultOpenapiIgnoreFile)
+		require.NoError(t, err)
+		assert.False(t, ok)
+		assert.Equal(t, "notice: Ignoring .oasdiff-ignore: it is a symlink or not a regular file\n", fresh.out.String())
 	})
 
 	t.Run("no default", func(t *testing.T) {
-		got, err := resolveRepoFile(root, EnvOpenapiIgnoreFile, "", DefaultOpenapiIgnoreFile)
+		_, ok, err := h.runner.resolveRepoFile(root, EnvOpenapiIgnoreFile, "", DefaultOpenapiIgnoreFile)
 		require.NoError(t, err)
-		assert.Empty(t, got)
+		assert.False(t, ok)
 	})
 }
 

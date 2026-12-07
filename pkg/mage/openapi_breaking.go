@@ -2,6 +2,7 @@ package mage
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -202,13 +203,14 @@ func (r *openapiRunner) breaking(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	ignoreFile, err := resolveRepoFile(root, EnvOpenapiIgnoreFile, os.Getenv(EnvOpenapiIgnoreFile), DefaultOpenapiIgnoreFile)
+	ignore, hasIgnore, err := r.resolveRepoFile(root, EnvOpenapiIgnoreFile, os.Getenv(EnvOpenapiIgnoreFile), DefaultOpenapiIgnoreFile)
 	if err != nil {
 		return err
 	}
-	removalsAllowed, err := readRemovedSpecIgnores(ignoreFile)
-	if err != nil {
-		return err
+	removalsAllowed := parseRemovedSpecIgnores(ignore.data)
+	ignoreFile, ignoreLabel := "", ""
+	if hasIgnore {
+		ignoreFile, ignoreLabel = ignore.abs, "ignore file "+ignore.rel
 	}
 
 	cmp, skip, err := r.prepareComparison(ctx, openapiCmdBreaking, root, cfg.compare)
@@ -223,7 +225,7 @@ func (r *openapiRunner) breaking(ctx context.Context, args []string) error {
 	utils.Info("Checking OpenAPI specs for breaking changes since %s", cmp.base)
 	report := breakingReport{base: cmp.base}
 	err = WithWorktree(ctx, cmp.base.Commit, func(baseDir string) error {
-		baseSpecs, discoverErr := discoverOpenapiSpecs(baseDir, cfg.compare.specs.patterns)
+		baseSpecs, discoverErr := r.discoverSpecs(baseDir, cfg.compare.specs.patterns)
 		if discoverErr != nil {
 			return discoverErr
 		}
@@ -238,7 +240,7 @@ func (r *openapiRunner) breaking(ctx context.Context, args []string) error {
 
 		checker := breakingChecker{
 			runner: r, oasdiff: oasdiff, root: root, baseDir: baseDir, allow: cfg.allow,
-			ignoreFile: ignoreFile, ignoreLabel: ignoreFileLabel(root, ignoreFile), removalsAllowed: removalsAllowed,
+			ignoreFile: ignoreFile, ignoreLabel: ignoreLabel, removalsAllowed: removalsAllowed,
 		}
 		for _, pair := range pairs {
 			if checkErr := checker.check(ctx, &report, pair); checkErr != nil {
@@ -276,15 +278,16 @@ func (p openapiSpecPair) renamed() bool {
 // content are paired as a rename (git mv), so the move itself is not reported
 // as a removed spec; their external $refs are still compared.
 func pairOpenapiSpecs(baseDir, headDir string, baseSpecs, headSpecs map[string]openapiDocument) ([]openapiSpecPair, error) {
-	removedByDigest := make(map[string][]string)
+	removedByDigest := make(map[[sha256.Size]byte][]string)
 	for _, spec := range slices.Sorted(maps.Keys(baseSpecs)) {
 		if _, ok := headSpecs[spec]; ok {
 			continue
 		}
-		digest, err := fileSHA256(filepath.Join(baseDir, filepath.FromSlash(spec)))
+		data, err := ReadRegularFile(baseDir, spec)
 		if err != nil {
 			return nil, fmt.Errorf("read base %s: %w", spec, err)
 		}
+		digest := sha256.Sum256(data)
 		removedByDigest[digest] = append(removedByDigest[digest], spec)
 	}
 
@@ -294,10 +297,11 @@ func pairOpenapiSpecs(baseDir, headDir string, baseSpecs, headSpecs map[string]o
 			if _, ok := baseSpecs[spec]; ok {
 				continue
 			}
-			digest, err := fileSHA256(filepath.Join(headDir, filepath.FromSlash(spec)))
+			data, err := ReadRegularFile(headDir, spec)
 			if err != nil {
 				return nil, fmt.Errorf("read %s: %w", spec, err)
 			}
+			digest := sha256.Sum256(data)
 			if candidates := removedByDigest[digest]; len(candidates) > 0 {
 				renamedFrom[spec] = candidates[0]
 				removedByDigest[digest] = candidates[1:]
@@ -328,23 +332,14 @@ func pairOpenapiSpecs(baseDir, headDir string, baseSpecs, headSpecs map[string]o
 	return pairs, nil
 }
 
-// readRemovedSpecIgnores returns the spec paths whose removal the ignore file
-// allows. oasdiff ignore lines name an operation, which a removed spec does not
-// have, so magex reads its own form: a line whose first word is
+// parseRemovedSpecIgnores returns the spec paths whose removal the ignore file
+// content allows. oasdiff ignore lines name an operation, which a removed spec
+// does not have, so magex reads its own form: a line whose first word is
 // api-spec-removed (any case) and whose second word is the spec path relative
 // to the repository root, e.g. "api-spec-removed api/v1/openapi.yaml". oasdiff
 // matches no change against such a line, so it is safe in the same file.
-func readRemovedSpecIgnores(ignoreFile string) (map[string]bool, error) {
+func parseRemovedSpecIgnores(data []byte) map[string]bool {
 	allowed := make(map[string]bool)
-	if ignoreFile == "" {
-		return allowed, nil
-	}
-	// The path comes from the user's own setting or the repository's default
-	// ignore file, and is only read.
-	data, err := os.ReadFile(filepath.Clean(ignoreFile)) //nolint:gosec // G304: user-configured ignore file, read only
-	if err != nil {
-		return nil, fmt.Errorf("read ignore file %s: %w", ignoreFile, err)
-	}
 	for _, line := range strings.Split(string(data), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) < 2 || !strings.EqualFold(fields[0], openapiSpecRemovedID) {
@@ -352,7 +347,7 @@ func readRemovedSpecIgnores(ignoreFile string) (map[string]bool, error) {
 		}
 		allowed[path.Clean(strings.TrimPrefix(filepath.ToSlash(fields[1]), "./"))] = true
 	}
-	return allowed, nil
+	return allowed
 }
 
 // optionalDoc returns &doc when ok, else nil.
@@ -361,19 +356,6 @@ func optionalDoc(doc openapiDocument, ok bool) *openapiDocument {
 		return nil
 	}
 	return &doc
-}
-
-// ignoreFileLabel names the ignore file in allow reasons, relative to the
-// repository root when it lies inside it.
-func ignoreFileLabel(root, ignoreFile string) string {
-	if ignoreFile == "" {
-		return ""
-	}
-	name, ok := repoRelativePath(root, ignoreFile)
-	if !ok {
-		name = ignoreFile
-	}
-	return "ignore file " + name
 }
 
 // breakingChecker compares one spec at a time.

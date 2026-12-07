@@ -446,7 +446,7 @@ func mappingKeys(node *yaml.Node) []string {
 	return keys
 }
 
-// discoverOpenapiSpecs returns the OpenAPI documents under root that match
+// discoverSpecs returns the OpenAPI documents under root that match
 // patterns, keyed by slash-separated path relative to root.
 //
 // Matching files without a top-level openapi or swagger key are skipped, so
@@ -456,8 +456,10 @@ func mappingKeys(node *yaml.Node) []string {
 //
 // Paths with control characters are skipped with a warning, since they cannot
 // be reported safely. A spec path containing ":" is an error: oasdiff reads
-// such an argument as a git revision (ref:path).
-func discoverOpenapiSpecs(root string, patterns []string) (map[string]openapiDocument, error) {
+// such an argument as a git revision (ref:path). Files are read with
+// ReadRegularFile; one that turns out to be a symlink or not a regular file is
+// skipped with a notice.
+func (r *openapiRunner) discoverSpecs(root string, patterns []string) (map[string]openapiDocument, error) {
 	files, err := ExpandGlobs(root, patterns)
 	if err != nil {
 		return nil, fmt.Errorf("find OpenAPI specs: %w", err)
@@ -469,7 +471,13 @@ func discoverOpenapiSpecs(root string, patterns []string) (map[string]openapiDoc
 			utils.Warn("Skipping %q: OpenAPI spec paths must not contain control characters", file)
 			continue
 		}
-		data, err := os.ReadFile(filepath.Clean(filepath.Join(root, filepath.FromSlash(file))))
+		data, err := ReadRegularFile(root, file)
+		if errors.Is(err, ErrNotRegularFile) {
+			if noticeErr := r.notice("Skipping %s: it is a symlink or not a regular file", file); noticeErr != nil {
+				return nil, noticeErr
+			}
+			continue
+		}
 		if err != nil {
 			return nil, fmt.Errorf("read %s: %w", file, err)
 		}
@@ -623,7 +631,7 @@ type openapiComparison struct {
 // oasdiff is cheap. With spec=, the named specs are compared even when nothing
 // is committed, which also covers uncommitted edits.
 func (r *openapiRunner) prepareComparison(ctx context.Context, command, root string, cfg openapiCompareSettings) (openapiComparison, bool, error) {
-	headSpecs, err := discoverOpenapiSpecs(root, cfg.specs.patterns)
+	headSpecs, err := r.discoverSpecs(root, cfg.specs.patterns)
 	if err != nil {
 		return openapiComparison{}, false, err
 	}
@@ -662,19 +670,26 @@ func (r *openapiRunner) prepareComparison(ctx context.Context, command, root str
 
 // handleMissingBase decides what a missing comparison base means. A pull
 // request or merge queue always has a base, so failing to find one there is
-// a checkout problem and an error. Elsewhere (a push that created a branch, a
-// local clone, a first release) the check is skipped: with a notice locally,
-// and with a warning annotation and a job summary line in GitHub Actions.
+// a checkout problem and an error. ResolveBaseRef does not use
+// pull_request_target events, whose default checkout is the base branch, so
+// there the error asks for MAGE_X_BASE_REF with the pull request head checked
+// out. Elsewhere (a push that created a branch, a local clone, a first
+// release) the check is skipped: with a notice locally, and with a warning
+// annotation and a job summary line in GitHub Actions.
 func (r *openapiRunner) handleMissingBase(command string, cfg openapiCompareSettings, reason string) error {
 	if cfg.baseMode == OpenapiBaseLastTag {
 		return r.skip(command, reason, false)
 	}
 	if r.out.inGitHubActions() {
 		switch event := r.out.getenv(envGitHubEventName); event {
-		case "pull_request", "pull_request_target", "merge_group":
+		case "pull_request", "merge_group":
 			return fmt.Errorf("%w: %s found no base for this %s event; check out the base history "+
 				"(actions/checkout with fetch-depth: 0) or set %s to the base commit",
 				errOpenapiNoBase, command, event, EnvBaseRef)
+		case "pull_request_target":
+			return fmt.Errorf("%w: %s found no base for this pull_request_target event, whose default checkout "+
+				"is the base branch; check out the pull request head and set %s to the base commit "+
+				"(github.event.pull_request.base.sha)", errOpenapiNoBase, command, EnvBaseRef)
 		}
 	}
 	return r.skip(command, reason, true)
@@ -715,45 +730,82 @@ func noOpenapiSpecsError(specs openapiSpecSettings) error {
 		"that match your specs", errOpenapiNoSpecs, specs.source, EnvOpenapiSpecs)
 }
 
-// resolveRepoFile resolves a file setting: value, relative to root or
-// absolute, must name a file. An empty value falls back to the first of
-// defaults that exists at root, or "" when none does.
-func resolveRepoFile(root, setting, value string, defaults ...string) (string, error) {
+// repoFile is a configuration file (ruleset or ignore file) read from the
+// repository.
+type repoFile struct {
+	// rel is the slash-separated path relative to the repository root.
+	rel string
+
+	// abs is the path passed to the tools.
+	abs string
+
+	// data is the content magex read and checked.
+	data []byte
+}
+
+// resolveRepoFile resolves a file setting to a regular file inside the
+// repository and reads it with ReadRegularFile, so a symlink in the
+// repository cannot point a tool at a file elsewhere on the machine.
+//
+// A set value, relative to root or an absolute path inside it, must name a
+// regular file: a missing file, a symlink, or a path outside the repository is
+// a configuration error naming the setting. An empty value falls back to the
+// first of defaults that exists at root; a default that is a symlink or not a
+// regular file is skipped with a notice. found is false when nothing applies.
+func (r *openapiRunner) resolveRepoFile(root, setting, value string, defaults ...string) (repoFile, bool, error) {
 	value = strings.TrimSpace(value)
 	if value == "" {
 		for _, name := range defaults {
-			candidate := filepath.Join(root, name)
-			info, err := os.Stat(candidate)
-			if isMissingPath(err) {
+			data, err := ReadRegularFile(root, name)
+			switch {
+			case err == nil:
+				return repoFile{rel: name, abs: filepath.Join(root, name), data: data}, true, nil
+			case isMissingPath(err):
 				continue
-			}
-			if err != nil {
-				return "", fmt.Errorf("check %s: %w", candidate, err)
-			}
-			if info.Mode().IsRegular() {
-				return candidate, nil
+			case errors.Is(err, ErrNotRegularFile):
+				if noticeErr := r.notice("Ignoring %s: it is a symlink or not a regular file", name); noticeErr != nil {
+					return repoFile{}, false, noticeErr
+				}
+			default:
+				return repoFile{}, false, fmt.Errorf("read %s: %w", name, err)
 			}
 		}
-		return "", nil
+		return repoFile{}, false, nil
 	}
 
-	candidate := filepath.FromSlash(value)
-	if !filepath.IsAbs(candidate) {
-		candidate = filepath.Join(root, candidate)
+	rel, ok := settingPathInRepo(root, value)
+	if !ok {
+		return repoFile{}, false, fmt.Errorf("%w: %s=%q must be a file inside the repository", errOpenapiSetting, setting, value)
 	}
-	// The path comes from the user's own setting and names a file the tools
-	// read; magex only checks that it exists and never writes to it.
-	info, err := os.Stat(filepath.Clean(candidate)) //nolint:gosec // G703: user-configured input file, only stat'ed here
+	data, err := ReadRegularFile(root, rel)
 	switch {
 	case isMissingPath(err):
-		return "", fmt.Errorf("%w: %s=%q does not exist (relative paths start at the repository root)",
+		return repoFile{}, false, fmt.Errorf("%w: %s=%q does not exist (relative paths start at the repository root)",
 			errOpenapiSetting, setting, value)
+	case errors.Is(err, ErrNotRegularFile):
+		return repoFile{}, false, fmt.Errorf("%w: %s=%q is a symlink or not a regular file", errOpenapiSetting, setting, value)
 	case err != nil:
-		return "", fmt.Errorf("%w: %s=%q: %w", errOpenapiSetting, setting, value, err)
-	case !info.Mode().IsRegular():
-		return "", fmt.Errorf("%w: %s=%q is not a file", errOpenapiSetting, setting, value)
+		return repoFile{}, false, fmt.Errorf("%w: %s=%q: %w", errOpenapiSetting, setting, value, err)
 	}
-	return candidate, nil
+	return repoFile{rel: rel, abs: filepath.Join(root, filepath.FromSlash(rel)), data: data}, true, nil
+}
+
+// settingPathInRepo converts a file setting (relative to root, or absolute)
+// to a slash-separated path relative to root. Symlinks in the value are not
+// resolved; only root itself may be reached through a different symlink.
+func settingPathInRepo(root, value string) (string, bool) {
+	p := filepath.FromSlash(value)
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(root, p)
+	}
+	if rel, ok := relativeInside(root, filepath.Clean(p)); ok {
+		return rel, true
+	}
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", false
+	}
+	return relativeInside(realRoot, filepath.Clean(p))
 }
 
 // repoRelativePath converts a path reported by a tool (absolute, or relative

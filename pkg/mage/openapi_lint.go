@@ -8,7 +8,6 @@ import (
 	"io/fs"
 	"maps"
 	"os"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -161,16 +160,16 @@ func (r *openapiRunner) lint(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	ruleset, err := resolveRepoFile(root, EnvOpenapiLintRuleset, os.Getenv(EnvOpenapiLintRuleset), openapiRulesetDefaults()...)
+	ruleset, hasRuleset, err := r.resolveRepoFile(root, EnvOpenapiLintRuleset, os.Getenv(EnvOpenapiLintRuleset), openapiRulesetDefaults()...)
 	if err != nil {
 		return err
 	}
-	if ruleset != "" {
-		if rulesetErr := validateLintRuleset(root, ruleset); rulesetErr != nil {
+	if hasRuleset {
+		if rulesetErr := validateLintRuleset(ruleset); rulesetErr != nil {
 			return rulesetErr
 		}
 	}
-	specs, err := discoverOpenapiSpecs(root, specCfg.patterns)
+	specs, err := r.discoverSpecs(root, specCfg.patterns)
 	if err != nil {
 		return err
 	}
@@ -193,17 +192,15 @@ func (r *openapiRunner) lint(ctx context.Context, args []string) error {
 		specs:    slices.Sorted(maps.Keys(specs)),
 		counts:   make(map[string][vacuumSeverityHint + 1]int, len(specs)),
 	}
-	if ruleset != "" {
-		report.ruleset = ruleset
-		if rel, ok := repoRelativePath(root, ruleset); ok {
-			report.ruleset = rel
-		}
+	rulesetPath := ""
+	if hasRuleset {
+		report.ruleset, rulesetPath = ruleset.rel, ruleset.abs
 	}
 	utils.Info("Linting %s with vacuum (%s, fail severity %s)", countNoun(len(specs), "OpenAPI spec", "OpenAPI specs"),
 		report.ruleset, failName)
 
 	for _, spec := range report.specs {
-		results, err := r.vacuumLint(ctx, vacuum, root, spec, ruleset, vacuumConfig)
+		results, err := r.vacuumLint(ctx, vacuum, root, spec, rulesetPath, vacuumConfig)
 		if err != nil {
 			return err
 		}
@@ -215,19 +212,10 @@ func (r *openapiRunner) lint(ctx context.Context, args []string) error {
 // validateLintRuleset rejects a ruleset vacuum would accept but apply no rules
 // from, such as an empty mapping: it must be a YAML or JSON mapping with a
 // top-level extends or rules key.
-func validateLintRuleset(root, ruleset string) error {
-	name := ruleset
-	if rel, ok := repoRelativePath(root, ruleset); ok {
-		name = rel
-	}
-	// The path comes from the user's setting or a ruleset file in the
-	// repository, and is only read.
-	data, err := os.ReadFile(filepath.Clean(ruleset)) //nolint:gosec // G304: user-configured ruleset, read only
-	if err != nil {
-		return fmt.Errorf("%w: read ruleset %s: %w", errOpenapiSetting, name, err)
-	}
+func validateLintRuleset(ruleset repoFile) error {
+	name := ruleset.rel
 	var doc yaml.Node
-	if err := yaml.Unmarshal(data, &doc); err != nil {
+	if err := yaml.Unmarshal(ruleset.data, &doc); err != nil {
 		return fmt.Errorf("%w: ruleset %s does not parse: %w", errOpenapiSetting, name, err)
 	}
 	if doc.Kind == yaml.DocumentNode && len(doc.Content) > 0 && doc.Content[0].Kind == yaml.MappingNode {

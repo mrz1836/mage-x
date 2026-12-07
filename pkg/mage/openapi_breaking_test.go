@@ -412,24 +412,14 @@ func TestEvaluateRemovedSpec(t *testing.T) {
 	})
 }
 
-func TestReadRemovedSpecIgnores(t *testing.T) {
-	file := filepath.Join(t.TempDir(), "ignore")
-	require.NoError(t, os.WriteFile(file, []byte("# retired specs\n"+
-		"api-spec-removed api/old.yaml replaced by api/v2.yaml\n"+
-		"API-SPEC-REMOVED ./api/legacy.json\n"+
-		"api-spec-removed\n"+
-		"GET /v1/users api path removed without deprecation\n"), 0o600))
-
-	allowed, err := readRemovedSpecIgnores(file)
-	require.NoError(t, err)
+func TestParseRemovedSpecIgnores(t *testing.T) {
+	allowed := parseRemovedSpecIgnores([]byte("# retired specs\n" +
+		"api-spec-removed api/old.yaml replaced by api/v2.yaml\n" +
+		"API-SPEC-REMOVED ./api/legacy.json\r\n" +
+		"api-spec-removed\n" +
+		"GET /v1/users api path removed without deprecation\n"))
 	assert.Equal(t, map[string]bool{"api/old.yaml": true, "api/legacy.json": true}, allowed)
-
-	none, err := readRemovedSpecIgnores("")
-	require.NoError(t, err)
-	assert.Empty(t, none)
-
-	_, err = readRemovedSpecIgnores(filepath.Join(t.TempDir(), "missing"))
-	require.Error(t, err)
+	assert.Empty(t, parseRemovedSpecIgnores(nil))
 }
 
 func TestParseOasdiffChanges(t *testing.T) {
