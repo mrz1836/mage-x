@@ -217,6 +217,13 @@ to tests (`magex test`, `test:unit`, `test:short`, `test:race`, `test:cover`,
 `test:coverrace`), fuzz tests (`test:fuzz`, `test:fuzzshort`), and benchmarks
 (`magex bench`, `test:benchshort`, and the `bench:*` commands).
 
+The `ignore` tag is never discovered, whatever `auto_discover_build_tags_exclude`
+holds. `//go:build ignore` (or `// +build ignore`) keeps a file out of every
+build, typically a generator program run by `//go:generate go run gen.go`.
+Passing `-tags ignore` would compile every such file, including the standard
+library's own generators, and fail with errors like
+`found packages main (gengoarch.go) and goarch`.
+
 `tags` is always applied as well: the discovered tags are merged with it. With
 `tags: "integration"` and a discovered `unit` tag, the tests run with
 `-tags unit,integration`.

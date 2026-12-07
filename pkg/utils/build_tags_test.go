@@ -78,6 +78,73 @@ func TestBuildTagsDiscovery(t *testing.T) {
 	})
 }
 
+// TestDiscoverBuildTagsSkipsIgnoreTag verifies that the ignore constraint used
+// by generator programs is never discovered, whatever the exclude list holds,
+// while the other tags in the tree (and on the same line) still are. Each case
+// pairs a generator file with an integration-tagged file as a control.
+func TestDiscoverBuildTagsSkipsIgnoreTag(t *testing.T) {
+	tests := []struct {
+		name        string
+		constraint  string
+		excludeTags []string
+		expected    []string
+	}{
+		{
+			name:       "ModernIgnore",
+			constraint: "//go:build ignore",
+			expected:   []string{"integration"},
+		},
+		{
+			name:       "ModernIgnoreWithOtherTag",
+			constraint: "//go:build ignore && linux",
+			expected:   []string{"integration", "linux"},
+		},
+		{
+			name:        "ModernIgnoreWithExcludeListOmittingIgnore",
+			constraint:  "//go:build ignore && linux",
+			excludeTags: []string{"linux", "e2e"},
+			expected:    []string{"integration"},
+		},
+		{
+			name:       "LegacyIgnore",
+			constraint: "// +build ignore",
+			expected:   []string{"integration"},
+		},
+		{
+			name:        "LegacyIgnoreWithExcludeListOmittingIgnore",
+			constraint:  "// +build ignore,linux",
+			excludeTags: []string{"linux", "e2e"},
+			expected:    []string{"integration"},
+		},
+		{
+			name:       "ModernAndLegacyIgnorePair",
+			constraint: "//go:build ignore\n// +build ignore",
+			expected:   []string{"integration"},
+		},
+		{
+			name:        "IgnoreAlsoInExcludeList",
+			constraint:  "//go:build ignore",
+			excludeTags: []string{"ignore"},
+			expected:    []string{"integration"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			generator := tt.constraint + "\n\npackage main\n"
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "gen.go"), []byte(generator), 0o600))
+			control := "//go:build integration\n\npackage sample\n"
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "integration_test.go"), []byte(control), 0o600))
+
+			tags, err := NewBuildTagsDiscovery(dir, tt.excludeTags).DiscoverBuildTags()
+
+			require.NoError(t, err)
+			assert.Equal(t, tt.expected, tags)
+		})
+	}
+}
+
 func TestExtractBuildTagsFromFile(t *testing.T) {
 	testdataDir := filepath.Join("testdata")
 	discovery := NewBuildTagsDiscovery(testdataDir, nil)
