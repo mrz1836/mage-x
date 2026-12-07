@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 	"unicode"
@@ -18,15 +19,17 @@ import (
 
 // Static errors for configured commands and env settings.
 var (
-	errCommandLineEmpty        = errors.New("command line is empty")
-	errCommandLineInvalidText  = errors.New("command line is not valid text")
-	errCommandLineUnterminated = errors.New("command line has an unterminated quote")
-	errCommandLineTrailingEsc  = errors.New("command line ends with a backslash")
-	errCommandLineRejectedArg  = errors.New("command line argument rejected")
-	errCommandSettingRequired  = errors.New("configured command needs the name of its setting")
-	errCommandTimeoutNegative  = errors.New("configured command timeout must not be negative")
-	errCommandEnvInvalid       = errors.New("invalid environment entry")
-	errEnvValueInvalid         = errors.New("invalid environment variable value")
+	errCommandLineEmpty         = errors.New("command line is empty")
+	errCommandLineInvalidText   = errors.New("command line is not valid text")
+	errCommandLineUnterminated  = errors.New("command line has an unterminated quote")
+	errCommandLineRejectedArg   = errors.New("command line argument rejected")
+	errCommandLineBadVariable   = errors.New("unsupported variable reference")
+	errCommandLineUnsetVariable = errors.New("command line references a variable that is not set")
+	errCommandArgControlChar    = errors.New("contains a control character other than tab")
+	errCommandSettingRequired   = errors.New("configured command needs the name of its setting")
+	errCommandTimeoutNegative   = errors.New("configured command timeout must not be negative")
+	errCommandEnvInvalid        = errors.New("invalid environment entry")
+	errEnvValueInvalid          = errors.New("invalid environment variable value")
 )
 
 // envNamePattern matches a portable environment variable name.
@@ -39,7 +42,8 @@ type ConfiguredCommand struct {
 	// error mentions it so users know what to fix. Required.
 	Setting string
 
-	// Line is the command line. It is split by ParseCommandLine, never by a shell.
+	// Line is the command line. It is split and expanded by ExpandCommandLine,
+	// never by a shell.
 	Line string
 
 	// Dir is the working directory; empty means the current directory.
@@ -58,39 +62,83 @@ type ConfiguredCommand struct {
 	Stderr io.Writer
 }
 
-// ParseCommandLine splits a command line from a setting into argv without a
-// shell.
+// ParseCommandLine splits a command line from a setting into argv the way a
+// POSIX shell splits words, without running a shell and without expanding
+// anything.
 //
 // Splitting rules:
-// - Unquoted spaces, tabs, and newlines separate arguments
-// - 'single quotes' keep everything literally
-// - "double quotes" keep everything literally except \" and \\
-// - Outside quotes, a backslash keeps the next character literally
+// - Unquoted ASCII spaces, tabs, and newlines (CR or LF) separate arguments;
+// other Unicode spaces, such as a non-breaking space, are ordinary characters
+// - 'single quotes' keep everything inside literally
+// - "double quotes" keep everything inside literally, except that a backslash
+// escapes ", \, and $, and a backslash-newline is removed
+// - Outside quotes, a backslash-newline is a line continuation and is removed,
+// and a backslash escapes only whitespace, quotes, \, and $; any other
+// backslash is kept, so C:\tools\migrate.exe stays as written
 // - Adjacent pieces join: --name="a b" is one argument, --name=a b
+// - $ is an ordinary character here; ExpandCommandLine expands variables
 //
-// Nothing is expanded or interpreted: no variables, globbing, pipes,
-// redirection, or command separators. Every argument must then pass
-// exec.ValidateCommandArg, which rejects shell metacharacters such as ;, &&,
-// ||, `, $(, <, >, and a bare |, and the command name must not contain "..".
+// No globbing, pipes, redirection, or command separators exist. Every argument
+// must then pass exec.ValidateCommandArg, which rejects shell metacharacters
+// such as ;, &&, ||, `, $(, <, >, and a bare |; arguments must not contain
+// control characters other than tab, and the command name must not contain "..".
 //
 // Parameters:
 // - s: The command line
 //
 // Returns:
 // - argv, with the command name first
-// - An error for an empty line, invalid text, an unterminated quote, a
-// trailing backslash, or a rejected argument
+// - An error for an empty line, invalid text, an unterminated quote, or a
+// rejected argument; errors name the argument's position, never its value
 func ParseCommandLine(s string) ([]string, error) {
+	return parseCommandLine(s, nil)
+}
+
+// ExpandCommandLine splits a command line like ParseCommandLine and also
+// expands variable references, as RunConfiguredCommand does before running a
+// setting.
+//
+// Expansion rules:
+// - $NAME and ${NAME} (NAME matching [A-Za-z_][A-Za-z0-9_]*) are replaced by
+// the variable's value outside quotes and inside double quotes; single quotes
+// keep them literal, and \$ escapes them
+// - $$ is a literal $, and a $ not followed by a name or { is kept as is
+// - The value is never split or globbed: an argument stays one argv element
+// even when the value contains spaces or quotes, and a reference to an empty
+// variable still yields its (possibly empty) argument
+// - Any other ${...} form, such as ${NAME:-default}, is an error, as is a
+// reference to a variable that is not set
+//
+// Parameters:
+// - s: The command line, e.g. "migrate -database ${DATABASE_URL} up"
+// - lookup: Returns a variable's value and whether it is set; nil selects
+// os.LookupEnv
+//
+// Returns:
+// - argv, with the command name first
+// - An error for anything ParseCommandLine rejects, an unsupported ${...}
+// form, or an unset variable (named in the error); values are never included
+func ExpandCommandLine(s string, lookup func(name string) (string, bool)) ([]string, error) {
+	if lookup == nil {
+		lookup = os.LookupEnv
+	}
+	return parseCommandLine(s, lookup)
+}
+
+// parseCommandLine checks the text of s, splits it, expanding variables when
+// lookup is not nil, and validates the arguments.
+func parseCommandLine(s string, lookup func(string) (string, bool)) ([]string, error) {
 	if !utf8.ValidString(s) {
 		return nil, fmt.Errorf("%w: invalid UTF-8", errCommandLineInvalidText)
 	}
 	for _, r := range s {
-		if unicode.IsControl(r) && !unicode.IsSpace(r) {
+		if unicode.IsControl(r) && r != '\t' && r != '\n' && r != '\r' {
 			return nil, fmt.Errorf("%w: control character %U", errCommandLineInvalidText, r)
 		}
 	}
 
-	args, err := splitCommandLine(s)
+	scanner := &commandLineScanner{runes: []rune(s), lookup: lookup}
+	args, err := scanner.split()
 	if err != nil {
 		return nil, err
 	}
@@ -98,81 +146,234 @@ func ParseCommandLine(s string) ([]string, error) {
 		return nil, errCommandLineEmpty
 	}
 	if args[0] == "" || strings.Contains(args[0], "..") {
-		return nil, fmt.Errorf("%w: command name %q must be non-empty and must not contain \"..\"",
-			errCommandLineRejectedArg, args[0])
+		return nil, fmt.Errorf("%w: the command name must be non-empty and must not contain \"..\"", errCommandLineRejectedArg)
 	}
 	for i, arg := range args {
-		if err := exec.ValidateCommandArg(arg); err != nil {
-			return nil, fmt.Errorf("%w: argument %d %q: %w", errCommandLineRejectedArg, i+1, arg, err)
+		if err := validateConfiguredArg(arg); err != nil {
+			return nil, fmt.Errorf("%w: argument %d: %w", errCommandLineRejectedArg, i+1, err)
 		}
 	}
 	return args, nil
 }
 
-// splitCommandLine tokenizes s by the rules documented on ParseCommandLine.
-func splitCommandLine(s string) ([]string, error) {
-	var (
-		args    []string
-		current strings.Builder
-		started bool // a token has begun, so "" and '' produce empty arguments
-		quote   rune // the open quote character, or 0
-	)
-	runes := []rune(s)
-	for i := 0; i < len(runes); i++ {
-		r := runes[i]
-		switch {
-		case quote == '\'':
-			if r == '\'' {
-				quote = 0
-			} else {
-				current.WriteRune(r)
-			}
-		case quote == '"':
-			switch {
-			case r == '"':
-				quote = 0
-			case r == '\\' && i+1 < len(runes) && (runes[i+1] == '"' || runes[i+1] == '\\'):
-				i++
-				current.WriteRune(runes[i])
-			default:
-				current.WriteRune(r)
-			}
-		case r == '\'' || r == '"':
-			quote = r
-			started = true
-		case r == '\\':
-			if i+1 >= len(runes) {
-				return nil, errCommandLineTrailingEsc
-			}
-			i++
-			current.WriteRune(runes[i])
-			started = true
-		case unicode.IsSpace(r):
-			if started {
-				args = append(args, current.String())
-				current.Reset()
-				started = false
-			}
+// validateConfiguredArg checks one argument of a configured command.
+func validateConfiguredArg(arg string) error {
+	if strings.ContainsFunc(arg, func(r rune) bool { return unicode.IsControl(r) && r != '\t' }) {
+		return errCommandArgControlChar
+	}
+	return exec.ValidateCommandArg(arg)
+}
+
+// Characters a backslash escapes outside quotes and inside double quotes.
+const (
+	unquotedEscapes     = " \t\n\r'\"\\$"
+	doubleQuotedEscapes = "\"\\$"
+)
+
+// commandLineScanner splits one command line into arguments.
+type commandLineScanner struct {
+	runes   []rune
+	pos     int
+	lookup  func(string) (string, bool) // nil leaves $ literal
+	args    []string
+	current strings.Builder
+	started bool // an argument has begun, so "" and '' produce empty arguments
+}
+
+// split tokenizes the whole line.
+func (sc *commandLineScanner) split() ([]string, error) {
+	for sc.pos < len(sc.runes) {
+		r := sc.next()
+		var err error
+		switch r {
+		case ' ', '\t', '\n', '\r':
+			sc.endArg()
+		case '\'':
+			err = sc.singleQuoted()
+		case '"':
+			err = sc.doubleQuoted()
+		case '\\':
+			sc.backslash(unquotedEscapes)
+		case '$':
+			err = sc.dollar()
 		default:
-			current.WriteRune(r)
-			started = true
+			sc.write(r)
+		}
+		if err != nil {
+			return nil, err
 		}
 	}
-	if quote != 0 {
-		return nil, fmt.Errorf("%w: missing closing %c", errCommandLineUnterminated, quote)
+	sc.endArg()
+	return sc.args, nil
+}
+
+// next consumes and returns the next rune.
+func (sc *commandLineScanner) next() rune {
+	r := sc.runes[sc.pos]
+	sc.pos++
+	return r
+}
+
+// hasPrefix reports whether the unconsumed input starts with s.
+func (sc *commandLineScanner) hasPrefix(s string) bool {
+	return strings.HasPrefix(string(sc.runes[sc.pos:min(sc.pos+len(s), len(sc.runes))]), s)
+}
+
+// write appends r to the current argument.
+func (sc *commandLineScanner) write(r rune) {
+	sc.current.WriteRune(r)
+	sc.started = true
+}
+
+// endArg finishes the current argument, if one has begun.
+func (sc *commandLineScanner) endArg() {
+	if sc.started {
+		sc.args = append(sc.args, sc.current.String())
+		sc.current.Reset()
+		sc.started = false
 	}
-	if started {
-		args = append(args, current.String())
+}
+
+// backslash handles a backslash that was just consumed. A backslash-newline
+// (LF or CRLF) is a line continuation and disappears; before a character in
+// escapable the backslash keeps that character literally; otherwise the
+// backslash itself is literal.
+func (sc *commandLineScanner) backslash(escapable string) {
+	switch {
+	case sc.hasPrefix("\n"):
+		sc.pos++
+	case sc.hasPrefix("\r\n"):
+		sc.pos += 2
+	case sc.pos < len(sc.runes) && strings.ContainsRune(escapable, sc.runes[sc.pos]):
+		sc.write(sc.next())
+	default:
+		sc.write('\\')
 	}
-	return args, nil
+}
+
+// singleQuoted consumes a single-quoted piece; the opening quote is consumed.
+func (sc *commandLineScanner) singleQuoted() error {
+	sc.started = true
+	for sc.pos < len(sc.runes) {
+		r := sc.next()
+		if r == '\'' {
+			return nil
+		}
+		sc.write(r)
+	}
+	return fmt.Errorf("%w: missing closing '", errCommandLineUnterminated)
+}
+
+// doubleQuoted consumes a double-quoted piece; the opening quote is consumed.
+func (sc *commandLineScanner) doubleQuoted() error {
+	sc.started = true
+	for sc.pos < len(sc.runes) {
+		r := sc.next()
+		switch r {
+		case '"':
+			return nil
+		case '\\':
+			sc.backslash(doubleQuotedEscapes)
+		case '$':
+			if err := sc.dollar(); err != nil {
+				return err
+			}
+		default:
+			sc.write(r)
+		}
+	}
+	return fmt.Errorf("%w: missing closing \"", errCommandLineUnterminated)
+}
+
+// dollar handles a $ that was just consumed.
+func (sc *commandLineScanner) dollar() error {
+	if sc.lookup == nil || sc.pos >= len(sc.runes) {
+		sc.write('$')
+		return nil
+	}
+	switch r := sc.runes[sc.pos]; {
+	case r == '$':
+		sc.pos++
+		sc.write('$')
+		return nil
+	case r == '{':
+		end := sc.pos + 1
+		for end < len(sc.runes) && sc.runes[end] != '}' {
+			end++
+		}
+		if end == len(sc.runes) {
+			return fmt.Errorf("%w: missing } after ${", errCommandLineBadVariable)
+		}
+		name := string(sc.runes[sc.pos+1 : end])
+		if !envNamePattern.MatchString(name) {
+			return fmt.Errorf("%w: only ${NAME} is expanded, not ${%s}", errCommandLineBadVariable, name)
+		}
+		sc.pos = end + 1
+		return sc.expand(name)
+	case r == '_' || isASCIILetter(r):
+		start := sc.pos
+		for sc.pos < len(sc.runes) && isEnvNameRune(sc.runes[sc.pos]) {
+			sc.pos++
+		}
+		return sc.expand(string(sc.runes[start:sc.pos]))
+	default:
+		sc.write('$')
+		return nil
+	}
+}
+
+// expand appends the value of variable name to the current argument.
+func (sc *commandLineScanner) expand(name string) error {
+	value, ok := sc.lookup(name)
+	if !ok {
+		return fmt.Errorf("%w: %s", errCommandLineUnsetVariable, name)
+	}
+	sc.current.WriteString(value)
+	sc.started = true
+	return nil
+}
+
+// isASCIILetter reports whether r is an ASCII letter.
+func isASCIILetter(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')
+}
+
+// isEnvNameRune reports whether r may appear in a variable name after its
+// first character.
+func isEnvNameRune(r rune) bool {
+	return r == '_' || isASCIILetter(r) || (r >= '0' && r <= '9')
+}
+
+// envLookup returns a lookup over KEY=VALUE entries in which later entries
+// win, matching how a child process sees duplicate names. Names compare
+// case-insensitively on Windows, as they do there.
+func envLookup(entries []string) func(string) (string, bool) {
+	key := func(name string) string {
+		if runtime.GOOS == OSWindows {
+			return strings.ToUpper(name)
+		}
+		return name
+	}
+	values := make(map[string]string, len(entries))
+	for _, entry := range entries {
+		if name, value, ok := strings.Cut(entry, "="); ok && name != "" {
+			values[key(name)] = value
+		}
+	}
+	return func(name string) (string, bool) {
+		value, ok := values[key(name)]
+		return value, ok
+	}
 }
 
 // RunConfiguredCommand runs the command line of a user setting directly (no
 // shell), streaming its output.
 //
 // This function performs the following steps:
-// - Parses cmd.Line with ParseCommandLine
 // - Validates cmd.Env entries as NAME=value with a portable name
+// - Splits cmd.Line with ExpandCommandLine, expanding $NAME and ${NAME} from
+// the environment the command will get: the inherited environment with
+// cmd.Env applied on top
 // - Runs argv in cmd.Dir with cmd.Env appended to the inherited environment,
 // under cmd.Timeout when it is positive
 //
@@ -182,8 +383,10 @@ func splitCommandLine(s string) ([]string, error) {
 //
 // Returns:
 // - nil when the command exits successfully
-// - An error that names cmd.Setting for an invalid line, invalid environment,
-// timeout, cancellation, or non-zero exit
+// - An error that names cmd.Setting for an invalid line, an unset variable,
+// invalid environment, timeout, cancellation, or non-zero exit. Errors name
+// the command but never include its arguments, which may hold expanded
+// secrets such as a database URL.
 //
 // Side Effects:
 // - Runs an external program chosen by the user's configuration
@@ -191,12 +394,12 @@ func RunConfiguredCommand(ctx context.Context, cmd ConfiguredCommand) error {
 	if strings.TrimSpace(cmd.Setting) == "" {
 		return errCommandSettingRequired
 	}
-	argv, err := ParseCommandLine(cmd.Line)
+	if err := validateEnvEntries(cmd.Env); err != nil {
+		return fmt.Errorf("invalid environment for %s: %w", cmd.Setting, err)
+	}
+	argv, err := ExpandCommandLine(cmd.Line, envLookup(append(os.Environ(), cmd.Env...)))
 	if err != nil {
 		return fmt.Errorf("invalid %s: %w", cmd.Setting, err)
-	}
-	if err = validateEnvEntries(cmd.Env); err != nil {
-		return fmt.Errorf("invalid environment for %s: %w", cmd.Setting, err)
 	}
 	if cmd.Timeout < 0 {
 		return fmt.Errorf("%s: %w (got %s)", cmd.Setting, errCommandTimeoutNegative, cmd.Timeout)
@@ -222,6 +425,11 @@ func RunConfiguredCommand(ctx context.Context, cmd ConfiguredCommand) error {
 		return nil
 	}
 
+	// The executor's error lists every argument; keep only its cause (exit
+	// status, signal, or a missing executable) so expanded values stay out of logs.
+	if cause := errors.Unwrap(err); cause != nil {
+		err = cause
+	}
 	if cmd.Timeout > 0 {
 		err = wrapTimeoutError(err, runCtx, CommandContext{Name: argv[0], Dir: cmd.Dir, Timeout: cmd.Timeout})
 	} else if ctxErr := runCtx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {

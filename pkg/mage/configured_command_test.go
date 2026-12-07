@@ -34,6 +34,18 @@ func TestParseCommandLine(t *testing.T) {
 		{name: "relative command", line: "./bin/migrate -path db/migrations", want: []string{"./bin/migrate", "-path", "db/migrations"}},
 		{name: "unicode", line: "tool 'héllo wörld'", want: []string{"tool", "héllo wörld"}},
 		{name: "regex pipe is allowed", line: "tool --match 'a|b.*'", want: []string{"tool", "--match", "a|b.*"}},
+		{name: "line continuation", line: "migrate \\\n  -path db up", want: []string{"migrate", "-path", "db", "up"}},
+		{name: "CRLF line continuation", line: "migrate \\\r\n  up", want: []string{"migrate", "up"}},
+		{name: "continuation inside a word", line: "mig\\\nrate up", want: []string{"migrate", "up"}},
+		{name: "continuation in double quotes", line: "tool \"a\\\nb\"", want: []string{"tool", "ab"}},
+		{name: "CRLF separates", line: "tool\r\nup", want: []string{"tool", "up"}},
+		{name: "non-breaking space is not a separator", line: "tool\u00a0arg", want: []string{"tool\u00a0arg"}},
+		{name: "windows path keeps backslashes", line: `C:\tools\migrate.exe up`, want: []string{`C:\tools\migrate.exe`, "up"}},
+		{name: "escaped dollar", line: `tool \$HOME`, want: []string{"tool", "$HOME"}},
+		{name: "escaped backslash", line: `tool a\\b`, want: []string{"tool", `a\b`}},
+		{name: "trailing backslash is literal", line: `tool dir\`, want: []string{"tool", `dir\`}},
+		{name: "double quotes keep other backslashes", line: `tool "C:\tools\x"`, want: []string{"tool", `C:\tools\x`}},
+		{name: "dollar is literal without expansion", line: "tool $$ $1 a$", want: []string{"tool", "$$", "$1", "a$"}},
 	}
 
 	for _, tt := range tests {
@@ -43,6 +55,92 @@ func TestParseCommandLine(t *testing.T) {
 			assert.Equal(t, tt.want, got)
 		})
 	}
+}
+
+func TestExpandCommandLine(t *testing.T) {
+	vars := map[string]string{
+		"DATABASE_URL": "postgres://u:p w@localhost:5432/db?sslmode=disable",
+		"A":            "1",
+		"B":            "two words",
+		"EMPTY":        "",
+		"QUOTE":        `it's "x"`,
+	}
+	lookup := func(name string) (string, bool) {
+		value, ok := vars[name]
+		return value, ok
+	}
+
+	tests := []struct {
+		name string
+		line string
+		want []string
+	}{
+		{name: "braced reference", line: "migrate -database ${DATABASE_URL} up", want: []string{"migrate", "-database", vars["DATABASE_URL"], "up"}},
+		{name: "plain reference", line: "migrate -database $DATABASE_URL up", want: []string{"migrate", "-database", vars["DATABASE_URL"], "up"}},
+		{name: "no word splitting", line: "tool $B", want: []string{"tool", "two words"}},
+		{name: "quotes in a value stay literal", line: "tool $QUOTE", want: []string{"tool", `it's "x"`}},
+		{name: "references join", line: "tool $A$A ${A}_x x${A}", want: []string{"tool", "11", "1_x", "x1"}},
+		{name: "double quotes expand", line: `tool "a $A b"`, want: []string{"tool", "a 1 b"}},
+		{name: "single quotes do not expand", line: `tool '$A ${A}'`, want: []string{"tool", "$A ${A}"}},
+		{name: "escaped dollar does not expand", line: `tool \$A "\$A"`, want: []string{"tool", "$A", "$A"}},
+		{name: "double dollar is a dollar", line: "tool $$A $$", want: []string{"tool", "$A", "$"}},
+		{name: "dollar without a name stays", line: "tool $1 a$ $- $/x", want: []string{"tool", "$1", "a$", "$-", "$/x"}},
+		{name: "an empty variable keeps its argument", line: "tool $EMPTY x", want: []string{"tool", "", "x"}},
+		{name: "name ends at the first other character", line: "tool $A.sql $A-b", want: []string{"tool", "1.sql", "1-b"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := ExpandCommandLine(tt.line, lookup)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+
+	t.Run("unset variable names the variable", func(t *testing.T) {
+		_, err := ExpandCommandLine("migrate -database ${MISSING_URL} up", lookup)
+		require.ErrorIs(t, err, errCommandLineUnsetVariable)
+		assert.Contains(t, err.Error(), "MISSING_URL")
+	})
+
+	for _, line := range []string{"tool ${A:-x}", "tool ${A", "tool ${}", "tool ${1A}", "tool ${A B}"} {
+		t.Run("rejects "+line, func(t *testing.T) {
+			_, err := ExpandCommandLine(line, lookup)
+			require.ErrorIs(t, err, errCommandLineBadVariable)
+		})
+	}
+
+	t.Run("expanded values are validated but never echoed", func(t *testing.T) {
+		secret := map[string]string{"SECRET": "hunter2\x07"}
+		_, err := ExpandCommandLine("tool $SECRET", func(name string) (string, bool) {
+			value, ok := secret[name]
+			return value, ok
+		})
+		require.ErrorIs(t, err, errCommandLineRejectedArg)
+		assert.NotContains(t, err.Error(), "hunter2")
+		assert.Contains(t, err.Error(), "argument 2")
+	})
+
+	t.Run("nil lookup reads the process environment", func(t *testing.T) {
+		t.Setenv("MAGE_X_TEST_EXPAND_VALUE", "from-env")
+		got, err := ExpandCommandLine("tool ${MAGE_X_TEST_EXPAND_VALUE}", nil)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"tool", "from-env"}, got)
+	})
+}
+
+func TestEnvLookupLaterEntriesWin(t *testing.T) {
+	lookup := envLookup([]string{"A=1", "B=x=y", "A=2", "=C:=C:\\", "NOEQUALS"})
+
+	value, ok := lookup("A")
+	assert.True(t, ok)
+	assert.Equal(t, "2", value)
+
+	value, ok = lookup("B")
+	assert.True(t, ok)
+	assert.Equal(t, "x=y", value)
+
+	_, ok = lookup("NOEQUALS")
+	assert.False(t, ok)
 }
 
 func TestParseCommandLineRejects(t *testing.T) {
@@ -55,10 +153,12 @@ func TestParseCommandLineRejects(t *testing.T) {
 		{name: "whitespace only", line: " \t\n ", wantErr: errCommandLineEmpty},
 		{name: "unterminated single quote", line: "tool 'abc", wantErr: errCommandLineUnterminated},
 		{name: "unterminated double quote", line: `tool "abc`, wantErr: errCommandLineUnterminated},
-		{name: "trailing backslash", line: `tool abc\`, wantErr: errCommandLineTrailingEsc},
 		{name: "invalid UTF-8", line: "tool \xff", wantErr: errCommandLineInvalidText},
 		{name: "NUL byte", line: "tool a\x00b", wantErr: errCommandLineInvalidText},
 		{name: "control character", line: "tool a\x07b", wantErr: errCommandLineInvalidText},
+		{name: "vertical tab", line: "tool a\vb", wantErr: errCommandLineInvalidText},
+		{name: "C1 control character", line: "tool a\u0085b", wantErr: errCommandLineInvalidText},
+		{name: "quoted newline in an argument", line: "tool 'a\nb'", wantErr: errCommandLineRejectedArg},
 		{name: "command separator", line: "tool a;b", wantErr: errCommandLineRejectedArg},
 		{name: "separate semicolon", line: "tool a ; rm -rf /", wantErr: errCommandLineRejectedArg},
 		{name: "and chain", line: "tool && rm", wantErr: errCommandLineRejectedArg},
@@ -81,10 +181,11 @@ func TestParseCommandLineRejects(t *testing.T) {
 	}
 }
 
-func TestParseCommandLineNamesRejectedArgument(t *testing.T) {
+func TestParseCommandLineNamesRejectedArgumentByPosition(t *testing.T) {
 	_, err := ParseCommandLine("migrate up 'a;b'")
 	require.ErrorIs(t, err, errCommandLineRejectedArg)
-	assert.Contains(t, err.Error(), `argument 3 "a;b"`)
+	assert.Contains(t, err.Error(), "argument 3")
+	assert.NotContains(t, err.Error(), "a;b", "argument values may hold secrets and are not echoed")
 }
 
 func TestRunConfiguredCommandStreamsOutput(t *testing.T) {
@@ -194,6 +295,55 @@ func TestRunConfiguredCommandReportsFailedCommand(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), testCommandSetting+` command "go" failed`)
 	assert.NotEmpty(t, stderr.String(), "the command's stderr is streamed to the caller")
+}
+
+func TestRunConfiguredCommandExpandsFromChildEnvironment(t *testing.T) {
+	// cmd.Env is applied on top of the inherited environment, so it wins.
+	t.Setenv("MAGE_X_TEST_WHICH", "GOARCH")
+
+	var stdout bytes.Buffer
+	err := RunConfiguredCommand(t.Context(), ConfiguredCommand{
+		Setting: testCommandSetting,
+		Line:    "go env ${MAGE_X_TEST_WHICH}",
+		Env:     []string{"MAGE_X_TEST_WHICH=GOOS"},
+		Stdout:  &stdout,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, runtime.GOOS, strings.TrimSpace(stdout.String()))
+
+	stdout.Reset()
+	err = RunConfiguredCommand(t.Context(), ConfiguredCommand{
+		Setting: testCommandSetting,
+		Line:    "go env $MAGE_X_TEST_WHICH",
+		Stdout:  &stdout,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, runtime.GOARCH, strings.TrimSpace(stdout.String()), "the inherited environment is used too")
+}
+
+func TestRunConfiguredCommandReportsUnsetVariable(t *testing.T) {
+	err := RunConfiguredCommand(t.Context(), ConfiguredCommand{
+		Setting: testCommandSetting,
+		Line:    "migrate -database ${MAGE_X_TEST_UNSET_DATABASE_URL} up",
+	})
+	require.ErrorIs(t, err, errCommandLineUnsetVariable)
+	assert.Contains(t, err.Error(), "invalid "+testCommandSetting)
+	assert.Contains(t, err.Error(), "MAGE_X_TEST_UNSET_DATABASE_URL")
+}
+
+func TestRunConfiguredCommandKeepsArgumentsOutOfErrors(t *testing.T) {
+	err := RunConfiguredCommand(t.Context(), ConfiguredCommand{
+		Setting: testCommandSetting,
+		Line:    "go definitely-not-a-go-subcommand ${MAGE_X_TEST_SECRET}",
+		Env:     []string{"MAGE_X_TEST_SECRET=hunter2"},
+		Stdout:  &bytes.Buffer{},
+		Stderr:  &bytes.Buffer{},
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), testCommandSetting+` command "go" failed`)
+	assert.Contains(t, err.Error(), "exit status")
+	assert.NotContains(t, err.Error(), "hunter2")
+	assert.NotContains(t, err.Error(), "definitely-not-a-go-subcommand")
 }
 
 func TestRunConfiguredCommandEnforcesTimeout(t *testing.T) {

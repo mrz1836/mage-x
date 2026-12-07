@@ -609,6 +609,23 @@ export MAGE_X_BASE_REF="origin/main"                # comparison base for change
 > root is a symlink. A pull request therefore cannot make a check print another file,
 > such as `.git/config`, by linking to it.
 
+> **Command settings.** Settings that hold a command line, such as the command a
+> database check uses to apply migrations, are run directly and never through a shell.
+> The line is split the way a POSIX shell splits words: spaces, tabs, and newlines
+> separate arguments; `'single quotes'` keep everything literally; `"double quotes"`
+> keep everything except `\"`, `\\`, and `\$`; outside quotes a backslash escapes only
+> whitespace, quotes, `\`, and `$` (so `C:\tools\migrate.exe` stays as written), and a
+> backslash at the end of a line continues the command on the next line.
+> `$NAME` and `${NAME}` are replaced by the variable's value from the environment the
+> command receives, outside quotes and inside double quotes, for example
+> `migrate -path db/migrations -database ${DATABASE_URL} up`. A value is never split:
+> each argument stays one argument even when the value contains spaces. `$$` is a
+> literal `$`, single quotes and `\$` prevent expansion, any other `${...}` form is
+> rejected, and a reference to an unset variable is an error that names it. Shell
+> syntax such as pipes, `;`, `&&`, `` ` ``, `$(...)`, and redirection is rejected, as
+> are control characters other than tab. Error messages name the command but never
+> repeat its arguments, which may contain expanded secrets.
+
 ### Legacy Environment Variables
 
 For backward compatibility, these variables are also supported:
