@@ -203,6 +203,15 @@ func TestMigrationsLintWithRealSquawk(t *testing.T) {
 		assert.NotContains(t, out, "no problems")
 	})
 
+	t.Run("excluded_paths covering some files is counted", func(t *testing.T) {
+		writeSquawkConfig(t, repo, "excluded_paths = [\"db/migrations/002_index_and_type.sql\"]\n")
+
+		out, err := lintWithOutput(t, "all=true")
+		require.NoError(t, err)
+		assert.Contains(t, out, "migrations:lint: squawk checked 1 of 2 migration file(s); 1 excluded by excluded_paths in the squawk config\n")
+		assert.Contains(t, out, "migrations:lint: squawk found no problems in 1 migration file(s)\n")
+	})
+
 	// The subtests below commit more migrations, so they run last and select
 	// their files with MAGE_X_MIGRATION_PATHS and all=true.
 	t.Run("pg_version in .squawk.toml wins over the image tag", func(t *testing.T) {
@@ -221,13 +230,16 @@ func TestMigrationsLintWithRealSquawk(t *testing.T) {
 	t.Run("glob characters in file names lint the named file", func(t *testing.T) {
 		t.Setenv(mage.EnvMigrationPaths, "db/migrations/0003_*.sql")
 		repo.commit(t, map[string]string{
-			"db/migrations/0003_[x].sql": unsafeMigration,
-			"db/migrations/0003_x.sql":   safeMigration,
+			"db/migrations/0003_[x].sql":   unsafeMigration,
+			"db/migrations/0003_x.sql":     safeMigration,
+			"db/migrations/0003_a>b;c.sql": safeMigration,
 		})
 
 		out, err := lintWithOutput(t, "all=true")
 		require.Error(t, err)
 		assert.Contains(t, out, "db/migrations/0003_[x].sql:2:1: error: [squawk/require-concurrent-index-creation]",
 			"without escaping, squawk would read 0003_[x].sql as a pattern and lint 0003_x.sql instead")
+		assert.Contains(t, out, "  db/migrations/0003_a>b;c.sql\n", "shell metacharacters in a name are passed to squawk as written")
+		assert.Contains(t, out, "squawk found 7 problem(s) in 1 migration file(s)", "only the unsafe file has problems")
 	})
 }

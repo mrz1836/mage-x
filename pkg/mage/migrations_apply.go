@@ -59,6 +59,11 @@ type migratePhaseResult struct {
 	// diff is the schema diff of a failed schema comparison.
 	diff string
 
+	// cleanupErr is a failure to remove the upgrade's temporary worktree
+	// that did not fail the phase; it fails the run only when nothing else
+	// does.
+	cleanupErr error
+
 	duration time.Duration
 	err      error
 }
@@ -121,6 +126,10 @@ type migratePlan struct {
 	upgradeRef string
 	skipNotice string
 	skipDetail string
+
+	// skipWarning makes skipNotice a warning: the clone is shallow, so the
+	// missing tag is probably missing history, not a missing release.
+	skipWarning bool
 }
 
 // migrationsApplier carries the side-effecting dependencies of
@@ -131,14 +140,18 @@ type migrationsApplier struct {
 	dial          func(ctx context.Context, address string, timeout time.Duration) error
 	createDB      func(ctx context.Context, cfg PostgresConfig, name string) error
 	dropDB        func(ctx context.Context, cfg PostgresConfig, name string) error
+	execSQL       func(ctx context.Context, cfg PostgresConfig, db string, r io.Reader) error
 	countTables   func(ctx context.Context, cfg PostgresConfig, db string) (int, error)
-	dumpSchema    func(ctx context.Context, cfg PostgresConfig, db string) (string, error)
+	dumpSchema    func(ctx context.Context, cfg PostgresConfig, db string, exclude []string) (string, error)
 	runCommand    func(ctx context.Context, cmd ConfiguredCommand) error
 	pathPrefix    func(ctx context.Context) (string, error)
 	resolveBase   func(ctx context.Context) (BaseRef, bool, error)
 	resolveCommit func(ctx context.Context, ref string) (string, error)
 	latestTag     func(ctx context.Context, ref string) (string, bool, error)
+	isShallow     func(ctx context.Context) (bool, error)
 	withWorktree  func(ctx context.Context, ref string, fn func(dir string) error) error
+	stat          func(path string) (os.FileInfo, error)
+	expandGlobs   func(root string, patterns []string) ([]string, error)
 	now           func() time.Time
 
 	// out receives progress and the command's stdout, emits notices, and
@@ -155,6 +168,7 @@ func newMigrationsApplier() *migrationsApplier {
 		dial:          probePostgres,
 		createDB:      CreateDatabase,
 		dropDB:        DropDatabase,
+		execSQL:       ExecSQL,
 		countTables:   ops.countUserTables,
 		dumpSchema:    ops.dumpSchema,
 		runCommand:    RunConfiguredCommand,
@@ -162,7 +176,10 @@ func newMigrationsApplier() *migrationsApplier {
 		resolveBase:   ResolveBaseRef,
 		resolveCommit: resolveCommit,
 		latestTag:     LatestReleaseTag,
+		isShallow:     isShallowRepository,
 		withWorktree:  WithWorktree,
+		stat:          os.Stat,
+		expandGlobs:   ExpandGlobs,
 		now:           time.Now,
 		out:           defaultActionsOutput(),
 		stderr:        os.Stderr,
@@ -198,7 +215,15 @@ func (a *migrationsApplier) apply(ctx context.Context, cfg migrateApplyConfig) (
 
 	a.printSummary(results)
 	summaryErr := a.out.appendStepSummary(migrationsApplySummary(results))
-	return errors.Join(migratePhasesError(results), summaryErr)
+
+	// A worktree that could not be removed does not make a phase fail, but it
+	// still fails the run when nothing else did, so it gets cleaned up.
+	phasesErr := migratePhasesError(results)
+	if phasesErr == nil && upgrade.cleanupErr != nil {
+		phasesErr = fmt.Errorf("migrations:apply: every phase passed, but removing the worktree of %s failed: %w",
+			plan.upgradeRef, upgrade.cleanupErr)
+	}
+	return errors.Join(phasesErr, summaryErr)
 }
 
 // plan resolves the repository prefix and the upgrade starting point, so a
@@ -249,20 +274,29 @@ func (a *migrationsApplier) plan(ctx context.Context, cfg migrateApplyConfig) (m
 	// the upgrade check apply HEAD's migrations twice, so the search starts
 	// below HEAD. A base other than HEAD is an ancestor, so no tag reachable
 	// from it can point at HEAD.
+	searchable := true
 	if from == head {
-		parent, hasParent := a.parentOfHEAD(ctx)
-		if !hasParent {
+		from, searchable = a.parentOfHEAD(ctx)
+	}
+	if searchable {
+		tag, found, tagErr := a.latestTag(ctx, from)
+		if tagErr != nil {
+			return migratePlan{}, fmt.Errorf("migrations:apply: find the latest release tag: %w", tagErr)
+		}
+		if found {
+			plan.upgradeRef = tag
+			a.logf("upgrade check starts from %s, the latest release tag reachable from %s", tag, searchedFrom)
 			return plan, nil
 		}
-		from = parent
 	}
-	tag, found, err := a.latestTag(ctx, from)
-	if err != nil {
-		return migratePlan{}, fmt.Errorf("migrations:apply: find the latest release tag: %w", err)
-	}
-	if found {
-		plan.upgradeRef = tag
-		a.logf("upgrade check starts from %s, the latest release tag reachable from %s", tag, searchedFrom)
+
+	// In a shallow clone, the parent of HEAD and the release tags are usually
+	// just not fetched, which deserves a warning rather than a notice. When git
+	// cannot tell, the plain notice stays.
+	if shallow, shallowErr := a.isShallow(ctx); shallowErr == nil && shallow {
+		plan.skipWarning = true
+		plan.skipNotice = migrationsApplyPrefix + "no release tag found; skipping upgrade check: this is a shallow clone, so the " +
+			"history and tags it needs are probably missing; fetch them, e.g. actions/checkout with fetch-depth: 0"
 	}
 	return plan, nil
 }
@@ -292,14 +326,14 @@ func (a *migrationsApplier) runFresh(ctx context.Context, pg PostgresConfig, cfg
 	start := a.now()
 
 	step := "preparing " + MigrateFreshDatabase
-	err := a.recreate(ctx, pg, MigrateFreshDatabase, scratch)
+	baseline, err := a.recreate(ctx, pg, MigrateFreshDatabase, scratch)
 	if err == nil {
 		step = "running " + EnvMigrateCommand
 		err = a.migrate(ctx, pg, cfg, pg.RepoRoot, migrateHEAD, MigrateFreshDatabase)
 	}
 	if err == nil {
 		step = migrateCheckStep
-		err = a.requireTables(ctx, pg, MigrateFreshDatabase)
+		err = a.requireTables(ctx, pg, MigrateFreshDatabase, baseline, "")
 	}
 	recordMigrateErr(&result, step, err)
 	return a.finish(result, start)
@@ -316,7 +350,11 @@ func (a *migrationsApplier) upgradePhase(ctx context.Context, pg PostgresConfig,
 	case cfg.freshOnly:
 		return migratePhaseResult{name: migratePhaseUpgrade, status: migrateSkipped, detail: "fresh-only=true"}
 	case plan.upgradeRef == "":
-		a.notice(plan.skipNotice)
+		if plan.skipWarning {
+			a.warn(plan.skipNotice)
+		} else {
+			a.notice(plan.skipNotice)
+		}
 		return migratePhaseResult{name: migratePhaseUpgrade, status: migrateSkipped, detail: plan.skipDetail}
 	}
 	return a.runUpgrade(ctx, pg, cfg, plan, scratch)
@@ -324,6 +362,12 @@ func (a *migrationsApplier) upgradePhase(ctx context.Context, pg PostgresConfig,
 
 // runUpgrade applies the migrations of plan.upgradeRef, then HEAD's, to one
 // database, so HEAD's migrations are checked against the released schema.
+//
+// A release without migrations (MAGE_X_MIGRATION_PATHS matches nothing
+// there, or the module directory did not exist yet) has nothing to upgrade
+// from, so the phase is skipped with a notice. A failure to remove the
+// worktree is warned about and kept in the result's cleanupErr when nothing
+// else failed; a failed step carries it in its own error instead.
 func (a *migrationsApplier) runUpgrade(ctx context.Context, pg PostgresConfig, cfg migrateApplyConfig, plan migratePlan,
 	scratch *[]string,
 ) migratePhaseResult {
@@ -332,45 +376,98 @@ func (a *migrationsApplier) runUpgrade(ctx context.Context, pg PostgresConfig, c
 	a.heading("%s: the migrations of %s, then HEAD's, on one database (%s)", result.name, ref, MigrateUpgradeDatabase)
 	start := a.now()
 
-	if err := a.recreate(ctx, pg, MigrateUpgradeDatabase, scratch); err != nil {
-		recordMigrateErr(&result, "preparing "+MigrateUpgradeDatabase, err)
-		return a.finish(result, start)
-	}
-
-	var ran bool
-	var oldErr error
+	// The callback reports its outcome through these variables and returns
+	// nil, so the worktree error is only ever the checkout or its cleanup.
+	var (
+		checkedOut bool
+		skip       string
+		step       string
+		stepErr    error
+		baseline   int
+	)
 	worktreeErr := a.withWorktree(ctx, ref, func(dir string) error {
-		ran = true
-		a.logf("step 1/2: the migrations of %s, from a temporary worktree", ref)
-		oldErr = a.migrate(ctx, pg, cfg, filepath.Join(dir, filepath.FromSlash(plan.prefix)), ref, MigrateUpgradeDatabase)
-		return oldErr
+		checkedOut = true
+		releaseDir := filepath.Join(dir, filepath.FromSlash(plan.prefix))
+		if skip = a.releaseWithoutMigrations(releaseDir, ref, plan.prefix, cfg); skip == "" {
+			step, baseline, stepErr = a.applyRelease(ctx, pg, cfg, releaseDir, ref, scratch)
+		}
+		return nil
 	})
-	switch {
-	case !ran:
+	if !checkedOut {
 		recordMigrateErr(&result, "checking out "+ref, worktreeErr)
 		return a.finish(result, start)
-	case oldErr != nil:
-		recordMigrateErr(&result, "applying the migrations of "+ref, worktreeErr)
+	}
+	if worktreeErr != nil {
+		a.warn(fmt.Sprintf("%scould not remove the temporary worktree of %s: %v", migrationsApplyPrefix, ref, worktreeErr))
+	}
+	switch {
+	case stepErr != nil:
+		a.recordWithCleanup(&result, step, stepErr, worktreeErr)
 		return a.finish(result, start)
+	case skip != "":
+		a.notice(fmt.Sprintf("%s%s has no migrations to upgrade from (%s); skipping upgrade check", migrationsApplyPrefix, ref, skip))
+		result.status, result.detail, result.cleanupErr = migrateSkipped, ref+" has no migrations", worktreeErr
+		return result
 	}
 
-	// The old migrations applied; a worktree error now can only be its
-	// cleanup, which must not hide the result of step 2.
 	a.logf("step 2/2: HEAD's migrations on top of %s", ref)
-	step := "applying HEAD's migrations on top of " + ref
+	step = "applying HEAD's migrations on top of " + ref
 	err := a.migrate(ctx, pg, cfg, pg.RepoRoot, migrateHEAD, MigrateUpgradeDatabase)
 	if err == nil {
 		step = migrateCheckStep
-		err = a.requireTables(ctx, pg, MigrateUpgradeDatabase)
+		err = a.requireTables(ctx, pg, MigrateUpgradeDatabase, baseline, "")
 	}
-	switch {
-	case err != nil && worktreeErr != nil:
-		err = errors.Join(err, worktreeErr)
-	case worktreeErr != nil:
-		step, err = "removing the worktree of "+ref, worktreeErr
+	if err != nil {
+		a.recordWithCleanup(&result, step, err, worktreeErr)
+		return a.finish(result, start)
 	}
-	recordMigrateErr(&result, step, err)
+	result.cleanupErr = worktreeErr
 	return a.finish(result, start)
+}
+
+// releaseWithoutMigrations returns why the release checked out at
+// releaseDir has no migrations to upgrade from, or "" when it has some.
+func (a *migrationsApplier) releaseWithoutMigrations(releaseDir, ref, prefix string, cfg migrateApplyConfig) string {
+	if info, err := a.stat(releaseDir); err != nil || !info.IsDir() {
+		return "its tree has no " + prefix + " directory"
+	}
+	files, err := a.expandGlobs(releaseDir, cfg.patterns)
+	if err == nil && len(files) == 0 {
+		return fmt.Sprintf("%s=%s matches no files at %s", EnvMigrationPaths, cfg.paths, ref)
+	}
+	return ""
+}
+
+// applyRelease is step 1 of the upgrade check: it prepares the upgrade
+// database and runs the command at the release. It returns the step that
+// failed, if any, and the table count of the empty database.
+func (a *migrationsApplier) applyRelease(ctx context.Context, pg PostgresConfig, cfg migrateApplyConfig, releaseDir, ref string,
+	scratch *[]string,
+) (string, int, error) {
+	baseline, err := a.recreate(ctx, pg, MigrateUpgradeDatabase, scratch)
+	if err != nil {
+		return "preparing " + MigrateUpgradeDatabase, 0, err
+	}
+	a.logf("step 1/2: the migrations of %s, from a temporary worktree", ref)
+	if err = a.migrate(ctx, pg, cfg, releaseDir, ref, MigrateUpgradeDatabase); err != nil {
+		return "applying the migrations of " + ref, 0, err
+	}
+	// Without this check, a release whose command ignores the URL would leave
+	// the database empty and turn step 2 into a second fresh run.
+	if err = a.requireTables(ctx, pg, MigrateUpgradeDatabase, baseline, ref); err != nil {
+		return "checking the scratch database after " + ref, 0, err
+	}
+	return "", baseline, nil
+}
+
+// recordWithCleanup records a failed step and adds a worktree cleanup error,
+// if any, to its reason and error.
+func (a *migrationsApplier) recordWithCleanup(result *migratePhaseResult, step string, err, cleanupErr error) {
+	recordMigrateErr(result, step, err)
+	if cleanupErr != nil {
+		result.reason += "; removing the temporary worktree also failed: " + cleanupErr.Error()
+		result.err = errors.Join(result.err, cleanupErr)
+	}
 }
 
 // schemaPhase compares the schemas the fresh and upgrade phases produced. A
@@ -394,11 +491,14 @@ func (a *migrationsApplier) schemaPhase(ctx context.Context, pg PostgresConfig, 
 	}
 
 	a.heading("%s: the fresh and upgraded schemas must match", result.name)
+	if len(cfg.schemaExclude) > 0 {
+		a.logf("leaving out the migration tools' tables (%s): %s", EnvMigrateSchemaExclude, strings.Join(cfg.schemaExclude, ", "))
+	}
 	start := a.now()
-	freshSchema, err := a.dumpSchema(ctx, pg, MigrateFreshDatabase)
+	freshSchema, err := a.dumpSchema(ctx, pg, MigrateFreshDatabase, cfg.schemaExclude)
 	var upgradedSchema string
 	if err == nil {
-		upgradedSchema, err = a.dumpSchema(ctx, pg, MigrateUpgradeDatabase)
+		upgradedSchema, err = a.dumpSchema(ctx, pg, MigrateUpgradeDatabase, cfg.schemaExclude)
 	}
 	if errors.Is(err, errSchemaDumpUnavailable) {
 		a.notice(fmt.Sprintf("%sskipping the schema comparison: %v", migrationsApplyPrefix, err))
@@ -414,7 +514,7 @@ func (a *migrationsApplier) schemaPhase(ctx context.Context, pg PostgresConfig, 
 	if diff != "" {
 		a.writeRepoText(diff)
 		result.diff = diff
-		recordMigrateErr(&result, "", fmt.Errorf("%w: a released migration was probably edited, which the upgrade does not apply (see the diff above)",
+		recordMigrateErr(&result, "", fmt.Errorf("%w: a released migration was edited, or migrations were applied out of order (see the diff above)",
 			errMigrateSchemaDiffers))
 	}
 	return a.finish(result, start)
@@ -448,27 +548,45 @@ func (a *migrationsApplier) finish(result migratePhaseResult, start time.Time) m
 }
 
 // recreate drops and creates a scratch database, recording it for cleanup
-// first so a partly created database is dropped too.
-func (a *migrationsApplier) recreate(ctx context.Context, pg PostgresConfig, db string, scratch *[]string) error {
+// first so a partly created database is dropped too. It creates
+// MAGE_X_POSTGRES_EXTENSIONS in the new database, as postgres:up and
+// postgres:setup do for the test database (the init SQL is not run: it may
+// create tables, which would defeat the checks), and returns the database's
+// table count at that point, the baseline requireTables compares against.
+func (a *migrationsApplier) recreate(ctx context.Context, pg PostgresConfig, db string, scratch *[]string) (int, error) {
 	*scratch = append(*scratch, db)
 	if err := a.dropDB(ctx, pg, db); err != nil {
-		return err
+		return 0, err
 	}
-	return a.createDB(ctx, pg, db)
+	if err := a.createDB(ctx, pg, db); err != nil {
+		return 0, err
+	}
+	if len(pg.Extensions) > 0 {
+		if err := a.execSQL(ctx, pg, db, strings.NewReader(createExtensionsSQL(pg.Extensions))); err != nil {
+			return 0, fmt.Errorf("create %s in %s: %w", EnvPostgresExtensions, db, err)
+		}
+	}
+	return a.countTables(ctx, pg, db)
 }
 
-// requireTables fails when db holds no tables after the migrate command ran,
-// which means the command did not use the scratch database's URL.
-func (a *migrationsApplier) requireTables(ctx context.Context, pg PostgresConfig, db string) error {
+// requireTables fails when db holds no more tables than when it was created
+// (baseline: template1's tables and the extensions'), which means the
+// migrate command did not use the scratch database's URL. rev names the
+// release the command ran at, or is empty for HEAD.
+func (a *migrationsApplier) requireTables(ctx context.Context, pg PostgresConfig, db string, baseline int, rev string) error {
 	count, err := a.countTables(ctx, pg, db)
 	if err != nil {
 		return err
 	}
-	if count == 0 {
-		return fmt.Errorf("%w in %s; %s must apply the migrations to the database whose URL is in $%s",
-			errMigrateNoTables, db, EnvMigrateCommand, pg.URLEnv)
+	if count > baseline {
+		return nil
 	}
-	return nil
+	if rev != "" {
+		return fmt.Errorf("%w in %s when run at %s; %s must apply the migrations to the database whose URL is in $%s, at %s too",
+			errMigrateNoTables, db, rev, EnvMigrateCommand, pg.URLEnv, rev)
+	}
+	return fmt.Errorf("%w in %s; %s must apply the migrations to the database whose URL is in $%s",
+		errMigrateNoTables, db, EnvMigrateCommand, pg.URLEnv)
 }
 
 // migrate runs MAGE_X_MIGRATE_COMMAND in dir with the URL of db in the
@@ -476,10 +594,29 @@ func (a *migrationsApplier) requireTables(ctx context.Context, pg PostgresConfig
 // URL variable is also added to MAGE_X_ENV_PRESERVE (keeping any names
 // already listed), so a nested magex or another env-file loader the command
 // starts cannot replace the scratch URL with a value from .env or
-// .github/env. A failure comes back as a migrateCommandError with a short
-// reason.
+// .github/env. In GitHub Actions the command's output, which can repeat
+// migration SQL verbatim, is fenced with ::stop-commands:: (its stderr joins
+// its stdout so the fence covers both). A failure comes back as a
+// migrateCommandError with a short reason.
 func (a *migrationsApplier) migrate(ctx context.Context, pg PostgresConfig, cfg migrateApplyConfig, dir, rev, db string) error {
 	a.logf("running `%s` at %s in %s with %s set to database %s", cfg.command, rev, dir, pg.URLEnv, db)
+	stdout, stderr := a.out.out, a.stderr
+	if a.out.inGitHubActions() {
+		token, err := a.out.heredocDelimiter(cfg.command)
+		if err != nil {
+			return fmt.Errorf("fence the output of %s: %w", EnvMigrateCommand, err)
+		}
+		output := &lineTrackingWriter{w: a.out.out}
+		stdout, stderr = output, output
+		a.printf("::stop-commands::%s\n", token)
+		defer func() {
+			// The resume command only counts at the start of a line.
+			if output.midLine {
+				a.printf("\n")
+			}
+			a.printf("::%s::\n", token)
+		}()
+	}
 	err := a.runCommand(ctx, ConfiguredCommand{
 		Setting: EnvMigrateCommand,
 		Line:    cfg.command,
@@ -489,13 +626,33 @@ func (a *migrationsApplier) migrate(ctx context.Context, pg PostgresConfig, cfg 
 			env.EnvPreserve + "=" + appendToNameList(a.out.getenv(env.EnvPreserve), pg.URLEnv),
 		},
 		Timeout: cfg.timeout,
-		Stdout:  a.out.out,
-		Stderr:  a.stderr,
+		Stdout:  stdout,
+		Stderr:  stderr,
 	})
 	if err == nil {
 		return nil
 	}
 	return &migrateCommandError{reason: migrateFailureReason(err, cfg.timeout), err: err}
+}
+
+// lineTrackingWriter forwards writes to w and remembers whether the output so
+// far ends in the middle of a line. os/exec serializes writes when a
+// command's stdout and stderr are the same writer.
+type lineTrackingWriter struct {
+	w       io.Writer
+	midLine bool
+}
+
+// Write forwards p and records whether it ended a line.
+func (l *lineTrackingWriter) Write(p []byte) (int, error) {
+	n, err := l.w.Write(p)
+	if n > 0 {
+		l.midLine = p[n-1] != '\n'
+	}
+	if err != nil {
+		return n, fmt.Errorf("write command output: %w", err)
+	}
+	return n, nil
 }
 
 // migrateFailureReason describes a failed command run in a few words: its
@@ -607,6 +764,13 @@ func (a *migrationsApplier) heading(format string, args ...any) {
 func (a *migrationsApplier) notice(msg string) {
 	if err := a.out.emitAnnotation(AnnotationNotice, Annotation{Message: msg}); err != nil {
 		a.logf("%s", msg)
+	}
+}
+
+// warn writes a warning annotation; a failed write must not fail the check.
+func (a *migrationsApplier) warn(msg string) {
+	if err := a.out.emitAnnotation(AnnotationWarning, Annotation{Message: msg}); err != nil {
+		a.logf("warning: %s", msg)
 	}
 }
 

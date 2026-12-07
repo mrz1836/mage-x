@@ -1,6 +1,8 @@
 package mage
 
 import (
+	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -84,8 +86,99 @@ func TestUnifiedDiffHandlesInsertionsAtTheEdgesAndCapsOutput(t *testing.T) {
 	assert.True(t, strings.HasSuffix(diff, "… 53 more diff line(s)\n"))
 }
 
+// applyUnifiedDiff rebuilds b from a and an uncapped unified diff of the two,
+// checking every hunk header and context line on the way.
+func applyUnifiedDiff(t *testing.T, a []string, diff string) []string {
+	t.Helper()
+	lines := strings.Split(strings.TrimSuffix(diff, "\n"), "\n")
+	require.GreaterOrEqual(t, len(lines), 3)
+	var out []string
+	next := 0
+	for _, line := range lines[2:] {
+		if strings.HasPrefix(line, "@@ ") {
+			var aStart, aLen, bStart, bLen int
+			_, err := fmt.Sscanf(line, "@@ -%d,%d +%d,%d @@", &aStart, &aLen, &bStart, &bLen)
+			require.NoError(t, err, line)
+			for next < aStart-1 {
+				out = append(out, a[next])
+				next++
+			}
+			require.Len(t, out, bStart-1, "hunk header %q starts at the wrong line of b", line)
+			continue
+		}
+		switch line[0] {
+		case ' ':
+			require.Equal(t, a[next], line[1:], "context line")
+			out = append(out, a[next])
+			next++
+		case '-':
+			require.Equal(t, a[next], line[1:], "removed line")
+			next++
+		case '+':
+			out = append(out, line[1:])
+		default:
+			require.Failf(t, "unexpected diff line", "%q", line)
+		}
+	}
+	return append(out, a[next:]...)
+}
+
+func TestUnifiedDiffRoundTrips(t *testing.T) {
+	r := rand.New(rand.NewPCG(1, 2)) //nolint:gosec // G404: deterministic test data
+	for range 3000 {
+		a := make([]string, r.IntN(40))
+		for i := range a {
+			a[i] = "x" + strconv.Itoa(r.IntN(8))
+		}
+		b := append([]string{}, a...)
+		for edits := r.IntN(5); edits > 0; edits-- {
+			switch r.IntN(3) {
+			case 0:
+				if len(b) > 0 {
+					i := r.IntN(len(b))
+					b = append(b[:i], b[i+1:]...)
+				}
+			case 1:
+				i := r.IntN(len(b) + 1)
+				b = append(b[:i], append([]string{"y" + strconv.Itoa(r.IntN(8))}, b[i:]...)...)
+			default:
+				if len(b) > 0 {
+					b[r.IntN(len(b))] = "z"
+				}
+			}
+		}
+
+		diff := unifiedDiff(a, b, "a", "b")
+		if strings.Join(a, "\n") == strings.Join(b, "\n") {
+			require.Empty(t, diff)
+			continue
+		}
+		require.NotEmpty(t, diff)
+		if strings.Count(diff, "\n") > maxSchemaDiffLines {
+			continue
+		}
+		got := applyUnifiedDiff(t, a, diff)
+		require.Equal(t, strings.Join(b, "\n"), strings.Join(got, "\n"), "a=%v b=%v diff:\n%s", a, b, diff)
+	}
+}
+
+func TestUnifiedDiffKeepsDistantChangesInLongInputsSmall(t *testing.T) {
+	a := make([]string, 3000)
+	for i := range a {
+		a[i] = "line " + strconv.Itoa(i)
+	}
+	b := append([]string{}, a...)
+	b[10], b[2990] = "changed near top", "changed near bottom"
+
+	diff := unifiedDiff(a, b, "a", "b")
+	assert.Equal(t, 2, strings.Count(diff, "\n@@ "), "two small hunks, not one spanning the file")
+	assert.Contains(t, diff, "@@ -8,7 +8,7 @@\n line 7\n line 8\n line 9\n-line 10\n+changed near top\n")
+	assert.Contains(t, diff, "-line 2990\n+changed near bottom\n")
+	assert.Less(t, strings.Count(diff, "\n"), 25)
+}
+
 func TestDiffMiddleFallsBackForHugeInputs(t *testing.T) {
-	size := 2100 // 2100*2100 exceeds maxSchemaDiffCells
+	size := maxSchemaDiffEdits // unrelated inputs need 2*size edits, past the limit
 	a, b := make([]string, size), make([]string, size)
 	for i := range a {
 		a[i], b[i] = "a"+strconv.Itoa(i), "b"+strconv.Itoa(i)

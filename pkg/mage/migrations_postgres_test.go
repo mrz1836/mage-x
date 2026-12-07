@@ -99,7 +99,7 @@ func TestDumpSchemaInContainer(t *testing.T) {
 		return pgResponse{stdout: "CREATE TABLE public.t ();\n"}, call.kind() == "exec"
 	}
 
-	dump, err := e.ops.dumpSchema(t.Context(), cfg, MigrateFreshDatabase)
+	dump, err := e.ops.dumpSchema(t.Context(), cfg, MigrateFreshDatabase, nil)
 	require.NoError(t, err)
 	assert.Equal(t, "CREATE TABLE public.t ();\n", dump)
 
@@ -116,13 +116,15 @@ func TestDumpSchemaWithHostPgDump(t *testing.T) {
 	e := newPgTestEnv(t)
 	e.paths = map[string]string{cmdPgDump: "/usr/bin/pg_dump"}
 
-	_, err := e.ops.dumpSchema(t.Context(), pgTestConfig(t), MigrateUpgradeDatabase)
+	_, err := e.ops.dumpSchema(t.Context(), pgTestConfig(t), MigrateUpgradeDatabase, []string{"schema_migrations", "atlas.revisions"})
 	require.NoError(t, err)
 	calls := e.docker.callsOf(cmdPgDump)
 	require.Len(t, calls, 1)
 	assert.Equal(t, []string{
-		"--schema-only", "--no-owner", "--no-privileges", "-d", "postgres://test@127.0.0.1:5432/magex_migrate_upgrade?sslmode=disable",
-	}, calls[0].args)
+		"--schema-only", "--no-owner", "--no-privileges",
+		"--exclude-table=*.schema_migrations", "--exclude-table=atlas.revisions",
+		"-d", "postgres://test@127.0.0.1:5432/magex_migrate_upgrade?sslmode=disable",
+	}, calls[0].args, "a bare table name is excluded in every schema")
 }
 
 func TestDumpSchemaErrors(t *testing.T) {
@@ -130,7 +132,7 @@ func TestDumpSchemaErrors(t *testing.T) {
 		e := newPgTestEnv(t)
 		e.paths = map[string]string{}
 
-		_, err := e.ops.dumpSchema(t.Context(), pgTestConfig(t), MigrateFreshDatabase)
+		_, err := e.ops.dumpSchema(t.Context(), pgTestConfig(t), MigrateFreshDatabase, nil)
 		require.ErrorIs(t, err, errSchemaDumpUnavailable)
 	})
 
@@ -142,7 +144,7 @@ func TestDumpSchemaErrors(t *testing.T) {
 			err:    errPgTestExit,
 		}
 
-		_, err := e.ops.dumpSchema(t.Context(), pgTestConfig(t), MigrateFreshDatabase)
+		_, err := e.ops.dumpSchema(t.Context(), pgTestConfig(t), MigrateFreshDatabase, nil)
 		require.ErrorIs(t, err, errSchemaDumpUnavailable)
 		assert.Contains(t, err.Error(), "server version mismatch")
 		assert.Contains(t, err.Error(), EnvPostgresContainer)
@@ -153,19 +155,19 @@ func TestDumpSchemaErrors(t *testing.T) {
 		e.paths = map[string]string{cmdPgDump: "/usr/bin/pg_dump"}
 		e.docker.fail[cmdPgDump] = pgResponse{stderr: "pg_dump: error: connection refused\n", err: errPgTestExit}
 
-		_, err := e.ops.dumpSchema(t.Context(), pgTestConfig(t), MigrateFreshDatabase)
+		_, err := e.ops.dumpSchema(t.Context(), pgTestConfig(t), MigrateFreshDatabase, nil)
 		require.ErrorIs(t, err, errPgTestExit)
 		require.NotErrorIs(t, err, errSchemaDumpUnavailable)
 		assert.Contains(t, err.Error(), "connection refused")
 
 		e.docker.fail[cmdPgDump] = pgResponse{err: errPgTestExit}
-		_, err = e.ops.dumpSchema(t.Context(), pgTestConfig(t), MigrateFreshDatabase)
+		_, err = e.ops.dumpSchema(t.Context(), pgTestConfig(t), MigrateFreshDatabase, nil)
 		require.ErrorIs(t, err, errPgTestExit)
 	})
 
 	t.Run("invalid database name", func(t *testing.T) {
 		e := newPgTestEnv(t)
-		_, err := e.ops.dumpSchema(t.Context(), pgTestConfig(t), "bad name")
+		_, err := e.ops.dumpSchema(t.Context(), pgTestConfig(t), "bad name", nil)
 		require.ErrorIs(t, err, errPostgresIdentifier)
 	})
 }

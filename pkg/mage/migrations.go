@@ -26,7 +26,18 @@ const (
 	EnvMigrateBaseRef           = "MAGE_X_MIGRATE_BASE_REF"
 	EnvMigrateTimeout           = "MAGE_X_MIGRATE_TIMEOUT"
 	EnvMigrateSchemaCompare     = "MAGE_X_MIGRATE_SCHEMA_COMPARE"
+	EnvMigrateSchemaExclude     = "MAGE_X_MIGRATE_SCHEMA_EXCLUDE"
 )
+
+// DefaultMigrateSchemaExclude lists the bookkeeping tables of common migration
+// tools, which the schema comparison leaves out: a tool upgrade may change
+// their definition without any migration changing. golang-migrate, dbmate,
+// and Rails use schema_migrations; goose goose_db_version; sql-migrate
+// gorp_migrations; Atlas atlas_schema_revisions; Flyway flyway_schema_history;
+// Diesel __diesel_schema_migrations; knex knex_migrations and
+// knex_migrations_lock; and Laravel, TypeORM, and others migrations.
+const DefaultMigrateSchemaExclude = "schema_migrations,goose_db_version,gorp_migrations,atlas_schema_revisions," +
+	"flyway_schema_history,__diesel_schema_migrations,knex_migrations,knex_migrations_lock,migrations"
 
 // Migration defaults.
 const (
@@ -86,6 +97,10 @@ var (
 	// squawkPGVersionKeyPattern matches a TOML line that sets pg_version,
 	// with a bare or quoted key.
 	squawkPGVersionKeyPattern = regexp.MustCompile(`^(?:pg_version|"pg_version"|'pg_version')\s*=`)
+
+	// schemaExcludePattern matches a table pattern for pg_dump --exclude-table:
+	// a table name, optionally schema-qualified, with the * and ? wildcards.
+	schemaExcludePattern = regexp.MustCompile(`^[A-Za-z0-9_*?]{1,63}(?:\.[A-Za-z0-9_*?]{1,63})?$`)
 
 	// postgresTagVersionPattern matches an image tag that starts with a
 	// PostgreSQL version: 18, 18.7, 17.6-alpine, 16-bookworm.
@@ -468,6 +483,34 @@ type migrateApplyConfig struct {
 	// schemaCompare compares the fresh and upgraded schemas after both
 	// phases pass (MAGE_X_MIGRATE_SCHEMA_COMPARE).
 	schemaCompare bool
+
+	// schemaExclude are the pg_dump --exclude-table patterns the schema
+	// comparison leaves out (MAGE_X_MIGRATE_SCHEMA_EXCLUDE).
+	schemaExclude []string
+
+	// paths and patterns are MAGE_X_MIGRATION_PATHS: a release where they
+	// match no file has no migrations to upgrade from.
+	paths    string
+	patterns []string
+}
+
+// schemaExcludeSetting reads MAGE_X_MIGRATE_SCHEMA_EXCLUDE. Unset means
+// DefaultMigrateSchemaExclude; set but empty means nothing is excluded, which
+// is why the variable is looked up rather than read with envSetting. A bare
+// table name matches that table in every schema.
+func schemaExcludeSetting() ([]string, error) {
+	raw, set := os.LookupEnv(EnvMigrateSchemaExclude)
+	if !set {
+		raw = DefaultMigrateSchemaExclude
+	}
+	patterns := splitCommaList(raw)
+	for _, pattern := range patterns {
+		if !schemaExcludePattern.MatchString(pattern) {
+			return nil, fmt.Errorf("%w: %s: %q must be a table name or schema.table, with * and ? as wildcards",
+				errEnvValueInvalid, EnvMigrateSchemaExclude, pattern)
+		}
+	}
+	return patterns, nil
 }
 
 // loadMigrateApplyConfig reads and validates the migrations:apply settings and
@@ -502,6 +545,14 @@ func loadMigrateApplyConfig(opts migrationsApplyOptions) (migrateApplyConfig, er
 
 	if cfg.schemaCompare, err = EnvBool(EnvMigrateSchemaCompare, true); err != nil {
 		errs = append(errs, err)
+	}
+	if cfg.schemaExclude, err = schemaExcludeSetting(); err != nil {
+		errs = append(errs, err)
+	}
+
+	cfg.paths = envSetting(EnvMigrationPaths, DefaultMigrationPaths)
+	if cfg.patterns, err = ParseGlobList(cfg.paths); err != nil {
+		errs = append(errs, fmt.Errorf("%w: %s: %w", errEnvValueInvalid, EnvMigrationPaths, err))
 	}
 
 	if cfg.baseRef != "" {

@@ -12,9 +12,10 @@ const (
 	// maxSchemaDiffLines caps the diff printed and put in the step summary.
 	maxSchemaDiffLines = 200
 
-	// maxSchemaDiffCells bounds the line-matching table of the diff. Larger
-	// differences are shown as the old lines removed and the new ones added.
-	maxSchemaDiffCells = 4_000_000
+	// maxSchemaDiffEdits bounds the edit distance the diff searches for, and
+	// with it the diff's time and memory (quadratic in this number). Schemas
+	// further apart are shown as the old lines removed and the new ones added.
+	maxSchemaDiffEdits = 2000
 )
 
 // diffOp is one line of a line diff: ' ' kept, '-' only in the first
@@ -147,55 +148,99 @@ func diffLines(a, b []string) []diffOp {
 	return ops
 }
 
-// diffMiddle diffs two sequences with a longest-common-subsequence table,
-// falling back to "remove all, add all" when the table would be too large.
+// diffMiddle diffs two sequences with Myers' O(ND) algorithm, where D is the
+// number of removed plus added lines, so schemas that differ in a few places
+// produce a few small hunks however long they are. When D would exceed
+// maxSchemaDiffEdits (two unrelated schemas), it gives up and reports every
+// line of a as removed and every line of b as added.
 func diffMiddle(a, b []string) []diffOp {
-	n, m := len(a), len(b)
-	ops := make([]diffOp, 0, n+m)
-	if n == 0 || m == 0 || n*m > maxSchemaDiffCells {
-		for _, line := range a {
-			ops = append(ops, diffOp{kind: '-', text: line})
-		}
-		for _, line := range b {
-			ops = append(ops, diffOp{kind: '+', text: line})
-		}
-		return ops
+	if trace, ok := myersTrace(a, b); ok {
+		return myersOps(a, b, trace)
 	}
+	ops := make([]diffOp, 0, len(a)+len(b))
+	for _, line := range a {
+		ops = append(ops, diffOp{kind: '-', text: line})
+	}
+	for _, line := range b {
+		ops = append(ops, diffOp{kind: '+', text: line})
+	}
+	return ops
+}
 
-	// lcs[i*(m+1)+j] is the length of the longest common subsequence of
-	// a[i:] and b[j:].
-	lcs := make([]int32, (n+1)*(m+1))
-	at := func(i, j int) int { return i*(m+1) + j }
-	for i := n - 1; i >= 0; i-- {
-		for j := m - 1; j >= 0; j-- {
-			if a[i] == b[j] {
-				lcs[at(i, j)] = lcs[at(i+1, j+1)] + 1
+// myersTrace runs the forward pass of Myers' algorithm. trace[d][k+d] is the
+// furthest x reached on diagonal k (x - y = k) with d edits, for k in [-d, d].
+// It reports false when more than maxSchemaDiffEdits edits are needed.
+func myersTrace(a, b []string) ([][]int, bool) {
+	n, m := len(a), len(b)
+	limit := min(n+m, maxSchemaDiffEdits)
+	offset := limit + 1
+	v := make([]int, 2*offset+1)
+	var trace [][]int
+	for d := 0; d <= limit; d++ {
+		for k := -d; k <= d; k += 2 {
+			var x int
+			if k == -d || (k != d && v[offset+k-1] < v[offset+k+1]) {
+				x = v[offset+k+1] // a step down: b[y] is added
 			} else {
-				lcs[at(i, j)] = max(lcs[at(i+1, j)], lcs[at(i, j+1)])
+				x = v[offset+k-1] + 1 // a step right: a[x] is removed
+			}
+			y := x - k
+			for x < n && y < m && a[x] == b[y] {
+				x, y = x+1, y+1
+			}
+			v[offset+k] = x
+		}
+		trace = append(trace, append([]int(nil), v[offset-d:offset+d+1]...))
+		for k := -d; k <= d; k += 2 {
+			if v[offset+k] >= n && v[offset+k]-k >= m {
+				return trace, true
 			}
 		}
 	}
+	return nil, false
+}
 
-	i, j := 0, 0
-	for i < n && j < m {
-		switch {
-		case a[i] == b[j]:
-			ops = append(ops, diffOp{kind: ' ', text: a[i]})
-			i++
-			j++
-		case lcs[at(i+1, j)] >= lcs[at(i, j+1)]:
-			ops = append(ops, diffOp{kind: '-', text: a[i]})
-			i++
-		default:
-			ops = append(ops, diffOp{kind: '+', text: b[j]})
-			j++
+// myersOps walks the trace back from (len(a), len(b)) to (0, 0) and returns
+// the edits in order.
+func myersOps(a, b []string, trace [][]int) []diffOp {
+	x, y := len(a), len(b)
+	reversed := make([]diffOp, 0, len(a)+len(b))
+	for d := len(trace) - 1; d > 0; d-- {
+		previous := trace[d-1]
+		at := func(k int) int { return previous[k+d-1] }
+		k := x - y
+		down := k == -d || (k != d && at(k-1) < at(k+1))
+		prevK := k - 1
+		if down {
+			prevK = k + 1
 		}
+		prevX := at(prevK)
+		prevY := prevX - prevK
+
+		// The snake of step d starts right after its single edit.
+		startX := prevX
+		if !down {
+			startX++
+		}
+		for x > startX {
+			x, y = x-1, y-1
+			reversed = append(reversed, diffOp{kind: ' ', text: a[x]})
+		}
+		if down {
+			reversed = append(reversed, diffOp{kind: '+', text: b[prevY]})
+		} else {
+			reversed = append(reversed, diffOp{kind: '-', text: a[prevX]})
+		}
+		x, y = prevX, prevY
 	}
-	for ; i < n; i++ {
-		ops = append(ops, diffOp{kind: '-', text: a[i]})
+	for x > 0 {
+		x--
+		reversed = append(reversed, diffOp{kind: ' ', text: a[x]})
 	}
-	for ; j < m; j++ {
-		ops = append(ops, diffOp{kind: '+', text: b[j]})
+
+	ops := make([]diffOp, len(reversed))
+	for i, op := range reversed {
+		ops[len(reversed)-1-i] = op
 	}
 	return ops
 }

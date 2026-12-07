@@ -39,6 +39,11 @@ const (
 	// still exits 0 and prints "[]".
 	squawkNoFilesMessage = "Failed to find files for provided patterns"
 
+	// squawkCheckingFile and squawkSkippingFile start squawk's --verbose log
+	// messages for a file it lints and for one excluded_paths skips.
+	squawkCheckingFile = "checking file path: "
+	squawkSkippingFile = "skipping excluded file path: "
+
 	// maxToolOutputInError caps how much of a failed tool's output an error repeats.
 	maxToolOutputInError = 2000
 
@@ -50,9 +55,15 @@ const (
 	migrationsLintSummaryHeading = "### Migration lint (squawk)\n\n"
 )
 
-// squawkRulePattern matches squawk rule names. Only names that match form a
-// documentation link.
-var squawkRulePattern = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
+var (
+	// squawkRulePattern matches squawk rule names. Only names that match form
+	// a documentation link.
+	squawkRulePattern = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
+
+	// squawkLogPattern matches the level of a squawk --verbose log line, which
+	// may be wrapped in terminal color codes.
+	squawkLogPattern = regexp.MustCompile(`\[(?:TRACE|DEBUG|INFO|WARN)\]`)
+)
 
 // squawkViolation is one entry of squawk's --reporter=json output. Line and
 // Column are 0-based, and Column counts bytes; note and help are null when
@@ -75,6 +86,21 @@ type squawkResult struct {
 	// nothingLinted is set when squawk skipped every file it was given,
 	// because excluded_paths in its config covers them.
 	nothingLinted bool
+
+	// checked and excluded count the files squawk reported checking and
+	// skipping through excluded_paths in its --verbose log.
+	checked  int
+	excluded int
+}
+
+// lintedOf returns how many of total files squawk checked, and how many
+// excluded_paths left out, when its log accounts for every file; otherwise
+// it returns total and 0.
+func (r squawkResult) lintedOf(total int) (linted, excluded int) {
+	if r.excluded > 0 && r.checked+r.excluded == total {
+		return r.checked, r.excluded
+	}
+	return total, 0
 }
 
 // capturedRun is the output and exit status of a tool that ran to completion.
@@ -187,7 +213,7 @@ func (l *migrationsLinter) lint(ctx context.Context, cfg migrationsLintConfig, o
 		v := &result.violations[i]
 		v.Column = characterColumn(sources[v.File], v.Line, v.Column)
 	}
-	return l.report(selection, result.violations, prefix)
+	return l.report(selection, result, prefix)
 }
 
 // selectFiles picks the migration files to lint from all, the files that
@@ -241,20 +267,16 @@ func (l *migrationsLinter) selectFiles(ctx context.Context, cfg migrationsLintCo
 	return migrationSelection{files: files, base: base.String()}, nil
 }
 
-// readMigrations checks that every file has a name magex can pass to squawk
-// and UTF-8 content, and returns the contents by path.
+// readMigrations checks that every file has a name magex can print and pass
+// to squawk, and UTF-8 content, and returns the contents by path.
 func (l *migrationsLinter) readMigrations(files []string) (map[string][]byte, error) {
 	sources := make(map[string][]byte, len(files))
 	for _, file := range files {
-		// A path is printed on its own line and passed as an argument, so
-		// control characters (a newline could start a workflow command) and
-		// shell metacharacters (which the executor refuses) are rejected.
+		// A path is printed on its own line, so a control character (a
+		// newline could start a workflow command) is rejected. Any other
+		// character is fine: squawk runs without a shell.
 		if strings.IndexFunc(file, unicode.IsControl) >= 0 {
 			return nil, fmt.Errorf("migrations:lint: %w: %q contains control characters; rename it", errMigrationsFileInvalid, file)
-		}
-		if err := exec.ValidateCommandArg(file); err != nil {
-			return nil, fmt.Errorf("migrations:lint: %w: %q contains characters magex does not pass to tools (%w); rename it",
-				errMigrationsFileInvalid, file, err)
 		}
 		data, err := l.readFile(file)
 		if err != nil {
@@ -310,9 +332,11 @@ func (l *migrationsLinter) runSquawk(ctx context.Context, cfg migrationsLintConf
 // squawkFlags returns the squawk options for cfg. Every value is attached with
 // "=" so a path or version can never be read as another option.
 // --no-error-on-unmatched-pattern keeps squawk from failing when its config
-// excludes every file it is given; parseSquawkRun reports that case.
+// excludes every file it is given, and --verbose makes it log on stderr which
+// files it checked and which excluded_paths skipped; parseSquawkRun reports
+// both. The JSON report on stdout is the same with --verbose.
 func squawkFlags(cfg migrationsLintConfig) []string {
-	flags := []string{"--reporter=json", "--no-error-on-unmatched-pattern"}
+	flags := []string{"--reporter=json", "--no-error-on-unmatched-pattern", "--verbose"}
 	if cfg.squawkConfig != "" {
 		flags = append(flags, "--config="+cfg.squawkConfig)
 	}
@@ -349,17 +373,20 @@ func squawkPathPattern(path string) string {
 func parseSquawkRun(run capturedRun) (squawkResult, error) {
 	var violations []squawkViolation
 	decodeErr := json.Unmarshal([]byte(run.stdout), &violations)
+	checked, excluded, messages := splitSquawkLog(run.stderr)
 	switch {
 	case decodeErr == nil && run.exitCode == 0:
 		return squawkResult{
 			violations:    violations,
-			nothingLinted: len(violations) == 0 && strings.Contains(run.stderr, squawkNoFilesMessage),
+			nothingLinted: len(violations) == 0 && (strings.Contains(messages, squawkNoFilesMessage) || (checked == 0 && excluded > 0)),
+			checked:       checked,
+			excluded:      excluded,
 		}, nil
 	case decodeErr == nil && run.exitCode == squawkExitViolations && len(violations) > 0:
-		return squawkResult{violations: violations}, nil
+		return squawkResult{violations: violations, checked: checked, excluded: excluded}, nil
 	}
 
-	detail := strings.TrimSpace(run.stderr)
+	detail := messages
 	if detail == "" {
 		detail = strings.TrimSpace(run.stdout)
 	}
@@ -371,6 +398,27 @@ func parseSquawkRun(run capturedRun) (squawkResult, error) {
 		return squawkResult{}, fmt.Errorf("migrations:lint: %w: squawk exited with status %d: %s", errMigrationsSquawkFailed, run.exitCode, detail)
 	}
 	return squawkResult{}, fmt.Errorf("migrations:lint: %w: unreadable JSON output: %w: %s", errMigrationsSquawkFailed, decodeErr, detail)
+}
+
+// splitSquawkLog separates squawk's --verbose stderr into the counts of files
+// it checked and skipped through excluded_paths, and its other messages
+// (errors such as a bad config), without the log lines and the copy of the
+// JSON report that --verbose adds.
+func splitSquawkLog(stderr string) (checked, excluded int, messages string) {
+	var kept []string
+	for _, line := range strings.Split(stderr, "\n") {
+		isLog := squawkLogPattern.MatchString(line)
+		switch {
+		case isLog && strings.Contains(line, squawkCheckingFile):
+			checked++
+		case isLog && strings.Contains(line, squawkSkippingFile):
+			excluded++
+		case isLog, strings.HasPrefix(strings.TrimSpace(line), "[{"), strings.TrimSpace(line) == "[]":
+		default:
+			kept = append(kept, line)
+		}
+	}
+	return checked, excluded, strings.TrimSpace(strings.Join(kept, "\n"))
 }
 
 // characterColumn converts squawk's 0-based byte column on a 0-based line of
@@ -388,11 +436,19 @@ func characterColumn(source []byte, line, byteColumn int) int {
 }
 
 // report prints the violations, emits annotations in GitHub Actions, appends
-// the step summary, and returns an error when there is any violation.
-func (l *migrationsLinter) report(selection migrationSelection, violations []squawkViolation, prefix string) error {
+// the step summary, and returns an error when there is any violation. When
+// excluded_paths left some selected files out, it says how many squawk
+// checked.
+func (l *migrationsLinter) report(selection migrationSelection, result squawkResult, prefix string) error {
+	violations := result.violations
+	linted, excluded := result.lintedOf(len(selection.files))
+	if excluded > 0 {
+		l.logf("squawk checked %d of %d migration file(s); %d excluded by excluded_paths in the squawk config",
+			linted, len(selection.files), excluded)
+	}
 	if len(violations) == 0 {
-		l.logf("squawk found no problems in %d migration file(s)", len(selection.files))
-		return l.out.appendStepSummary(migrationsLintSummary(selection, violations, prefix))
+		l.logf("squawk found no problems in %d migration file(s)", linted)
+		return l.out.appendStepSummary(migrationsLintSummary(selection, result, prefix))
 	}
 
 	files := make(map[string]bool)
@@ -413,7 +469,7 @@ func (l *migrationsLinter) report(selection migrationSelection, violations []squ
 		}
 	}
 	l.logf("squawk found %d problem(s) in %d migration file(s)", len(violations), len(files))
-	errs = append(errs, l.out.appendStepSummary(migrationsLintSummary(selection, violations, prefix)))
+	errs = append(errs, l.out.appendStepSummary(migrationsLintSummary(selection, result, prefix)))
 
 	failure := fmt.Errorf("migrations:lint: %w: %d problem(s) in %d file(s); fix them, or configure rules in .squawk.toml (see %s)",
 		errMigrationsViolations, len(violations), len(files), EnvSquawkConfig)
@@ -466,11 +522,15 @@ func squawkDetails(v squawkViolation) []string {
 // migrationsLintSummary renders the step summary: a one-line result and, for
 // violations, a table of file (from the repository root), line, rule, and
 // message with squawk's note and help, capped at maxLintSummaryRows rows.
-func migrationsLintSummary(selection migrationSelection, violations []squawkViolation, prefix string) string {
+func migrationsLintSummary(selection migrationSelection, result squawkResult, prefix string) string {
 	var b strings.Builder
 	b.WriteString(migrationsLintSummaryHeading)
+	violations := result.violations
 
 	scope := strconv.Itoa(len(selection.files)) + " migration file(s)"
+	if linted, excluded := result.lintedOf(len(selection.files)); excluded > 0 {
+		scope = fmt.Sprintf("%d of %d migration file(s) (%d excluded by the squawk config)", linted, len(selection.files), excluded)
+	}
 	if selection.base != "" {
 		scope += " added or modified since " + markdownTableCell(selection.base)
 	}
@@ -551,8 +611,10 @@ func gitPathPrefix(ctx context.Context) (string, error) {
 	return strings.TrimSpace(out), nil
 }
 
-// runCapturedTool runs name with args in dir through the validating executor
-// (no shell) and captures its output. Standard input is the null device.
+// runCapturedTool runs name with args in dir and captures its output.
+// Standard input is the null device. No shell is involved, so arguments are
+// passed as they are: the plain executor is used because the validating one
+// would refuse file names such as 0004_a>b.sql that are harmless here.
 //
 // A non-zero exit is not an error: it is reported in capturedRun.exitCode so
 // the caller can interpret it. The error is reserved for a command that could
@@ -567,7 +629,7 @@ func runCapturedTool(ctx context.Context, dir, name string, args []string) (capt
 	defer cancel()
 
 	var stdout, stderr bytes.Buffer
-	executor := exec.NewValidatingExecutor(exec.NewBase(exec.WithWorkingDir(dir)))
+	executor := exec.NewBase(exec.WithWorkingDir(dir))
 	err := executor.ExecuteStreaming(runCtx, &stdout, &stderr, name, args...)
 	run := capturedRun{stdout: stdout.String(), stderr: stderr.String()}
 	if err == nil {

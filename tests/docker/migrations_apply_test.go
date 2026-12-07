@@ -31,8 +31,18 @@ const (
 	envMigrateRunnerLog       = "MAGE_X_MIGRATE_RUNNER_LOG"
 
 	// envMigrateRunnerNoop makes the runner exit successfully without doing
-	// anything, like a command that ignores DATABASE_URL.
+	// anything, like a command that ignores DATABASE_URL; set to "release",
+	// it does so only in the release worktree.
 	envMigrateRunnerNoop = "MAGE_X_MIGRATE_RUNNER_NOOP"
+
+	// envMigrateRunnerOldBookkeeping makes the runner in the release worktree
+	// create its schema_migrations table with an extra column, like an older
+	// version of a migration tool.
+	envMigrateRunnerOldBookkeeping = "MAGE_X_MIGRATE_RUNNER_OLD_BOOKKEEPING"
+
+	// releaseWorktreeName is the base name of the directory WithWorktree
+	// checks a release out into.
+	releaseWorktreeName = "tree"
 )
 
 // TestMigrateRunnerHelperProcess is a tiny migration tool: it applies the
@@ -43,7 +53,13 @@ const (
 // PWD follows the working directory. It does nothing unless
 // MAGE_X_MIGRATE_RUNNER=1.
 func TestMigrateRunnerHelperProcess(t *testing.T) {
-	if os.Getenv(envMigrateRunner) != "1" || os.Getenv(envMigrateRunnerNoop) == "1" {
+	if os.Getenv(envMigrateRunner) != "1" {
+		return
+	}
+	wd, err := os.Getwd()
+	require.NoError(t, err)
+	inRelease := filepath.Base(wd) == releaseWorktreeName
+	if noop := os.Getenv(envMigrateRunnerNoop); noop == "1" || (noop == "release" && inRelease) {
 		return
 	}
 	require.NoError(t, env.LoadEnvFiles(), "load the repository's .env like a nested magex")
@@ -52,7 +68,11 @@ func TestMigrateRunnerHelperProcess(t *testing.T) {
 	db := strings.TrimPrefix(dsn.Path, "/")
 	container := os.Getenv(envMigrateRunnerContainer)
 
-	runnerPsql(t, container, db, "CREATE TABLE IF NOT EXISTS schema_migrations (version text PRIMARY KEY);\n")
+	bookkeeping := "CREATE TABLE IF NOT EXISTS schema_migrations (version text PRIMARY KEY);\n"
+	if inRelease && os.Getenv(envMigrateRunnerOldBookkeeping) == "1" {
+		bookkeeping = "CREATE TABLE IF NOT EXISTS schema_migrations (version text PRIMARY KEY, applied_by text);\n"
+	}
+	runnerPsql(t, container, db, bookkeeping)
 	applied := make(map[string]bool)
 	for _, version := range strings.Fields(runnerPsql(t, container, db, "SELECT version FROM schema_migrations;\n", "-At")) {
 		applied[version] = true
@@ -74,8 +94,6 @@ func TestMigrateRunnerHelperProcess(t *testing.T) {
 		ran = append(ran, version)
 	}
 
-	wd, err := os.Getwd()
-	require.NoError(t, err)
 	logLine := fmt.Sprintf("dir=%s pwd=%s db=%s applied=%s\n", filepath.Base(wd), filepath.Base(os.Getenv("PWD")), db, strings.Join(ran, ","))
 	logFile, err := os.OpenFile(os.Getenv(envMigrateRunnerLog), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600) //nolint:gosec // G304: test temp file
 	require.NoError(t, err)
@@ -169,6 +187,11 @@ func TestMigrationsApplyWithRealPostgres(t *testing.T) {
 	// which migrations:apply sets, must keep the scratch URL.
 	require.NoError(t, os.WriteFile(filepath.Join(repo.dir, ".env"),
 		[]byte("DATABASE_URL=postgres://test:test@127.0.0.1:1/not_the_scratch_db?sslmode=disable\n"), 0o600))
+	// v0.0.1 predates the migrations.
+	require.NoError(t, os.WriteFile(filepath.Join(repo.dir, "README.md"), []byte("service\n"), 0o600))
+	repo.git(t, "add", "--all")
+	repo.git(t, "commit", "-q", "-m", "initial")
+	repo.git(t, "tag", "v0.0.1")
 	repo.commit(t, "create widgets", map[string]string{
 		"001_create_widgets.sql": "CREATE TABLE widgets (id bigint PRIMARY KEY, name text NOT NULL);\n",
 	})
@@ -184,7 +207,7 @@ func TestMigrationsApplyWithRealPostgres(t *testing.T) {
 	require.NoError(t, err)
 	settings := map[string]string{
 		mage.EnvPostgresImage: "", mage.EnvPostgresDB: "", mage.EnvPostgresUser: "", mage.EnvPostgresPassword: "",
-		mage.EnvPostgresPort: strconv.Itoa(freePort(t)), mage.EnvPostgresExtensions: "", mage.EnvPostgresInitSQL: "",
+		mage.EnvPostgresPort: strconv.Itoa(freePort(t)), mage.EnvPostgresExtensions: "pgcrypto", mage.EnvPostgresInitSQL: "",
 		mage.EnvPostgresInitDBArgs: "", mage.EnvPostgresURLEnv: "", mage.EnvPostgresHealthRetries: "60",
 		mage.EnvPostgresHealthInterval: "1", mage.EnvPostgresHealthTimeout: "5", mage.EnvPostgresContainer: "",
 		mage.EnvMigrateCommand: "'" + exe + "' -test.run=^TestMigrateRunnerHelperProcess$",
@@ -196,6 +219,9 @@ func TestMigrationsApplyWithRealPostgres(t *testing.T) {
 	for name, value := range settings {
 		t.Setenv(name, value)
 	}
+	// Unset, not empty: an empty list would exclude no table.
+	t.Setenv(mage.EnvMigrateSchemaExclude, "")
+	require.NoError(t, os.Unsetenv(mage.EnvMigrateSchemaExclude))
 
 	cfg, err := mage.LoadPostgresConfig()
 	require.NoError(t, err)
@@ -275,7 +301,7 @@ func TestMigrationsApplyWithRealPostgres(t *testing.T) {
 
 		err := mage.Migrations{}.Apply()
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "migrations:apply: schema comparison failed: fresh and upgraded schemas differ: a released migration was probably edited")
+		assert.Contains(t, err.Error(), "migrations:apply: schema comparison failed: fresh and upgraded schemas differ: a released migration was edited")
 		assert.Equal(t, []string{
 			inRepo + "|db=magex_migrate_fresh|applied=001_create_widgets.sql,002_add_color.sql",
 			inWorktree + "|db=magex_migrate_upgrade|applied=001_create_widgets.sql",
@@ -295,6 +321,46 @@ func TestMigrationsApplyWithRealPostgres(t *testing.T) {
 		assert.Equal(t, "migrations:apply: fresh failed while checking the scratch database: the migrate command created no tables in magex_migrate_fresh; "+
 			"MAGE_X_MIGRATE_COMMAND must apply the migrations to the database whose URL is in $DATABASE_URL", err.Error())
 		assert.Empty(t, scratchDatabases())
+	})
+
+	t.Run("the release's command must create tables too", func(t *testing.T) {
+		t.Setenv(envMigrateRunnerNoop, "release")
+
+		err := mage.Migrations{}.Apply()
+		require.Error(t, err)
+		assert.Equal(t, "migrations:apply: upgrade from v0.1.0 failed while checking the scratch database after v0.1.0: "+
+			"the migrate command created no tables in magex_migrate_upgrade when run at v0.1.0; "+
+			"MAGE_X_MIGRATE_COMMAND must apply the migrations to the database whose URL is in $DATABASE_URL, at v0.1.0 too", err.Error())
+		assert.Empty(t, scratchDatabases())
+	})
+
+	t.Run("a release without migrations is skipped", func(t *testing.T) {
+		t.Setenv(mage.EnvMigrateBaseRef, "v0.0.1")
+
+		require.NoError(t, mage.Migrations{}.Apply())
+		data, readErr := os.ReadFile(summary) //nolint:gosec // G304: test temp file
+		require.NoError(t, readErr)
+		assert.Contains(t, string(data), "| upgrade from v0.0.1 | skipped: v0.0.1 has no migrations | - |")
+		assert.Empty(t, scratchDatabases())
+	})
+
+	t.Run("MAGE_X_POSTGRES_EXTENSIONS exist in the scratch databases", func(t *testing.T) {
+		repo.commit(t, "hash with pgcrypto", map[string]string{
+			"003_hashes.sql": "CREATE TABLE hashes (id bigint PRIMARY KEY, h text NOT NULL DEFAULT encode(digest('x', 'sha256'), 'hex'));\n",
+		})
+		t.Cleanup(func() { repo.dropLastCommit(t) })
+
+		require.NoError(t, mage.Migrations{}.Apply(), "digest() comes from pgcrypto")
+	})
+
+	t.Run("a migration tool's bookkeeping table is not compared", func(t *testing.T) {
+		t.Setenv(envMigrateRunnerOldBookkeeping, "1")
+		require.NoError(t, mage.Migrations{}.Apply(), "schema_migrations is excluded by default")
+
+		t.Setenv(mage.EnvMigrateSchemaExclude, "")
+		err := mage.Migrations{}.Apply()
+		require.Error(t, err, "with nothing excluded, the old bookkeeping table's extra column differs")
+		assert.Contains(t, err.Error(), "schema comparison failed: fresh and upgraded schemas differ")
 	})
 
 	t.Run("a release tag on HEAD is not its own upgrade base", func(t *testing.T) {

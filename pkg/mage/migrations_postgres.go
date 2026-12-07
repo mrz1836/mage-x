@@ -70,10 +70,14 @@ func (p *postgresOps) query(ctx context.Context, cfg PostgresConfig, db, sql str
 // database db: run inside the known container with docker exec (the
 // postgres image ships pg_dump), else pg_dump from PATH.
 //
+// Tables matching exclude are left out with --exclude-table. A bare name
+// becomes *.name, so it matches in every schema: pg_dump clears the search
+// path, and some tools (Atlas) keep their table in a schema of its own.
+//
 // It returns an error wrapping errSchemaDumpUnavailable when there is neither
 // a container nor pg_dump on PATH, or when that pg_dump refuses to dump a
 // newer server, so the caller can skip the comparison instead of failing.
-func (p *postgresOps) dumpSchema(ctx context.Context, cfg PostgresConfig, db string) (string, error) {
+func (p *postgresOps) dumpSchema(ctx context.Context, cfg PostgresConfig, db string, exclude []string) (string, error) {
 	if err := validatePostgresName(db); err != nil {
 		return "", err
 	}
@@ -91,6 +95,12 @@ func (p *postgresOps) dumpSchema(ctx context.Context, cfg PostgresConfig, db str
 
 	var out, errOut bytes.Buffer
 	dumpArgs := []string{"--schema-only", "--no-owner", "--no-privileges"}
+	for _, pattern := range exclude {
+		if !strings.Contains(pattern, ".") {
+			pattern = "*." + pattern
+		}
+		dumpArgs = append(dumpArgs, "--exclude-table="+pattern)
+	}
 	cmd := p.clientCommand(cfg, container, pgDump, cmdPgDump, dumpArgs, db)
 	cmd.stdout, cmd.stderr, cmd.timeout = &out, &errOut, pgDumpTimeout
 	if err = p.run(ctx, cmd); err != nil {

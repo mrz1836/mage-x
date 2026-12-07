@@ -20,6 +20,10 @@ func clearMigrationsEnv(t *testing.T) {
 	} {
 		t.Setenv(name, "")
 	}
+	// An empty MAGE_X_MIGRATE_SCHEMA_EXCLUDE means "exclude nothing", so it
+	// is unset rather than blanked (t.Setenv first, so it is restored).
+	t.Setenv(EnvMigrateSchemaExclude, "")
+	require.NoError(t, os.Unsetenv(EnvMigrateSchemaExclude))
 }
 
 func TestParseMigrationsLintArgs(t *testing.T) {
@@ -348,6 +352,30 @@ func TestLoadMigrateApplyConfig(t *testing.T) {
 		assert.True(t, cfg.schemaCompare)
 	})
 
+	t.Run("schema exclusions", func(t *testing.T) {
+		clearMigrationsEnv(t)
+		t.Setenv(EnvMigrateCommand, "migrate up")
+
+		cfg, err := loadMigrateApplyConfig(migrationsApplyOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, []string{
+			"schema_migrations", "goose_db_version", "gorp_migrations", "atlas_schema_revisions", "flyway_schema_history",
+			"__diesel_schema_migrations", "knex_migrations", "knex_migrations_lock", "migrations",
+		}, cfg.schemaExclude, "unset means the migration tools' tables")
+		assert.Equal(t, DefaultMigrationPaths, cfg.paths)
+		assert.Equal(t, []string{DefaultMigrationPaths}, cfg.patterns)
+
+		t.Setenv(EnvMigrateSchemaExclude, "")
+		cfg, err = loadMigrateApplyConfig(migrationsApplyOptions{})
+		require.NoError(t, err)
+		assert.Empty(t, cfg.schemaExclude, "empty means exclude nothing")
+
+		t.Setenv(EnvMigrateSchemaExclude, " my_versions, audit.*_log ")
+		cfg, err = loadMigrateApplyConfig(migrationsApplyOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"my_versions", "audit.*_log"}, cfg.schemaExclude)
+	})
+
 	t.Run("schema comparison can be turned off", func(t *testing.T) {
 		clearMigrationsEnv(t)
 		t.Setenv(EnvMigrateCommand, "migrate up")
@@ -417,6 +445,9 @@ func TestLoadMigrateApplyConfig(t *testing.T) {
 		{name: "zero timeout", env: map[string]string{EnvMigrateTimeout: "0"}, wantErr: "must be greater than zero"},
 		{name: "timeout not a duration", env: map[string]string{EnvMigrateTimeout: "soon"}, wantErr: EnvMigrateTimeout},
 		{name: "schema comparison not a boolean", env: map[string]string{EnvMigrateSchemaCompare: "sometimes"}, wantErr: EnvMigrateSchemaCompare},
+		{name: "schema exclusion with quotes", env: map[string]string{EnvMigrateSchemaExclude: `"Versions"`}, wantErr: "must be a table name or schema.table"},
+		{name: "schema exclusion option", env: map[string]string{EnvMigrateSchemaExclude: "--data-only"}, wantErr: EnvMigrateSchemaExclude},
+		{name: "migration paths invalid", env: map[string]string{EnvMigrationPaths: "../db/*.sql"}, wantErr: EnvMigrationPaths},
 		{name: "base ref looks like an option", env: map[string]string{EnvMigrateBaseRef: "--all"}, wantErr: EnvMigrateBaseRef},
 		{name: "base parameter is a range", opts: migrationsApplyOptions{base: "v1..v2"}, wantErr: "base"},
 	}
