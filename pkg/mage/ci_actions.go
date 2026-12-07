@@ -139,10 +139,12 @@ func AppendStepSummary(markdown string) error {
 //
 // Parameters:
 // - name: The variable name; it must match ^[A-Za-z_][A-Za-z0-9_]*$ and must
-// not be reserved: names starting with GITHUB_, RUNNER_, ACTIONS_, INPUT_,
-// STATE_, GIT_, LD_, or DYLD_, and names that change how programs start or
-// resolve, such as PATH, HOME, BASH_ENV, NODE_OPTIONS, or GOFLAGS
-// (case-insensitive)
+// not be reserved (case-insensitive): names starting with GITHUB_, RUNNER_,
+// ACTIONS_, INPUT_, STATE_, GIT_, LD_, DYLD_, GO (every go command setting,
+// such as GOFLAGS, GOPROXY, GOSUMDB, and GOTOOLCHAIN), MAGE_X_, or MAGEX_
+// (magex settings and tool pins); proxy and CA bundle settings such as
+// HTTPS_PROXY, NO_PROXY, and SSL_CERT_FILE; and names that change how
+// programs start or resolve, such as PATH, HOME, BASH_ENV, PS4, or NODE_OPTIONS
 // - value: The value; it may span lines but must not contain a NUL byte
 //
 // Returns:
@@ -285,8 +287,16 @@ func validateExportName(name string) error {
 		return fmt.Errorf("%w: %q must match ^[A-Za-z_][A-Za-z0-9_]*$", errExportNameInvalid, name)
 	}
 
+	// Names are compared case-insensitively: Windows treats them that way, and
+	// many tools read both HTTPS_PROXY and https_proxy.
 	upper := strings.ToUpper(name)
-	reservedPrefixes := []string{"GITHUB_", "RUNNER_", "ACTIONS_", "INPUT_", "STATE_", "GIT_", "LD_", "DYLD_"}
+	reservedPrefixes := []string{
+		// The runner, actions, and their inputs and state
+		"GITHUB_", "RUNNER_", "ACTIONS_", "INPUT_", "STATE_",
+		// git, the dynamic loader, the go command (GOFLAGS, GOPROXY, GOSUMDB,
+		// GONOSUMDB, GOTOOLCHAIN, ...), and magex itself, including tool pins
+		"GIT_", "LD_", "DYLD_", "GO", EnvPrefix, "MAGEX_",
+	}
 	for _, prefix := range reservedPrefixes {
 		if strings.HasPrefix(upper, prefix) {
 			return fmt.Errorf("%w: %s (names starting with %s are reserved)", errExportNameReserved, name, prefix)
@@ -294,9 +304,12 @@ func validateExportName(name string) error {
 	}
 
 	switch upper {
-	case EnvPath, "HOME", "SHELL", "IFS", "ENV", "BASH_ENV", "PROMPT_COMMAND",
+	case EnvPath, "HOME", "SHELL", "IFS", "ENV", "BASH_ENV", "PROMPT_COMMAND", "PS4",
 		"NODE_OPTIONS", "PYTHONPATH", "PYTHONSTARTUP", "PERL5OPT", "PERL5LIB",
-		"RUBYOPT", "RUBYLIB", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "GOFLAGS":
+		"RUBYOPT", "RUBYLIB", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS",
+		// Proxies and CA bundles redirect or intercept later downloads.
+		"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "FTP_PROXY",
+		"SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS":
 		return fmt.Errorf("%w: %s", errExportNameReserved, name)
 	}
 	return nil

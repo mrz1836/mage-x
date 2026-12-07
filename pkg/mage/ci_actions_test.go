@@ -371,7 +371,14 @@ func TestExportEnvRejectsNames(t *testing.T) {
 	reserved := []string{
 		"GITHUB_TOKEN", "github_path", "RUNNER_TEMP", "ACTIONS_RUNTIME_TOKEN", "INPUT_VERSION", "STATE_X",
 		"GIT_SSH_COMMAND", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "PATH", "Path", "HOME", "BASH_ENV",
-		"NODE_OPTIONS", "GOFLAGS", "IFS",
+		"NODE_OPTIONS", "IFS", "PS4",
+		// The go command
+		"GOFLAGS", "GOSUMDB", "GONOSUMDB", "GOPROXY", "GOTOOLCHAIN", "GOPRIVATE", "goproxy",
+		// magex settings, including tool pins
+		"MAGE_X_SQUAWK_SHA256_LINUX_AMD64", "MAGE_X_SQUAWK_VERSION", "MAGE_X_BASE_REF", "MAGEX_CI_SKIP_STEP_SUMMARY",
+		// Proxies and CA bundles, in any case
+		"HTTP_PROXY", "HTTPS_PROXY", "https_proxy", "No_Proxy", "ALL_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR",
+		"CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
 	}
 	for _, name := range reserved {
 		t.Run("reserved "+name, func(t *testing.T) {
@@ -383,7 +390,7 @@ func TestExportEnvRejectsNames(t *testing.T) {
 	}
 
 	t.Run("allowed names", func(t *testing.T) {
-		for _, name := range []string{"DATABASE_URL", "_PRIVATE", "pgport", "MAGE_X_X", "GITHUBX"} {
+		for _, name := range []string{"DATABASE_URL", "_PRIVATE", "pgport", "PGHOST", "GITHUBX", "MAGE_XX", "HTTP_PORT"} {
 			o, _ := testActionsOutput(nil, nil)
 			require.NoError(t, o.exportEnv(name, "v"), name)
 		}
