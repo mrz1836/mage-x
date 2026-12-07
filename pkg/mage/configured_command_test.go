@@ -265,6 +265,53 @@ func TestRunConfiguredCommandAppliesEnvAndDir(t *testing.T) {
 	assert.Equal(t, wantMod, gotMod)
 }
 
+func TestRunConfiguredCommandSetsPWDForDir(t *testing.T) {
+	if runtime.GOOS == OSWindows {
+		t.Skip("PWD is a POSIX convention and relies on the env command")
+	}
+	dir := t.TempDir()
+	t.Setenv("PWD", "/somewhere/else")
+
+	var stdout bytes.Buffer
+	err := RunConfiguredCommand(t.Context(), ConfiguredCommand{Setting: testCommandSetting, Line: "env", Dir: dir, Stdout: &stdout})
+	require.NoError(t, err)
+	assert.Contains(t, "\n"+stdout.String(), "\nPWD="+dir+"\n", "the child's PWD names its working directory, not magex's")
+
+	stdout.Reset()
+	err = RunConfiguredCommand(t.Context(), ConfiguredCommand{Setting: testCommandSetting, Line: "echo $PWD", Dir: dir, Stdout: &stdout})
+	require.NoError(t, err)
+	assert.Equal(t, dir+"\n", stdout.String(), "$PWD in the command line expands to the command's directory")
+
+	stdout.Reset()
+	err = RunConfiguredCommand(t.Context(), ConfiguredCommand{
+		Setting: testCommandSetting, Line: "env", Dir: dir, Env: []string{"PWD=/explicit"}, Stdout: &stdout,
+	})
+	require.NoError(t, err)
+	assert.Contains(t, "\n"+stdout.String(), "\nPWD=/explicit\n", "an explicit PWD wins")
+
+	stdout.Reset()
+	err = RunConfiguredCommand(t.Context(), ConfiguredCommand{Setting: testCommandSetting, Line: "env", Stdout: &stdout})
+	require.NoError(t, err)
+	assert.Contains(t, "\n"+stdout.String(), "\nPWD=/somewhere/else\n", "without Dir the environment is inherited unchanged")
+}
+
+func TestCommandEnv(t *testing.T) {
+	env, err := commandEnv("", []string{"A=1"}, "linux")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"A=1"}, env)
+
+	env, err = commandEnv(`C:\repo`, []string{"A=1"}, OSWindows)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"A=1"}, env, "Windows has no PWD convention")
+
+	t.Chdir(t.TempDir())
+	wd, err := os.Getwd()
+	require.NoError(t, err)
+	env, err = commandEnv("sub", []string{"A=1"}, "linux")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"PWD=" + filepath.Join(wd, "sub"), "A=1"}, env, "a relative dir becomes absolute")
+}
+
 func TestRunConfiguredCommandErrorsNameTheSetting(t *testing.T) {
 	tests := []struct {
 		name    string

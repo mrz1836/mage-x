@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	osexec "os/exec"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
@@ -426,10 +427,12 @@ func envLookup(entries []string) func(string) (string, bool) {
 // This function performs the following steps:
 // - Validates cmd.Env entries as NAME=value with a portable name
 // - Splits cmd.Line with ExpandCommandLine, expanding $NAME and ${NAME} from
-// the environment the command will get: the inherited environment with
-// cmd.Env applied on top
+// the environment the command will get: the inherited environment with PWD
+// (see below) and cmd.Env applied on top
 // - Runs argv in cmd.Dir with cmd.Env appended to the inherited environment,
-// under cmd.Timeout when it is positive
+// under cmd.Timeout when it is positive. When cmd.Dir is set, PWD is set to its
+// absolute path (except on Windows) so tools that read PWD agree with the
+// working directory; an explicit PWD in cmd.Env takes precedence
 //
 // Parameters:
 // - ctx: Cancels the command
@@ -452,7 +455,11 @@ func RunConfiguredCommand(ctx context.Context, cmd ConfiguredCommand) error {
 	if err := validateEnvEntries(cmd.Env); err != nil {
 		return fmt.Errorf("invalid environment for %s: %w", cmd.Setting, err)
 	}
-	argv, err := ExpandCommandLine(cmd.Line, envLookup(append(os.Environ(), cmd.Env...)))
+	env, err := commandEnv(cmd.Dir, cmd.Env, runtime.GOOS)
+	if err != nil {
+		return fmt.Errorf("%s: %w", cmd.Setting, err)
+	}
+	argv, err := ExpandCommandLine(cmd.Line, envLookup(append(os.Environ(), env...)))
 	if err != nil {
 		return fmt.Errorf("invalid %s: %w", cmd.Setting, err)
 	}
@@ -477,7 +484,7 @@ func RunConfiguredCommand(ctx context.Context, cmd ConfiguredCommand) error {
 	// The plain executor runs argv without a shell; the validating one would
 	// reject the shell metacharacters that validateConfiguredArg deliberately
 	// allows.
-	executor := exec.NewBase(exec.WithWorkingDir(cmd.Dir), exec.WithEnv(cmd.Env))
+	executor := exec.NewBase(exec.WithWorkingDir(cmd.Dir), exec.WithEnv(env))
 	err = executor.ExecuteStreaming(runCtx, stdout, stderr, argv[0], argv[1:]...)
 	if err == nil {
 		return nil
@@ -535,6 +542,26 @@ func sanitizeCommandError(err error) error {
 		return fmt.Errorf("%w: %w", errCommandStart, pathErr.Err)
 	}
 	return err
+}
+
+// commandEnv returns the entries to append to the inherited environment of a
+// command that runs in dir.
+//
+// The executor sets the child's environment explicitly, so os/exec does not
+// update PWD for dir as it does for an implicit environment, and the child
+// would inherit magex's PWD. Tools that trust PWD over getcwd, such as make and
+// many shells, would then work in the wrong directory. On non-Windows systems
+// a PWD entry for the absolute dir therefore comes first, so an explicit PWD in
+// extra still wins.
+func commandEnv(dir string, extra []string, goos string) ([]string, error) {
+	if dir == "" || goos == OSWindows {
+		return extra, nil
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve working directory %s: %w", dir, err)
+	}
+	return append([]string{"PWD=" + abs}, extra...), nil
 }
 
 // validateEnvEntries checks that every entry is NAME=value with a portable name.
