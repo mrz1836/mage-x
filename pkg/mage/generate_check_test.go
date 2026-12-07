@@ -6,11 +6,13 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -102,35 +104,48 @@ func (f *fakeGenerateRepo) inActions() string {
 	return summary
 }
 
+// gitSubcommand returns args without leading `-c name=value` options.
+func gitSubcommand(args []string) []string {
+	for len(args) >= 2 && args[0] == "-c" {
+		args = args[2:]
+	}
+	return args
+}
+
 // git implements generateChecker.git.
-func (f *fakeGenerateRepo) git(_ context.Context, dir string, env []string, args ...string) (string, error) {
+func (f *fakeGenerateRepo) git(_ context.Context, dir string, env []string, stdout io.Writer, args ...string) error {
 	f.gitCalls = append(f.gitCalls, fakeGitCall{dir: dir, env: env, args: args})
+	out := ""
+	sub := gitSubcommand(args)
 	switch {
-	case args[0] == "status":
+	case sub[0] == "status":
 		require.NotEmpty(f.t, f.statuses, "git status called more often than expected")
-		out := f.statuses[0]
+		out = f.statuses[0]
 		f.statuses = f.statuses[1:]
-		return out, nil
-	case args[0] == "rev-parse" && args[1] == "--show-toplevel":
-		return f.top + "\n", nil
-	case args[0] == "rev-parse" && args[1] == "--git-path":
-		return ".git/index\n", nil
-	case args[0] == "add":
-		for _, arg := range args {
+	case sub[0] == "rev-parse" && sub[1] == "--show-toplevel":
+		out = f.top + "\n"
+	case sub[0] == "rev-parse" && sub[1] == "--git-path":
+		out = ".git/index\n"
+	case sub[0] == "add":
+		for _, arg := range sub {
 			if file, ok := strings.CutPrefix(arg, "--pathspec-from-file="); ok {
 				data, err := os.ReadFile(file) //nolint:gosec // G304: the checker's own temporary file
 				require.NoError(f.t, err)
 				f.addedPathspecs = strings.Split(strings.TrimSuffix(string(data), "\x00"), "\x00")
 			}
 		}
-		return "", nil
-	case args[0] == "diff" && args[len(args)-1] == "--stat":
-		return f.stat, nil
-	case args[0] == "diff":
-		return f.patch, nil
+	case sub[0] == "diff" && sub[len(sub)-1] == "--stat":
+		out = f.stat
+	case sub[0] == "diff":
+		out = f.patch
 	default:
-		return "", fmt.Errorf("%w: %v", errFakeGit, args)
+		return fmt.Errorf("%w: %v", errFakeGit, args)
 	}
+	if stdout != nil {
+		_, err := io.WriteString(stdout, out)
+		require.NoError(f.t, err)
+	}
+	return nil
 }
 
 // checker returns a generateChecker wired to the fake.
@@ -173,7 +188,7 @@ func (f *fakeGenerateRepo) argv() []string {
 func (f *fakeGenerateRepo) statusCalls() int {
 	n := 0
 	for _, call := range f.gitCalls {
-		if call.args[0] == "status" {
+		if gitSubcommand(call.args)[0] == "status" {
 			n++
 		}
 	}
@@ -536,14 +551,23 @@ func TestGenerateCheckDriftLocal(t *testing.T) {
 	assert.NotContains(t, out, "::", "no workflow commands outside GitHub Actions")
 
 	assert.Equal(t, []string{"pkg/new_gen.go"}, f.addedPathspecs, "only untracked files are marked intent-to-add")
+	diffs := 0
 	for _, call := range f.gitCalls {
-		if call.args[0] == "add" || call.args[0] == "diff" {
-			assert.Equal(t, f.top, call.dir)
-			require.NotEmpty(t, call.env)
-			assert.True(t, strings.HasPrefix(call.env[0], "GIT_INDEX_FILE="), "git %v must use a temporary index", call.args)
-			assert.NotEqual(t, "GIT_INDEX_FILE="+filepath.Join(f.top, ".git", "index"), call.env[0])
+		sub := gitSubcommand(call.args)
+		if sub[0] != "add" && sub[0] != "diff" {
+			continue
+		}
+		assert.Equal(t, f.top, call.dir)
+		require.NotEmpty(t, call.env)
+		assert.True(t, strings.HasPrefix(call.env[0], "GIT_INDEX_FILE="), "git %v must use a temporary index", call.args)
+		assert.NotEqual(t, "GIT_INDEX_FILE="+filepath.Join(f.top, ".git", "index"), call.env[0])
+		if sub[0] == "diff" {
+			diffs++
+			assert.Equal(t, []string{"-c", "core.quotePath=false"}, call.args[:2], "non-ASCII paths are not escaped")
+			assert.Equal(t, "HEAD", sub[1], "staged changes are included")
 		}
 	}
+	assert.Equal(t, 2, diffs, "git diff --stat and git diff")
 }
 
 // TestGenerateCheckDriftInGitHubActions tests annotations, log fencing, and
@@ -730,16 +754,98 @@ func TestDriftSummaryMarkdown(t *testing.T) {
 		assert.NotContains(t, md, "<details>")
 	})
 
-	t.Run("caps the diff size", func(t *testing.T) {
-		line := "+" + strings.Repeat("x", 1023) + "\n"
-		text := strings.Repeat(line, (maxSummaryDiffBytes/len(line))+10)
-		diff := cappedDiff{text: text, shown: strings.Count(text, "\n"), total: strings.Count(text, "\n")}
+	t.Run("caps the file list by size", func(t *testing.T) {
+		drift := make([]worktreeChange, 200)
+		for i := range drift {
+			drift[i] = worktreeChange{Path: fmt.Sprintf("%04d/%s.go", i, strings.Repeat("d", 1000)), Code: "??", Status: ChangeAdded}
+		}
 
-		md := driftSummary("magex generate", []worktreeChange{{Path: "a.go", Code: " M", Status: ChangeModified}}, diff)
+		md := driftSummary("magex generate", drift, cappedDiff{})
 
-		assert.Less(t, len(md), maxSummaryDiffBytes+4096)
-		assert.Contains(t, md, "The diff is cut to its first 256 KiB here.")
+		assert.Less(t, len(md), maxSummaryListBytes+1024)
+		assert.Contains(t, md, " files more\n")
 	})
+
+	t.Run("stays under the GitHub limit with the largest diff", func(t *testing.T) {
+		line := "+" + strings.Repeat("x", 1023) + "\n"
+		diff := capDiff(strings.Repeat(line, 2*maxDiffBytes/len(line)), 1_000_000)
+		drift := make([]worktreeChange, maxSummaryFiles+10)
+		for i := range drift {
+			drift[i] = worktreeChange{Path: strings.Repeat("p", 4000) + strconv.Itoa(i), Code: " M", Status: ChangeModified}
+		}
+
+		md := driftSummary("magex generate", drift, diff)
+
+		assert.Less(t, len(md), 1<<20)
+		assert.Contains(t, md, "the printed diff is limited to 256 KiB")
+	})
+}
+
+// TestDiffCapper tests the streaming line and byte caps.
+func TestDiffCapper(t *testing.T) {
+	t.Run("counts every line while keeping the first", func(t *testing.T) {
+		w := newDiffCapper(2, 1<<10)
+		for _, chunk := range []string{"a\nb", "\nc\n", "d\n", "e"} {
+			n, err := w.Write([]byte(chunk))
+			require.NoError(t, err)
+			assert.Equal(t, len(chunk), n)
+		}
+
+		got := w.result()
+
+		assert.Equal(t, cappedDiff{text: "a\nb\n", shown: 2, total: 5}, got)
+		assert.Contains(t, got.omittedNote(), "3 more diff lines omitted; raise "+envGenerateDiffLines)
+	})
+
+	t.Run("stops at the byte limit on a line boundary", func(t *testing.T) {
+		w := newDiffCapper(100, 10)
+		w.add([]byte("1234\n5678\nabcdefgh\nx\n"))
+
+		got := w.result()
+
+		assert.Equal(t, cappedDiff{text: "1234\n5678\n", shown: 2, total: 4, byteCapped: true}, got)
+		assert.Equal(t, "... 2 more diff lines omitted; the printed diff is limited to 256 KiB", got.omittedNote())
+	})
+
+	t.Run("a huge single line is counted without being kept", func(t *testing.T) {
+		w := newDiffCapper(100, 16)
+		w.add([]byte(strings.Repeat("y", 1<<20)))
+
+		got := w.result()
+
+		assert.Equal(t, cappedDiff{shown: 0, total: 1, byteCapped: true}, got)
+		assert.Less(t, cap(w.line), 64, "the long line is not buffered")
+	})
+}
+
+// TestRenderDiffRealRepository runs renderDiff against real git: staged,
+// unstaged, and untracked changes all appear, non-ASCII paths are printed as
+// they are, and the real index does not change.
+func TestRenderDiffRealRepository(t *testing.T) {
+	dir, _ := newGitTestRepo(t)
+	commitFiles(t, dir, "seed", map[string]string{"staged.go": "package a\n", "modified.go": "package a\n"})
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "staged.go"), []byte("package a\n\nvar Staged = 1\n"), 0o600))
+	runGit(t, dir, "add", "staged.go")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "modified.go"), []byte("package a\n\nvar Modified = 1\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "ünï_gen.go"), []byte("package a\n\nvar New = 1\n"), 0o600))
+	statusBefore := runGit(t, dir, "status", "--porcelain")
+
+	c := newGenerateChecker()
+	drift, err := c.status(t.Context())
+	require.NoError(t, err)
+	require.Len(t, drift, 3)
+	stat, diff, err := c.renderDiff(t.Context(), drift, 1000)
+	require.NoError(t, err)
+
+	for _, name := range []string{"staged.go", "modified.go", "ünï_gen.go"} {
+		assert.Contains(t, stat, " "+name+" ")
+	}
+	assert.NotContains(t, stat, `\303`, "paths are not octal-escaped")
+	assert.Contains(t, diff.text, "+var Staged = 1\n", "a file the generator staged is in the diff")
+	assert.Contains(t, diff.text, "+var Modified = 1\n")
+	assert.Contains(t, diff.text, "+++ b/ünï_gen.go\n")
+	assert.Equal(t, diff.shown, diff.total)
+	assert.Equal(t, statusBefore, runGit(t, dir, "status", "--porcelain"), "the real index is unchanged")
 }
 
 // TestMarkdownCode tests markdownCode.

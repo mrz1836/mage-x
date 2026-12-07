@@ -1,6 +1,7 @@
 package mage
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"unicode"
 
 	"github.com/mrz1836/mage-x/pkg/common/fileops"
+	"github.com/mrz1836/mage-x/pkg/exec"
 	"github.com/mrz1836/mage-x/pkg/mage/runtimectx"
 	"github.com/mrz1836/mage-x/pkg/utils"
 )
@@ -47,12 +49,15 @@ const (
 	// porcelainUntracked is the `git status --porcelain` code of untracked files.
 	porcelainUntracked = "??"
 
-	// maxSummaryDiffBytes caps the diff in the step summary, because GitHub
-	// rejects a step summary larger than 1 MiB.
-	maxSummaryDiffBytes = 256 << 10
+	// maxDiffBytes caps the diff kept for the log and the step summary, on
+	// top of MAGE_X_GENERATE_DIFF_LINES. GitHub rejects a step summary larger
+	// than 1 MiB, and this cap with maxSummaryListBytes stays well below it.
+	maxDiffBytes = 256 << 10
 
-	// maxSummaryFiles caps the file list in the step summary for the same reason.
-	maxSummaryFiles = 500
+	// maxSummaryFiles and maxSummaryListBytes cap the file list in the step
+	// summary for the same reason.
+	maxSummaryFiles     = 500
+	maxSummaryListBytes = 64 << 10
 )
 
 // Static errors for generate:check.
@@ -198,8 +203,9 @@ type generateChecker struct {
 	runCommand func(ctx context.Context, cmd ConfiguredCommand) error
 
 	// git runs git in dir (the current directory when empty) with env
-	// appended to the inherited environment and returns its standard output.
-	git func(ctx context.Context, dir string, env []string, args ...string) (string, error)
+	// appended to the inherited environment, streaming its standard output to
+	// stdout (discarded when nil).
+	git func(ctx context.Context, dir string, env []string, stdout io.Writer, args ...string) error
 
 	// stdout and stderr receive the report and the generation command's output.
 	stdout io.Writer
@@ -215,13 +221,36 @@ func newGenerateChecker() *generateChecker {
 		magexPath:    magexExecutable,
 		installTools: InstallGoToolList,
 		runCommand:   RunConfiguredCommand,
-		git: func(ctx context.Context, dir string, env []string, args ...string) (string, error) {
-			return captureCommandIn(ctx, dir, env, CmdGit, args...)
-		},
-		stdout:  os.Stdout,
-		stderr:  os.Stderr,
-		actions: defaultActionsOutput(),
+		git:          streamGit,
+		stdout:       os.Stdout,
+		stderr:       os.Stderr,
+		actions:      defaultActionsOutput(),
 	}
+}
+
+// streamGit runs git without a shell, streaming its standard output to stdout
+// (discarded when nil). Standard error is kept out of the output and included
+// in the error when git fails.
+func streamGit(ctx context.Context, dir string, env []string, stdout io.Writer, args ...string) error {
+	if stdout == nil {
+		stdout = io.Discard
+	}
+	var stderr bytes.Buffer
+	executor := exec.NewValidatingExecutor(exec.NewBase(exec.WithWorkingDir(dir), exec.WithEnv(env)))
+	if err := executor.ExecuteStreaming(ctx, stdout, &stderr, CmdGit, args...); err != nil {
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			return fmt.Errorf("%w: %s", err, msg)
+		}
+		return err
+	}
+	return nil
+}
+
+// gitOutput runs git and returns its standard output.
+func (c *generateChecker) gitOutput(ctx context.Context, dir string, env []string, args ...string) (string, error) {
+	var out strings.Builder
+	err := c.git(ctx, dir, env, &out, args...)
+	return out.String(), err
 }
 
 // run implements Generate.Check.
@@ -270,7 +299,7 @@ func (c *generateChecker) run(ctx context.Context) error {
 // status returns the uncommitted changes in the working tree, untracked
 // files included.
 func (c *generateChecker) status(ctx context.Context) ([]worktreeChange, error) {
-	out, err := c.git(ctx, "", nil, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames")
+	out, err := c.gitOutput(ctx, "", nil, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames")
 	if err != nil {
 		return nil, fmt.Errorf("git status: %w", err)
 	}
@@ -432,7 +461,7 @@ func (c *generateChecker) reportDrift(ctx context.Context, s generateCheckSettin
 		}
 	}
 
-	stat, patch, err := c.renderDiff(ctx, drift)
+	stat, diff, err := c.renderDiff(ctx, drift, s.diffLines)
 	if err != nil {
 		utils.Warn("Could not render the diff: %v", err)
 	}
@@ -440,7 +469,6 @@ func (c *generateChecker) reportDrift(ctx context.Context, s generateCheckSettin
 		utils.Info("git diff --stat:")
 		c.writeRepoText(stat)
 	}
-	diff := capDiff(patch, s.diffLines)
 	c.writeDiff(diff)
 	c.appendSummary(driftSummary(s.line, drift, diff))
 
@@ -448,20 +476,23 @@ func (c *generateChecker) reportDrift(ctx context.Context, s generateCheckSettin
 		ErrGeneratedFilesNeedRegen, s.line, countFiles(len(drift)), s.line)
 }
 
-// renderDiff returns `git diff --stat` and `git diff` output for the working
-// tree, with untracked files shown as new files. They are marked
-// intent-to-add in a temporary copy of the index, so the real index, and
-// what git status reports afterwards, do not change.
-func (c *generateChecker) renderDiff(ctx context.Context, drift []worktreeChange) (stat, patch string, err error) {
-	top, err := c.git(ctx, "", nil, "rev-parse", "--show-toplevel")
+// renderDiff returns `git diff --stat` and the diff against HEAD, capped at
+// maxLines lines and maxDiffBytes bytes, for every change in the working tree:
+// staged ones (a generator may `git add` its output), unstaged ones, and
+// untracked files, which are shown as new files. Untracked files are marked
+// intent-to-add in a temporary copy of the index, so the real index, and what
+// git status reports afterwards, do not change. The diff is streamed into the
+// cap rather than read whole.
+func (c *generateChecker) renderDiff(ctx context.Context, drift []worktreeChange, maxLines int) (string, cappedDiff, error) {
+	top, err := c.gitOutput(ctx, "", nil, "rev-parse", "--show-toplevel")
 	if err != nil {
-		return "", "", fmt.Errorf("find the repository root: %w", err)
+		return "", cappedDiff{}, fmt.Errorf("find the repository root: %w", err)
 	}
 	top = strings.TrimSpace(top)
 
-	indexPath, err := c.git(ctx, top, nil, "rev-parse", "--git-path", "index")
+	indexPath, err := c.gitOutput(ctx, top, nil, "rev-parse", "--git-path", "index")
 	if err != nil {
-		return "", "", fmt.Errorf("find the git index: %w", err)
+		return "", cappedDiff{}, fmt.Errorf("find the git index: %w", err)
 	}
 	indexPath = strings.TrimSpace(indexPath)
 	if !filepath.IsAbs(indexPath) {
@@ -470,7 +501,7 @@ func (c *generateChecker) renderDiff(ctx context.Context, drift []worktreeChange
 
 	tmpDir, err := os.MkdirTemp("", "magex-generate-check-*")
 	if err != nil {
-		return "", "", fmt.Errorf("create a temporary directory: %w", err)
+		return "", cappedDiff{}, fmt.Errorf("create a temporary directory: %w", err)
 	}
 	defer func() {
 		if removeErr := os.RemoveAll(tmpDir); removeErr != nil {
@@ -480,7 +511,7 @@ func (c *generateChecker) renderDiff(ctx context.Context, drift []worktreeChange
 
 	tmpIndex := filepath.Join(tmpDir, "index")
 	if err = copyIndexFile(indexPath, tmpIndex); err != nil {
-		return "", "", err
+		return "", cappedDiff{}, err
 	}
 	env := []string{"GIT_INDEX_FILE=" + tmpIndex}
 
@@ -488,23 +519,27 @@ func (c *generateChecker) renderDiff(ctx context.Context, drift []worktreeChange
 		pathspecs := filepath.Join(tmpDir, "pathspecs")
 		data := []byte(strings.Join(untracked, "\x00") + "\x00")
 		if err = os.WriteFile(pathspecs, data, fileops.PermFileSensitive); err != nil {
-			return "", "", fmt.Errorf("write the untracked file list: %w", err)
+			return "", cappedDiff{}, fmt.Errorf("write the untracked file list: %w", err)
 		}
 		addEnv := []string{env[0], "GIT_LITERAL_PATHSPECS=1"}
-		if _, err = c.git(ctx, top, addEnv, "add", "--intent-to-add",
+		if err = c.git(ctx, top, addEnv, nil, "add", "--intent-to-add",
 			"--pathspec-from-file="+pathspecs, "--pathspec-file-nul"); err != nil {
-			return "", "", fmt.Errorf("add untracked files to the diff: %w", err)
+			return "", cappedDiff{}, fmt.Errorf("add untracked files to the diff: %w", err)
 		}
 	}
 
-	diffArgs := []string{"diff", "--no-color", "--no-ext-diff", "--no-renames"}
-	if stat, err = c.git(ctx, top, env, append(diffArgs, "--stat")...); err != nil {
-		return "", "", fmt.Errorf("git diff --stat: %w", err)
+	// core.quotePath=false prints non-ASCII paths as they are instead of as
+	// octal escapes.
+	diffArgs := []string{"-c", "core.quotePath=false", "diff", "HEAD", "--no-color", "--no-ext-diff", "--no-renames"}
+	stat, err := c.gitOutput(ctx, top, env, slices.Concat(diffArgs, []string{"--stat"})...)
+	if err != nil {
+		return "", cappedDiff{}, fmt.Errorf("git diff --stat: %w", err)
 	}
-	if patch, err = c.git(ctx, top, env, diffArgs...); err != nil {
-		return "", "", fmt.Errorf("git diff: %w", err)
+	capper := newDiffCapper(maxLines, maxDiffBytes)
+	if err = c.git(ctx, top, env, capper, diffArgs...); err != nil {
+		return stat, cappedDiff{}, fmt.Errorf("git diff: %w", err)
 	}
-	return stat, patch, nil
+	return stat, capper.result(), nil
 }
 
 // copyIndexFile copies the git index at src to dst. A missing index, as in a
@@ -534,7 +569,7 @@ func untrackedPaths(changes []worktreeChange) []string {
 	return paths
 }
 
-// cappedDiff is a diff cut to a line limit.
+// cappedDiff is a diff cut to a line and a byte limit.
 type cappedDiff struct {
 	// text holds the lines shown, each ending in a newline.
 	text string
@@ -542,6 +577,10 @@ type cappedDiff struct {
 	// shown and total count the lines shown and the lines in the whole diff.
 	shown int
 	total int
+
+	// byteCapped reports that the byte limit, not the line limit, stopped
+	// the diff.
+	byteCapped bool
 }
 
 // omitted returns how many lines of the diff are not shown.
@@ -551,23 +590,106 @@ func (d cappedDiff) omitted() int {
 
 // omittedNote explains the omitted lines and how to see them.
 func (d cappedDiff) omittedNote() string {
+	if d.byteCapped {
+		return fmt.Sprintf("... %d more diff line%s omitted; the printed diff is limited to %d KiB",
+			d.omitted(), pluralize(d.omitted()), maxDiffBytes>>10)
+	}
 	return fmt.Sprintf("... %d more diff line%s omitted; raise %s (now %d) to see more",
 		d.omitted(), pluralize(d.omitted()), envGenerateDiffLines, d.shown)
 }
 
-// capDiff keeps the first limit lines of patch.
-func capDiff(patch string, limit int) cappedDiff {
-	patch = strings.TrimSuffix(patch, "\n")
-	if patch == "" {
-		return cappedDiff{}
+// diffCapper is an io.Writer that keeps the first lines of a diff, up to a
+// line and a byte limit, and counts every line, so a diff of any size can be
+// streamed through it in bounded memory. Once a line does not fit, no later
+// line is kept, so the kept text is always a prefix of the diff.
+type diffCapper struct {
+	maxLines int
+	maxBytes int
+
+	kept     strings.Builder
+	line     []byte // the current line, while it still fits
+	inLine   bool   // bytes of a line without its newline have been written
+	overflow bool   // the current line does not fit in maxBytes
+	full     bool   // no further line is kept
+
+	shown      int
+	total      int
+	byteCapped bool
+}
+
+// newDiffCapper returns a diffCapper with the given limits.
+func newDiffCapper(maxLines, maxBytes int) *diffCapper {
+	return &diffCapper{maxLines: maxLines, maxBytes: maxBytes}
+}
+
+// Write implements io.Writer; it never fails.
+func (w *diffCapper) Write(p []byte) (int, error) {
+	w.add(p)
+	return len(p), nil
+}
+
+// add consumes p line by line.
+func (w *diffCapper) add(p []byte) {
+	for len(p) > 0 {
+		chunk := p
+		end := bytes.IndexByte(p, '\n')
+		if end >= 0 {
+			chunk = p[:end+1]
+		}
+		if !w.full && !w.overflow {
+			if w.kept.Len()+len(w.line)+len(chunk) > w.maxBytes {
+				w.overflow = true
+				w.line = w.line[:0]
+			} else {
+				w.line = append(w.line, chunk...)
+			}
+		}
+		if end >= 0 {
+			w.endLine()
+		} else {
+			w.inLine = true
+		}
+		p = p[len(chunk):]
 	}
-	lines := strings.Split(patch, "\n")
-	shown := min(len(lines), limit)
-	text := ""
-	if shown > 0 {
-		text = strings.Join(lines[:shown], "\n") + "\n"
+}
+
+// endLine finishes the current line: it is kept if both limits allow it.
+func (w *diffCapper) endLine() {
+	w.total++
+	if !w.full {
+		switch {
+		case w.shown >= w.maxLines:
+			w.full = true
+		case w.overflow:
+			w.full = true
+			w.byteCapped = true
+		default:
+			w.kept.Write(w.line)
+			w.shown++
+		}
 	}
-	return cappedDiff{text: text, shown: shown, total: len(lines)}
+	w.line = w.line[:0]
+	w.inLine = false
+	w.overflow = false
+}
+
+// result finishes a last line without a newline and returns the capped diff.
+func (w *diffCapper) result() cappedDiff {
+	if w.inLine {
+		if !w.full && !w.overflow {
+			w.add([]byte{'\n'})
+		} else {
+			w.endLine()
+		}
+	}
+	return cappedDiff{text: w.kept.String(), shown: w.shown, total: w.total, byteCapped: w.byteCapped}
+}
+
+// capDiff caps patch like renderDiff caps a streamed diff.
+func capDiff(patch string, maxLines int) cappedDiff {
+	w := newDiffCapper(maxLines, maxDiffBytes)
+	w.add([]byte(patch))
+	return w.result()
 }
 
 // writeDiff prints the capped diff, collapsed into a log group in GitHub
@@ -639,44 +761,34 @@ func driftSummary(line string, drift []worktreeChange, diff cappedDiff) string {
 	var b strings.Builder
 	b.WriteString("### Generated code is out of date\n\n")
 	b.WriteString(markdownCode(line) + " changed " + countFiles(len(drift)) + ":\n\n")
-	for i, change := range drift {
-		if i == maxSummaryFiles {
-			b.WriteString("- ... and " + countFiles(len(drift)-maxSummaryFiles) + " more\n")
+	listed, listBytes := 0, 0
+	for _, change := range drift {
+		item := "- " + markdownCode(change.Path) + " (" + change.describe() + ")\n"
+		if listed == maxSummaryFiles || listBytes+len(item) > maxSummaryListBytes {
+			b.WriteString("- ... and " + countFiles(len(drift)-listed) + " more\n")
 			break
 		}
-		b.WriteString("- " + markdownCode(change.Path) + " (" + change.describe() + ")\n")
+		b.WriteString(item)
+		listed++
+		listBytes += len(item)
 	}
 	b.WriteString("\nRun " + markdownCode(line) + " and commit the result.\n")
 
 	if diff.shown == 0 {
 		return b.String()
 	}
-	text, truncated := truncateAtLine(diff.text, maxSummaryDiffBytes)
 	label := fmt.Sprintf("Diff (%d lines)", diff.total)
 	if diff.omitted() > 0 {
 		label = fmt.Sprintf("Diff (first %d of %d lines)", diff.shown, diff.total)
 	}
-	fence := strings.Repeat("`", max(3, longestRun(text, '`')+1))
+	fence := strings.Repeat("`", max(3, longestRun(diff.text, '`')+1))
 	b.WriteString("\n<details>\n<summary>" + label + "</summary>\n\n")
-	b.WriteString(fence + "diff\n" + text + fence + "\n")
-	if truncated {
-		b.WriteString("\nThe diff is cut to its first " + strconv.Itoa(maxSummaryDiffBytes>>10) + " KiB here.\n")
-	}
+	b.WriteString(fence + "diff\n" + diff.text + fence + "\n")
 	if diff.omitted() > 0 {
 		b.WriteString("\n" + diff.omittedNote() + ".\n")
 	}
 	b.WriteString("\n</details>\n")
 	return b.String()
-}
-
-// truncateAtLine cuts text to at most limit bytes at a line boundary and
-// reports whether it cut anything.
-func truncateAtLine(text string, limit int) (string, bool) {
-	if len(text) <= limit {
-		return text, false
-	}
-	cut := strings.LastIndexByte(text[:limit], '\n')
-	return text[:cut+1], true
 }
 
 // markdownCode renders s as inline code, delimited by a backtick run longer

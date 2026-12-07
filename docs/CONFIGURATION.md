@@ -660,9 +660,10 @@ export MAGE_X_GENERATE_TIMEOUT="10m"              # limit for each go generate r
 >    run `magex generate` yourself. When the check runs inside another program, such as
 >    a compiled magefile that calls `Generate.Check`, `magex` is taken from `PATH`
 >    instead, and the check fails before generating anything if it is not there.
-> 3. Any file the command modified, added (untracked), or deleted fails the check. Each
->    gets an error annotation titled `generated code drift`, followed by `git diff --stat`
->    and the diff, capped at `MAGE_X_GENERATE_DIFF_LINES` lines with a count of the lines
+> 3. Any file the command modified, added (untracked), or deleted fails the check, whether
+>    or not the command staged it. Each gets an error annotation titled
+>    `generated code drift`, followed by `git diff --stat` and the diff against `HEAD`,
+>    capped at `MAGE_X_GENERATE_DIFF_LINES` lines and 256 KiB with a count of the lines
 >    left out. In GitHub Actions the file list and the capped diff also go to the step
 >    summary, and a passing run adds a one-line summary. A failing run exits non-zero
 >    and ends with ``run `magex generate` and commit the result``, with your command in
