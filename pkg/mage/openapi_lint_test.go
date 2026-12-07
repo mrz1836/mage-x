@@ -158,11 +158,43 @@ func TestOpenapiLint(t *testing.T) {
 
 		assert.Equal(t, []string{"vacuum"}, h.tools.installs)
 		require.Len(t, h.tools.calls, 1)
+		call := h.tools.calls[0]
+		require.Len(t, call, 12)
 		assert.Equal(t, []string{
 			"/fake/bin/vacuum", "lint", "api/openapi.yaml", "--format", "json", "--no-update-check",
-			"--fail-severity", "none", "--min-score", "0",
-		}, h.tools.calls[0])
+			"--fail-severity", "none", "--min-score", "0", "--config",
+		}, call[:11])
+		assert.True(t, strings.HasPrefix(filepath.Base(call[11]), "magex-vacuum-"), "an empty config hides vacuum.conf.yaml")
+		assert.NoFileExists(t, call[11], "the empty config is removed")
 		assert.Equal(t, root, realPath(t, h.tools.dirs[0]))
+	})
+
+	t.Run("invalid rulesets", func(t *testing.T) {
+		for name, content := range map[string]string{
+			"empty mapping":  "{}\n",
+			"no rule keys":   "description: nothing\n",
+			"top-level list": "- rules\n",
+			"does not parse": "rules: [\n",
+		} {
+			t.Run(name, func(t *testing.T) {
+				files := openapiLintFiles()
+				files[".spectral.yaml"] = content
+				newOpenapiTestRepo(t, files, nil)
+				h := newOpenapiTestHarness(t, false, nil)
+
+				err := h.runner.lint(t.Context(), nil)
+				require.ErrorIs(t, err, errOpenapiSetting)
+				assert.Contains(t, err.Error(), ".spectral.yaml")
+				assert.Empty(t, h.tools.installs)
+			})
+		}
+	})
+
+	t.Run("json ruleset with rules", func(t *testing.T) {
+		newOpenapiTestRepo(t, openapiLintFiles(), map[string]string{"rules/api.json": `{"rules": {"info-description": "off"}}`})
+		t.Setenv(EnvOpenapiLintRuleset, "rules/api.json")
+		h := newOpenapiTestHarness(t, false, nil)
+		require.NoError(t, h.runner.lint(t.Context(), nil))
 	})
 
 	t.Run("fail severity none passes", func(t *testing.T) {
@@ -292,7 +324,7 @@ func TestOpenapiLint(t *testing.T) {
 
 func TestLintSummaryMarkdownLimitsRows(t *testing.T) {
 	report := lintReport{ruleset: "r.yaml", failName: "warn", specs: []string{"api/a.yaml"}, counts: map[string][vacuumSeverityHint + 1]int{}}
-	failing := make([]lintFinding, lintFindingsTableLimit+3)
+	failing := make([]lintFinding, openapiSummaryRowLimit+3)
 	for i := range failing {
 		failing[i] = lintFinding{spec: "api/a.yaml", file: "api/a.yaml", line: i + 1, result: vacuumResult{Code: "c", Message: "m|n", Severity: vacuumSeverityWarn}, fails: true}
 	}

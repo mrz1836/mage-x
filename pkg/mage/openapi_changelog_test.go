@@ -47,6 +47,24 @@ func TestChangelogMarkdown(t *testing.T) {
 	assert.Contains(t, changelogMarkdown(base, nil, []string{"api/a.yaml"}), "No API changes.\n\nUnchanged: `api/a.yaml`.\n")
 }
 
+func TestTruncateChangelogSummary(t *testing.T) {
+	small := "## OpenAPI changelog\n\nshort\n"
+	got, truncated := truncateChangelogSummary(small)
+	assert.False(t, truncated)
+	assert.Equal(t, small, got)
+
+	line := strings.Repeat("x", 99) + "\n"
+	large := strings.Repeat(line, openapiSummaryByteLimit/len(line)+10)
+	got, truncated = truncateChangelogSummary(large)
+	assert.True(t, truncated)
+	assert.LessOrEqual(t, len(got), openapiSummaryByteLimit)
+	assert.True(t, strings.HasSuffix(got, "the full changelog is in the job log._\n"))
+	body := strings.TrimSuffix(got[:strings.LastIndex(got, "\n_The changelog")], "\n")
+	for _, l := range strings.Split(body, "\n") {
+		assert.Len(t, l, 99, "the cut falls on a line boundary")
+	}
+}
+
 func TestOpenapiChangelog(t *testing.T) {
 	breaking := readOpenapiSample(t, "oasdiff_breaking.json")
 	markdown := readOpenapiSample(t, "oasdiff_changelog.md")
@@ -93,6 +111,30 @@ func TestOpenapiChangelog(t *testing.T) {
 		assert.Contains(t, out, "### `api/new.yaml`\n\nNew since the base; there is no earlier version to compare.\n")
 		assert.Contains(t, out, "Unchanged: `api/same.yaml`.\n")
 		assert.Len(t, h.tools.calls, 1, "an unchanged spec needs no markdown run")
+	})
+
+	t.Run("renamed spec", func(t *testing.T) {
+		spec := testOpenapiSpec("1.0.0", "/v1/a")
+		_, base := newOpenapiTestRepo(t,
+			map[string]string{"api/old.yaml": spec},
+			map[string]string{"api/old.yaml": "", "api/new.yaml": spec})
+		h := newOpenapiTestHarness(t, false, oasdiffChangelogHandler([]byte("[]"), nil))
+
+		require.NoError(t, h.runner.changelog(t.Context(), []string{"base=" + base}))
+		assert.Contains(t, h.out.String(), "### `api/new.yaml`\n\nRenamed from `api/old.yaml`.\n\nNo API changes.\n")
+		assert.NotContains(t, h.out.String(), "Removed since the base")
+	})
+
+	t.Run("large changelog is truncated in the summary and printed in full", func(t *testing.T) {
+		_, base := newOpenapiTestRepo(t, openapiBreakingBaseFiles("1.4.0"), openapiBreakingHeadFiles("1.5.0"))
+		huge := []byte("# API Changelog\n\n" + strings.Repeat("- :warning: a change that repeats\n", openapiSummaryByteLimit/30))
+		h := newOpenapiTestHarness(t, true, oasdiffChangelogHandler(breaking, huge))
+
+		require.NoError(t, h.runner.changelog(t.Context(), []string{"base=" + base}))
+		summary := h.summaryText(t)
+		assert.LessOrEqual(t, len(summary), openapiSummaryByteLimit)
+		assert.Contains(t, summary, "the full changelog is in the job log")
+		assert.Greater(t, h.out.Len(), openapiSummaryByteLimit, "the log gets the full changelog")
 	})
 
 	t.Run("skipped without changes", func(t *testing.T) {

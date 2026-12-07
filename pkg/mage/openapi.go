@@ -8,12 +8,12 @@ import (
 	"maps"
 	"os"
 	osexec "os/exec"
-	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/magefile/mage/mg"
 	"gopkg.in/yaml.v3"
@@ -102,6 +102,18 @@ const (
 
 	// baseRefFromLastTag is the BaseRef source for MAGE_X_OPENAPI_BASE=last-tag.
 	baseRefFromLastTag BaseRefSource = "last-tag"
+
+	// oasdiffConfigGlob matches the configuration files oasdiff looks up in
+	// its working directory (.oasdiff.yaml, .oasdiff.json, ...).
+	oasdiffConfigGlob = ".oasdiff.*"
+
+	// openapiSummaryRowLimit caps the table rows and notes a command writes to
+	// the job summary; annotations and the log always carry everything.
+	openapiSummaryRowLimit = 50
+
+	// openapiSummaryByteLimit keeps a command's job summary section well below
+	// GitHub's 1 MiB limit per step.
+	openapiSummaryByteLimit = 900 * 1024
 )
 
 // Static errors for the openapi namespace.
@@ -113,6 +125,8 @@ var (
 	errOpenapiToolOutput   = errors.New("unexpected openapi tool output")
 	errOpenapiBreaking     = errors.New("breaking OpenAPI changes are not allowed")
 	errOpenapiLintFindings = errors.New("OpenAPI lint findings at or above the fail severity")
+	errOpenapiNoBase       = errors.New("no comparison base")
+	errOpenapiSpecPath     = errors.New("unsupported OpenAPI spec path")
 )
 
 // openapiKeyPattern finds an openapi or swagger key in a document that does
@@ -439,6 +453,10 @@ func mappingKeys(node *yaml.Node) []string {
 // globs such as api/**/*.yaml may also cover shared schema fragments. A file
 // that does not parse is kept when it looks like a spec, so a syntax error
 // fails in the tools instead of reading as a deleted spec.
+//
+// Paths with control characters are skipped with a warning, since they cannot
+// be reported safely. A spec path containing ":" is an error: oasdiff reads
+// such an argument as a git revision (ref:path).
 func discoverOpenapiSpecs(root string, patterns []string) (map[string]openapiDocument, error) {
 	files, err := ExpandGlobs(root, patterns)
 	if err != nil {
@@ -447,13 +465,22 @@ func discoverOpenapiSpecs(root string, patterns []string) (map[string]openapiDoc
 
 	specs := make(map[string]openapiDocument, len(files))
 	for _, file := range files {
+		if strings.IndexFunc(file, unicode.IsControl) >= 0 {
+			utils.Warn("Skipping %q: OpenAPI spec paths must not contain control characters", file)
+			continue
+		}
 		data, err := os.ReadFile(filepath.Clean(filepath.Join(root, filepath.FromSlash(file))))
 		if err != nil {
 			return nil, fmt.Errorf("read %s: %w", file, err)
 		}
 		doc, isSpec, parseErr := parseOpenapiDocument(data)
+		looksLikeSpec := (parseErr == nil && isSpec) || (parseErr != nil && openapiKeyPattern.Match(data))
+		if looksLikeSpec && strings.Contains(file, ":") {
+			return nil, fmt.Errorf("%w: %q contains \":\", which oasdiff reads as a git revision (ref:path); rename the file",
+				errOpenapiSpecPath, file)
+		}
 		switch {
-		case parseErr != nil && openapiKeyPattern.Match(data):
+		case parseErr != nil && looksLikeSpec:
 			utils.Warn("%s does not parse (%v); checking it as an OpenAPI spec", file, parseErr)
 			specs[file] = openapiDocument{}
 		case parseErr != nil:
@@ -504,12 +531,12 @@ func resolveOpenapiBase(ctx context.Context, cfg openapiCompareSettings) (BaseRe
 	}
 
 	if cfg.baseMode == OpenapiBaseLastTag {
-		tag, ok, err := LatestReleaseTag(ctx, "HEAD")
+		tag, ok, err := latestReleaseTagBeforeHead(ctx)
 		if err != nil {
 			return BaseRef{}, false, "", err
 		}
 		if !ok {
-			return BaseRef{}, false, fmt.Sprintf("no vX.Y.Z release tag is reachable from HEAD (%s=%s)",
+			return BaseRef{}, false, fmt.Sprintf("no earlier vX.Y.Z release tag is reachable from HEAD (%s=%s)",
 				EnvOpenapiBase, OpenapiBaseLastTag), nil
 		}
 		commit, err := resolveCommit(ctx, tag)
@@ -531,37 +558,52 @@ func resolveOpenapiBase(ctx context.Context, cfg openapiCompareSettings) (BaseRe
 	return base, true, "", nil
 }
 
-// relevantOpenapiChanges returns the changes that can affect a spec: paths that
-// match the spec globs, and paths inside the directory of a spec (where
-// external $ref targets usually live). Shared files elsewhere count only when
-// the globs match them.
-func relevantOpenapiChanges(changes []FileChange, patterns, specPaths []string) []FileChange {
-	dirs := make([]string, 0, len(specPaths))
-	for _, spec := range specPaths {
-		dir := path.Dir(spec)
-		if !slices.Contains(dirs, dir) {
-			dirs = append(dirs, dir)
-		}
+// latestReleaseTagBeforeHead returns the highest vX.Y.Z tag reachable from
+// HEAD that does not point at HEAD. On a tag push HEAD is the newest release,
+// and comparing it with itself would find nothing; the latest release in its
+// history (searched from each parent) is the meaningful base.
+func latestReleaseTagBeforeHead(ctx context.Context) (string, bool, error) {
+	tag, ok, err := LatestReleaseTag(ctx, "HEAD")
+	if err != nil || !ok {
+		return tag, ok, err
+	}
+	head, err := resolveCommit(ctx, "HEAD")
+	if err != nil {
+		return "", false, fmt.Errorf("resolve HEAD: %w", err)
+	}
+	tagCommit, err := resolveCommit(ctx, tag)
+	if err != nil {
+		return "", false, fmt.Errorf("resolve tag %s: %w", tag, err)
+	}
+	if tagCommit != head {
+		return tag, true, nil
 	}
 
-	relevant := make([]FileChange, 0, len(changes))
-	for _, change := range changes {
-		if matchAnyGlob(patterns, change.Path) || isUnderAnyDir(change.Path, dirs) {
-			relevant = append(relevant, change)
+	out, err := gitOutput(ctx, "rev-list", "--parents", "-n", "1", head)
+	if err != nil {
+		return "", false, fmt.Errorf("list parents of HEAD: %w", err)
+	}
+	var (
+		best    SemanticVersion
+		bestTag string
+	)
+	for _, parent := range strings.Fields(out)[1:] {
+		parentTag, found, err := LatestReleaseTag(ctx, parent)
+		if err != nil {
+			return "", false, err
+		}
+		if !found {
+			continue
+		}
+		version, err := ParseSemanticVersion(parentTag)
+		if err != nil {
+			continue
+		}
+		if bestTag == "" || version.IsNewerThan(best) {
+			best, bestTag = version, parentTag
 		}
 	}
-	return relevant
-}
-
-// isUnderAnyDir reports whether the slash path p lies inside any of dirs. The
-// repository root (".") contains every path.
-func isUnderAnyDir(p string, dirs []string) bool {
-	for _, dir := range dirs {
-		if dir == "." || strings.HasPrefix(p, dir+"/") {
-			return true
-		}
-	}
-	return false
+	return bestTag, bestTag != "", nil
 }
 
 // openapiComparison is a resolved base with the HEAD specs.
@@ -572,13 +614,14 @@ type openapiComparison struct {
 }
 
 // prepareComparison resolves the base and decides whether the command has
-// anything to compare. It returns skip=true after emitting a notice that says
-// why the command did nothing.
+// anything to compare. It returns skip=true after reporting why the command
+// did nothing.
 //
-// Relevance is decided from committed changes (git diff base..HEAD): a change
-// counts when its path matches the spec globs or lies inside the directory of
-// a HEAD spec, where external $ref targets usually live. With spec=, the named
-// specs are compared regardless, which also covers uncommitted edits.
+// The comparison runs whenever any committed file differs between the base
+// and HEAD (git diff base..HEAD). Narrowing that to "spec-like" paths would
+// miss breaking changes in external $ref targets outside the globs, and
+// oasdiff is cheap. With spec=, the named specs are compared even when nothing
+// is committed, which also covers uncommitted edits.
 func (r *openapiRunner) prepareComparison(ctx context.Context, command, root string, cfg openapiCompareSettings) (openapiComparison, bool, error) {
 	headSpecs, err := discoverOpenapiSpecs(root, cfg.specs.patterns)
 	if err != nil {
@@ -593,25 +636,73 @@ func (r *openapiRunner) prepareComparison(ctx context.Context, command, root str
 		if len(headSpecs) == 0 {
 			return openapiComparison{}, false, noOpenapiSpecsError(cfg.specs)
 		}
-		return openapiComparison{}, true, r.notice("%s skipped: %s", command, reason)
+		return openapiComparison{}, true, r.handleMissingBase(command, cfg, reason)
 	}
 
-	if !cfg.specs.explicit {
-		changes, err := ChangedFiles(ctx, base.Commit, nil)
-		if err != nil {
-			return openapiComparison{}, false, err
+	changes, err := ChangedFiles(ctx, base.Commit, nil)
+	if err != nil {
+		return openapiComparison{}, false, err
+	}
+	if len(changes) == 0 && !cfg.specs.explicit {
+		if len(headSpecs) == 0 {
+			return openapiComparison{}, false, noOpenapiSpecsError(cfg.specs)
 		}
-		if len(relevantOpenapiChanges(changes, cfg.specs.patterns, slices.Sorted(maps.Keys(headSpecs)))) == 0 {
-			if len(headSpecs) == 0 {
-				return openapiComparison{}, false, noOpenapiSpecsError(cfg.specs)
+		return openapiComparison{}, true, r.skip(command, fmt.Sprintf("nothing changed since %s", base), false)
+	}
+	for _, change := range changes {
+		if MatchGlob(oasdiffConfigGlob, change.Path) {
+			if err := r.notice("%s: %q changed since the base; oasdiff uses the base version of its configuration, "+
+				"so the change takes effect once it is merged", command, change.Path); err != nil {
+				return openapiComparison{}, false, err
 			}
-			return openapiComparison{}, true, r.notice(
-				"%s skipped: no file matching %s or inside a spec's directory changed since %s",
-				command, cfg.specs.source, base,
-			)
 		}
 	}
 	return openapiComparison{root: root, base: base, headSpecs: headSpecs}, false, nil
+}
+
+// handleMissingBase decides what a missing comparison base means. A pull
+// request or merge queue always has a base, so failing to find one there is
+// a checkout problem and an error. Elsewhere (a push that created a branch, a
+// local clone, a first release) the check is skipped: with a notice locally,
+// and with a warning annotation and a job summary line in GitHub Actions.
+func (r *openapiRunner) handleMissingBase(command string, cfg openapiCompareSettings, reason string) error {
+	if cfg.baseMode == OpenapiBaseLastTag {
+		return r.skip(command, reason, false)
+	}
+	if r.out.inGitHubActions() {
+		switch event := r.out.getenv(envGitHubEventName); event {
+		case "pull_request", "pull_request_target", "merge_group":
+			return fmt.Errorf("%w: %s found no base for this %s event; check out the base history "+
+				"(actions/checkout with fetch-depth: 0) or set %s to the base commit",
+				errOpenapiNoBase, command, event, EnvBaseRef)
+		}
+	}
+	return r.skip(command, reason, true)
+}
+
+// skip reports that command did nothing and why: a notice, or a warning
+// annotation in GitHub Actions when warnInActions is set, plus a job summary line.
+func (r *openapiRunner) skip(command, reason string, warnInActions bool) error {
+	level := AnnotationNotice
+	if warnInActions && r.out.inGitHubActions() {
+		level = AnnotationWarning
+	}
+	if err := r.out.emitAnnotation(level, Annotation{Message: command + " skipped: " + reason}); err != nil {
+		return err
+	}
+	return r.out.appendStepSummary(fmt.Sprintf("## %s\n\nSkipped: %s.\n", openapiSummaryTitle(command), markdownCell(reason)))
+}
+
+// openapiSummaryTitle is the job summary heading of command.
+func openapiSummaryTitle(command string) string {
+	switch command {
+	case openapiCmdChangelog:
+		return "OpenAPI changelog"
+	case openapiCmdLint:
+		return "OpenAPI lint"
+	default:
+		return "OpenAPI breaking changes"
+	}
 }
 
 // noOpenapiSpecsError reports that the configured globs matched no spec.

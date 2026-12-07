@@ -190,6 +190,31 @@ func TestOpenapiChecksWithRealTools(t *testing.T) {
 		assert.NotContains(t, out, ": error:")
 	})
 
+	t.Run("a ref outside the globs with a loosening config still fails", func(t *testing.T) {
+		// The spec refs ../schemas/user.yaml, which the default globs do not
+		// match, and the change adds an .oasdiff.yaml that would hide every
+		// path; oasdiff must use the base's configuration.
+		other := t.TempDir()
+		gitRun(t, other, "init", "-q")
+		otherBase := gitCommitFiles(t, other, "base", map[string]string{
+			"api/openapi.yaml":  strings.Replace(openapiNetworkBaseSpec, "./schemas/user.yaml", "../schemas/user.yaml", 1),
+			"schemas/user.yaml": openapiNetworkBaseSchema,
+		})
+		gitRun(t, other, "checkout", "-q", "-b", "feature")
+		gitCommitFiles(t, other, "break the shared schema", map[string]string{
+			"schemas/user.yaml": openapiNetworkHeadSchema,
+			".oasdiff.yaml":     "unmatch-path: \".*\"\n",
+		})
+		t.Chdir(other)
+
+		var err error
+		out := captureStdout(t, func() { err = mage.Openapi{}.Breaking("base=" + otherBase) })
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "breaking OpenAPI changes are not allowed")
+		assert.Contains(t, out, `notice: openapi:breaking: ".oasdiff.yaml" changed since the base`)
+		assert.Contains(t, out, "schemas/user.yaml:6:5: error: [response-property-type-changed] GET /v1/users/{id}")
+	})
+
 	t.Run("lint applies the fail severity", func(t *testing.T) {
 		var err error
 		out := captureStdout(t, func() { err = mage.Openapi{}.Lint() })

@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -14,11 +16,17 @@ import (
 	"github.com/mrz1836/mage-x/pkg/utils"
 )
 
-// oasdiff change levels in its JSON output.
+// oasdiff change levels in its JSON output. Any other value is treated as an
+// error, so a missing or new level cannot silently pass the check.
 const (
+	oasdiffLevelInfo = 1
 	oasdiffLevelWarn = 2
 	oasdiffLevelErr  = 3
 )
+
+// openapiMaxSemverMajor is the first major number treated as a date or
+// calendar version (2024-11-15, 20241115, 2024.11.0) rather than semver.
+const openapiMaxSemverMajor = 1000
 
 // oasdiffExitFailOn is the exit code oasdiff uses when a --fail-on threshold
 // matched. magex never passes --fail-on, but a repository's .oasdiff config
@@ -40,6 +48,10 @@ var (
 
 	// openapiPathVersionPattern matches a path segment that is a version: "v1", "v10".
 	openapiPathVersionPattern = regexp.MustCompile(`^v(\d+)$`)
+
+	// openapiCalendarVersionPattern recognizes date and calendar versions
+	// (2024-11-15, 20241115, 2024.11.0) for a clearer notice.
+	openapiCalendarVersionPattern = regexp.MustCompile(`^[vV]?\d{4}(?:[-.]\d{1,2}|\d{4})`)
 )
 
 // oasdiffChange is one entry of `oasdiff breaking|changelog --format json`.
@@ -115,9 +127,15 @@ type breakingFinding struct {
 }
 
 // warningLevel reports whether oasdiff rated the change a warning (possibly
-// breaking) rather than an error. Warnings never fail the check.
+// breaking) or information rather than an error. Those never fail the check;
+// an error or an unknown level does.
 func (f breakingFinding) warningLevel() bool {
-	return f.change.Level < oasdiffLevelErr
+	return isOasdiffWarningLevel(f.change.Level)
+}
+
+// isOasdiffWarningLevel reports whether level is oasdiff's WARN or INFO.
+func isOasdiffWarningLevel(level int) bool {
+	return level == oasdiffLevelWarn || level == oasdiffLevelInfo
 }
 
 // blocking reports whether the change fails the check.
@@ -188,6 +206,10 @@ func (r *openapiRunner) breaking(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	removalsAllowed, err := readRemovedSpecIgnores(ignoreFile)
+	if err != nil {
+		return err
+	}
 
 	cmp, skip, err := r.prepareComparison(ctx, openapiCmdBreaking, root, cfg.compare)
 	if err != nil || skip {
@@ -205,20 +227,21 @@ func (r *openapiRunner) breaking(ctx context.Context, args []string) error {
 		if discoverErr != nil {
 			return discoverErr
 		}
-		specs := sortedSpecUnion(baseSpecs, cmp.headSpecs)
-		if len(specs) == 0 {
+		pairs, pairErr := pairOpenapiSpecs(baseDir, root, baseSpecs, cmp.headSpecs)
+		if pairErr != nil {
+			return pairErr
+		}
+		if len(pairs) == 0 {
 			return noOpenapiSpecsError(cfg.compare.specs)
 		}
-		report.specs = len(specs)
+		report.specs = len(pairs)
 
 		checker := breakingChecker{
-			runner: r, oasdiff: oasdiff, root: root, baseDir: baseDir,
-			allow: cfg.allow, ignoreFile: ignoreFile, ignoreLabel: ignoreFileLabel(root, ignoreFile),
+			runner: r, oasdiff: oasdiff, root: root, baseDir: baseDir, allow: cfg.allow,
+			ignoreFile: ignoreFile, ignoreLabel: ignoreFileLabel(root, ignoreFile), removalsAllowed: removalsAllowed,
 		}
-		for _, spec := range specs {
-			baseDoc, inBase := baseSpecs[spec]
-			headDoc, inHead := cmp.headSpecs[spec]
-			if checkErr := checker.check(ctx, &report, spec, optionalDoc(baseDoc, inBase), optionalDoc(headDoc, inHead)); checkErr != nil {
+		for _, pair := range pairs {
+			if checkErr := checker.check(ctx, &report, pair); checkErr != nil {
 				return checkErr
 			}
 		}
@@ -228,6 +251,108 @@ func (r *openapiRunner) breaking(ctx context.Context, args []string) error {
 		return err
 	}
 	return r.reportBreaking(root, report)
+}
+
+// openapiSpecPair is one spec to compare: its base and HEAD versions, either
+// of which may be missing.
+type openapiSpecPair struct {
+	// spec is the HEAD path, or the base path of a removed spec.
+	spec string
+
+	// baseSpec is the base path; it differs from spec for a renamed spec.
+	baseSpec string
+
+	base *openapiDocument
+	head *openapiDocument
+}
+
+// renamed reports whether the spec moved between the base and HEAD.
+func (p openapiSpecPair) renamed() bool {
+	return p.base != nil && p.head != nil && p.baseSpec != p.spec
+}
+
+// pairOpenapiSpecs lines up the base and HEAD specs by path. A spec that
+// exists only at the base and one that exists only at HEAD with byte-identical
+// content are paired as a rename (git mv), so the move itself is not reported
+// as a removed spec; their external $refs are still compared.
+func pairOpenapiSpecs(baseDir, headDir string, baseSpecs, headSpecs map[string]openapiDocument) ([]openapiSpecPair, error) {
+	removedByDigest := make(map[string][]string)
+	for _, spec := range slices.Sorted(maps.Keys(baseSpecs)) {
+		if _, ok := headSpecs[spec]; ok {
+			continue
+		}
+		digest, err := fileSHA256(filepath.Join(baseDir, filepath.FromSlash(spec)))
+		if err != nil {
+			return nil, fmt.Errorf("read base %s: %w", spec, err)
+		}
+		removedByDigest[digest] = append(removedByDigest[digest], spec)
+	}
+
+	renamedFrom := make(map[string]string)
+	if len(removedByDigest) > 0 {
+		for _, spec := range slices.Sorted(maps.Keys(headSpecs)) {
+			if _, ok := baseSpecs[spec]; ok {
+				continue
+			}
+			digest, err := fileSHA256(filepath.Join(headDir, filepath.FromSlash(spec)))
+			if err != nil {
+				return nil, fmt.Errorf("read %s: %w", spec, err)
+			}
+			if candidates := removedByDigest[digest]; len(candidates) > 0 {
+				renamedFrom[spec] = candidates[0]
+				removedByDigest[digest] = candidates[1:]
+			}
+		}
+	}
+	movedAway := make(map[string]bool, len(renamedFrom))
+	for _, old := range renamedFrom {
+		movedAway[old] = true
+	}
+
+	pairs := make([]openapiSpecPair, 0, len(baseSpecs)+len(headSpecs))
+	for _, spec := range sortedSpecUnion(baseSpecs, headSpecs) {
+		if movedAway[spec] {
+			continue
+		}
+		baseSpec := spec
+		if old, ok := renamedFrom[spec]; ok {
+			baseSpec = old
+		}
+		baseDoc, inBase := baseSpecs[baseSpec]
+		headDoc, inHead := headSpecs[spec]
+		pairs = append(pairs, openapiSpecPair{
+			spec: spec, baseSpec: baseSpec,
+			base: optionalDoc(baseDoc, inBase), head: optionalDoc(headDoc, inHead),
+		})
+	}
+	return pairs, nil
+}
+
+// readRemovedSpecIgnores returns the spec paths whose removal the ignore file
+// allows. oasdiff ignore lines name an operation, which a removed spec does not
+// have, so magex reads its own form: a line whose first word is
+// api-spec-removed (any case) and whose second word is the spec path relative
+// to the repository root, e.g. "api-spec-removed api/v1/openapi.yaml". oasdiff
+// matches no change against such a line, so it is safe in the same file.
+func readRemovedSpecIgnores(ignoreFile string) (map[string]bool, error) {
+	allowed := make(map[string]bool)
+	if ignoreFile == "" {
+		return allowed, nil
+	}
+	// The path comes from the user's own setting or the repository's default
+	// ignore file, and is only read.
+	data, err := os.ReadFile(filepath.Clean(ignoreFile)) //nolint:gosec // G304: user-configured ignore file, read only
+	if err != nil {
+		return nil, fmt.Errorf("read ignore file %s: %w", ignoreFile, err)
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 || !strings.EqualFold(fields[0], openapiSpecRemovedID) {
+			continue
+		}
+		allowed[path.Clean(strings.TrimPrefix(filepath.ToSlash(fields[1]), "./"))] = true
+	}
+	return allowed, nil
 }
 
 // optionalDoc returns &doc when ok, else nil.
@@ -253,67 +378,75 @@ func ignoreFileLabel(root, ignoreFile string) string {
 
 // breakingChecker compares one spec at a time.
 type breakingChecker struct {
-	runner      *openapiRunner
-	oasdiff     string
-	root        string
-	baseDir     string
-	allow       openapiAllowRules
-	ignoreFile  string
-	ignoreLabel string
+	runner          *openapiRunner
+	oasdiff         string
+	root            string
+	baseDir         string
+	allow           openapiAllowRules
+	ignoreFile      string
+	ignoreLabel     string
+	removalsAllowed map[string]bool
 }
 
-// check compares spec between the base and HEAD and adds the results to report.
-func (c breakingChecker) check(ctx context.Context, report *breakingReport, spec string, base, head *openapiDocument) error {
+// check compares one spec pair and adds the results to report.
+func (c breakingChecker) check(ctx context.Context, report *breakingReport, pair openapiSpecPair) error {
 	switch {
-	case base == nil && head != nil:
-		report.notes = append(report.notes, spec+" is new since the base; there is nothing to compare it with")
+	case pair.base == nil && pair.head != nil:
+		report.notes = append(report.notes, pair.spec+" is new since the base; there is nothing to compare it with")
 		return nil
-	case base != nil && head == nil:
-		findings, notes := evaluateRemovedSpec(spec, *base, c.allow)
+	case pair.base != nil && pair.head == nil:
+		findings, notes := evaluateRemovedSpec(pair.spec, *pair.base, c.allow, c.removalsAllowed[pair.spec], c.ignoreLabel)
 		report.findings = append(report.findings, findings...)
 		report.notes = append(report.notes, notes...)
 		return nil
-	case base == nil:
+	case pair.base == nil:
 		return nil
 	}
+	if pair.renamed() {
+		report.notes = append(report.notes, fmt.Sprintf("%s was renamed from %s with identical content; compared it with the base version of %s",
+			pair.spec, pair.baseSpec, pair.baseSpec))
+	}
 
-	basePath := filepath.Join(c.baseDir, filepath.FromSlash(spec))
-	changes, err := c.runner.oasdiffBreaking(ctx, c.oasdiff, c.root, basePath, spec, "")
+	changes, err := c.runner.oasdiffBreaking(ctx, c.oasdiff, c.baseDir, c.root, pair, "")
 	if err != nil {
 		return err
 	}
 	ignored := make([]bool, len(changes))
 	if c.ignoreFile != "" && len(changes) > 0 {
-		kept, ignoreErr := c.runner.oasdiffBreaking(ctx, c.oasdiff, c.root, basePath, spec, c.ignoreFile)
+		kept, ignoreErr := c.runner.oasdiffBreaking(ctx, c.oasdiff, c.baseDir, c.root, pair, c.ignoreFile)
 		if ignoreErr != nil {
 			return ignoreErr
 		}
 		ignored = markIgnoredChanges(changes, kept)
 	}
 
-	findings, notes := evaluateBreakingChanges(spec, *base, head, changes, ignored, c.allow, c.ignoreLabel)
+	findings, notes := evaluateBreakingChanges(pair.spec, *pair.base, pair.head, changes, ignored, c.allow, c.ignoreLabel)
 	report.findings = append(report.findings, findings...)
 	report.notes = append(report.notes, notes...)
 	return nil
 }
 
-// oasdiffBreaking runs `oasdiff breaking` from root and returns its changes.
+// oasdiffBreaking runs `oasdiff breaking` for one spec pair and returns its
+// changes.
 //
-// The repository's .oasdiff config file, if any, applies (severity levels,
-// deprecation days, path filters); the flags below override the settings magex
-// depends on. ignoreFile is passed for both errors and warnings; an empty
-// value disables any ignore file the config names.
-func (r *openapiRunner) oasdiffBreaking(ctx context.Context, bin, root, basePath, headPath, ignoreFile string) ([]oasdiffChange, error) {
+// oasdiff runs in the base worktree with the base spec given relative to it
+// and the HEAD spec by absolute path. oasdiff reads its .oasdiff config only
+// from its working directory, so the base's configuration applies and a change
+// under review cannot loosen its own check (with unmatch-path or
+// severity-levels, for example). The flags below override the settings magex
+// depends on; ignoreFile is passed for errors and warnings, and an empty value
+// disables any ignore file the base config names.
+func (r *openapiRunner) oasdiffBreaking(ctx context.Context, bin, baseDir, root string, pair openapiSpecPair, ignoreFile string) ([]oasdiffChange, error) {
 	args := []string{
-		"breaking", basePath, filepath.FromSlash(headPath),
+		"breaking", filepath.FromSlash(pair.baseSpec), filepath.Join(root, filepath.FromSlash(pair.spec)),
 		"--format", "json", "--open=false", "--composed=false",
 		"--err-ignore=" + ignoreFile, "--warn-ignore=" + ignoreFile,
 	}
-	run, err := r.runTool(ctx, root, bin, args)
+	run, err := r.runTool(ctx, baseDir, bin, args)
 	if err != nil {
-		return nil, fmt.Errorf("oasdiff breaking %s: %w", headPath, err)
+		return nil, fmt.Errorf("oasdiff breaking %s: %w", pair.spec, err)
 	}
-	return parseOasdiffChanges(run, "breaking", headPath)
+	return parseOasdiffChanges(run, "breaking", pair.spec)
 }
 
 // parseOasdiffChanges decodes oasdiff JSON output, accepting exit code 0 and
@@ -433,10 +566,14 @@ func newAllowContext(spec string, base openapiDocument, head *openapiDocument, r
 
 // describeVersion explains why a version cannot be used by a version rule.
 func describeVersion(side, version string) string {
-	if version == "" {
+	switch {
+	case version == "":
 		return "the " + side + " spec has no info.version"
+	case openapiCalendarVersionPattern.MatchString(strings.TrimSpace(version)):
+		return fmt.Sprintf("the %s info.version %q is a date or calendar version, not a semantic version", side, version)
+	default:
+		return fmt.Sprintf("the %s info.version %q is not a version number", side, version)
 	}
-	return fmt.Sprintf("the %s info.version %q is not a version number", side, version)
 }
 
 // reasons lists the rules that allow change.
@@ -445,7 +582,7 @@ func (a allowContext) reasons(change oasdiffChange, ignored bool) []string {
 	if ignored {
 		reasons = append(reasons, a.ignoreLabel)
 	}
-	if change.Level < oasdiffLevelErr {
+	if isOasdiffWarningLevel(change.Level) {
 		return reasons
 	}
 	if a.preV1 != "" {
@@ -504,7 +641,7 @@ func evaluateBreakingChanges(
 			change:    change,
 			allowedBy: allow.reasons(change, i < len(ignored) && ignored[i]),
 		})
-		if change.Level >= oasdiffLevelErr {
+		if !isOasdiffWarningLevel(change.Level) {
 			hasError = true
 		}
 	}
@@ -515,24 +652,27 @@ func evaluateBreakingChanges(
 }
 
 // evaluateRemovedSpec reports a spec that exists at the base but not at HEAD.
-// Only the pre-v1 rule can allow it: the other rules need a HEAD spec.
-func evaluateRemovedSpec(spec string, base openapiDocument, rules openapiAllowRules) ([]breakingFinding, []string) {
+// The pre-v1 rule and an api-spec-removed line in the ignore file
+// (removalIgnored) can allow it; the other rules need a HEAD spec.
+func evaluateRemovedSpec(spec string, base openapiDocument, rules openapiAllowRules, removalIgnored bool, ignoreLabel string) ([]breakingFinding, []string) {
 	change := oasdiffChange{
 		ID:    openapiSpecRemovedID,
 		Text:  "the OpenAPI spec was removed (or no longer has a top-level openapi or swagger key)",
 		Level: oasdiffLevelErr,
 	}
-	return evaluateBreakingChanges(spec, base, nil, []oasdiffChange{change}, nil, rules, "")
+	return evaluateBreakingChanges(spec, base, nil, []oasdiffChange{change}, []bool{removalIgnored}, rules, ignoreLabel)
 }
 
-// parseOpenapiMajor returns the major number of a lenient info.version.
+// parseOpenapiMajor returns the major number of a lenient info.version. Dates
+// and calendar versions (2024-11-15, 20241115, 2024.11.0: any major of 1000 or
+// more) are not semantic versions, so they do not parse.
 func parseOpenapiMajor(version string) (int, bool) {
 	match := openapiVersionPattern.FindStringSubmatch(strings.TrimSpace(version))
 	if match == nil {
 		return 0, false
 	}
 	major, err := strconv.Atoi(match[1])
-	if err != nil {
+	if err != nil || major >= openapiMaxSemverMajor {
 		return 0, false
 	}
 	return major, true
@@ -628,7 +768,17 @@ func (report breakingReport) summaryMarkdown(blocked, allowed, warnings int) str
 	} else {
 		b.WriteString("| Spec | Change | Operation | Message | Allowed by |\n")
 		b.WriteString("| --- | --- | --- | --- | --- |\n")
-		for _, f := range report.findings {
+		// Blocking changes come first so the row limit never hides them behind
+		// allowed changes and warnings; the annotations always list every change.
+		rows := slices.Clone(report.findings)
+		slices.SortStableFunc(rows, func(a, b breakingFinding) int {
+			return findingRank(a) - findingRank(b)
+		})
+		for i, f := range rows {
+			if i == openapiSummaryRowLimit {
+				fmt.Fprintf(&b, "\n%d more not shown; see the annotations.\n", len(rows)-openapiSummaryRowLimit)
+				break
+			}
 			allowedBy := strings.Join(f.allowedBy, "; ")
 			switch {
 			case f.blocking():
@@ -651,9 +801,26 @@ func (report breakingReport) summaryMarkdown(blocked, allowed, warnings int) str
 
 	if len(report.notes) > 0 {
 		b.WriteString("\n**Notes**\n\n")
-		for _, note := range report.notes {
+		for i, note := range report.notes {
+			if i == openapiSummaryRowLimit {
+				fmt.Fprintf(&b, "- %d more; see the notices in the log.\n", len(report.notes)-openapiSummaryRowLimit)
+				break
+			}
 			b.WriteString("- " + markdownCell(note) + "\n")
 		}
 	}
 	return b.String()
+}
+
+// findingRank orders summary rows: blocking changes, then allowed changes,
+// then warnings.
+func findingRank(f breakingFinding) int {
+	switch {
+	case f.blocking():
+		return 0
+	case len(f.allowedBy) > 0 && !f.warningLevel():
+		return 1
+	default:
+		return 2
+	}
 }

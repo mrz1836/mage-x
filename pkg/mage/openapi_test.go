@@ -337,33 +337,86 @@ func TestParseOpenapiParams(t *testing.T) {
 	require.ErrorIs(t, err, errOpenapiParam)
 }
 
-func TestRelevantOpenapiChanges(t *testing.T) {
-	patterns := []string{"api/**/*.yaml"}
-	specs := []string{"api/v1/openapi.yaml", "api/admin/openapi.yaml"}
-	changes := []FileChange{
-		{Path: "api/v1/openapi.yaml", Status: ChangeModified},
-		{Path: "api/v1/schemas/user.json", Status: ChangeModified},
-		{Path: "api/shared/common.yaml", Status: ChangeAdded},
-		{Path: "api/old/openapi.yaml", Status: ChangeDeleted},
-		{Path: "api/shared/README.md", Status: ChangeModified},
-		{Path: "cmd/main.go", Status: ChangeModified},
+func TestDiscoverOpenapiSpecsRejectsUnsafePaths(t *testing.T) {
+	patterns := []string{"api/*.yaml"}
+	writeSpec := func(t *testing.T, root, name string) {
+		t.Helper()
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "api"), 0o750))
+		if err := os.WriteFile(filepath.Join(root, "api", name), []byte(testOpenapiSpec("1.0.0")), 0o600); err != nil {
+			t.Skipf("this file system does not allow the name %q: %v", name, err)
+		}
 	}
 
-	relevant := relevantOpenapiChanges(changes, patterns, specs)
-	paths := make([]string, 0, len(relevant))
-	for _, change := range relevant {
-		paths = append(paths, change.Path)
-	}
-	assert.Equal(t, []string{
-		"api/v1/openapi.yaml", "api/v1/schemas/user.json", "api/shared/common.yaml", "api/old/openapi.yaml",
-	}, paths)
-
-	t.Run("spec at the repository root makes every change relevant", func(t *testing.T) {
-		assert.Len(t, relevantOpenapiChanges(changes, []string{"openapi.yaml"}, []string{"openapi.yaml"}), len(changes))
+	t.Run("control characters are skipped", func(t *testing.T) {
+		root := t.TempDir()
+		writeSpec(t, root, "openapi.yaml")
+		writeSpec(t, root, "x\n::warning::y.yaml")
+		specs, err := discoverOpenapiSpecs(root, patterns)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"api/openapi.yaml"}, slices.Sorted(maps.Keys(specs)))
 	})
 
-	t.Run("no changes", func(t *testing.T) {
-		assert.Empty(t, relevantOpenapiChanges(nil, patterns, specs))
+	t.Run("a colon is an error", func(t *testing.T) {
+		root := t.TempDir()
+		writeSpec(t, root, "main:openapi.yaml")
+		_, err := discoverOpenapiSpecs(root, patterns)
+		require.ErrorIs(t, err, errOpenapiSpecPath)
+		assert.Contains(t, err.Error(), "git revision")
+	})
+
+	t.Run("a colon in a non-spec file is fine", func(t *testing.T) {
+		root := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "api"), 0o750))
+		if err := os.WriteFile(filepath.Join(root, "api", "a:b.yaml"), []byte("name: x\n"), 0o600); err != nil {
+			t.Skipf("this file system does not allow colons: %v", err)
+		}
+		specs, err := discoverOpenapiSpecs(root, patterns)
+		require.NoError(t, err)
+		assert.Empty(t, specs)
+	})
+}
+
+func TestOpenapiHandleMissingBase(t *testing.T) {
+	prBase := openapiCompareSettings{baseMode: OpenapiBasePRBase}
+	newHarness := func(t *testing.T, actions bool, event string) *openapiTestHarness {
+		t.Helper()
+		h := newOpenapiTestHarness(t, actions, nil)
+		env := map[string]string{envGitHubEventName: event}
+		if actions {
+			env[envGitHubActions] = trueValue
+			env[envGitHubStepSummary] = h.summary
+		}
+		h.runner.out.getenv = func(name string) string { return env[name] }
+		return h
+	}
+
+	for _, event := range []string{"pull_request", "pull_request_target", "merge_group"} {
+		t.Run("fails for a "+event+" event in actions", func(t *testing.T) {
+			h := newHarness(t, true, event)
+			err := h.runner.handleMissingBase(openapiCmdBreaking, prBase, "no base")
+			require.ErrorIs(t, err, errOpenapiNoBase)
+			assert.Contains(t, err.Error(), "fetch-depth: 0")
+			assert.Contains(t, err.Error(), EnvBaseRef)
+		})
+	}
+
+	t.Run("warns for a push in actions", func(t *testing.T) {
+		h := newHarness(t, true, "push")
+		require.NoError(t, h.runner.handleMissingBase(openapiCmdBreaking, prBase, "no base found"))
+		assert.Equal(t, "::warning::openapi:breaking skipped: no base found\n", h.out.String())
+		assert.Equal(t, "## OpenAPI breaking changes\n\nSkipped: no base found.\n", h.summaryText(t))
+	})
+
+	t.Run("notice locally, even for a pull request event", func(t *testing.T) {
+		h := newHarness(t, false, "pull_request")
+		require.NoError(t, h.runner.handleMissingBase(openapiCmdChangelog, prBase, "no base found"))
+		assert.Equal(t, "notice: openapi:changelog skipped: no base found\n", h.out.String())
+	})
+
+	t.Run("notice for a first release with last-tag", func(t *testing.T) {
+		h := newHarness(t, true, "pull_request")
+		require.NoError(t, h.runner.handleMissingBase(openapiCmdBreaking, openapiCompareSettings{baseMode: OpenapiBaseLastTag}, "no tag"))
+		assert.Equal(t, "::notice::openapi:breaking skipped: no tag\n", h.out.String())
 	})
 }
 
@@ -513,12 +566,34 @@ func TestResolveOpenapiBase(t *testing.T) {
 		assert.Equal(t, baseRefFromLastTag, base.Source)
 	})
 
+	t.Run("last-tag skips a tag on HEAD", func(t *testing.T) {
+		dir, initial := newGitTestRepo(t)
+		runGit(t, dir, "tag", "v1.0.0")
+		commitFiles(t, dir, "release", map[string]string{"a.txt": "a\n"})
+		runGit(t, dir, "tag", "v1.1.0")
+
+		base, ok, _, err := resolveOpenapiBase(t.Context(), openapiCompareSettings{baseMode: OpenapiBaseLastTag})
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.Equal(t, initial, base.Commit, "a tag push compares with the previous release")
+		assert.Equal(t, "v1.0.0", base.Ref)
+	})
+
+	t.Run("last-tag when HEAD is the first release", func(t *testing.T) {
+		dir, _ := newGitTestRepo(t)
+		runGit(t, dir, "tag", "v1.0.0")
+		_, ok, reason, err := resolveOpenapiBase(t.Context(), openapiCompareSettings{baseMode: OpenapiBaseLastTag})
+		require.NoError(t, err)
+		assert.False(t, ok)
+		assert.Contains(t, reason, "no earlier vX.Y.Z release tag")
+	})
+
 	t.Run("last-tag without tags", func(t *testing.T) {
 		newGitTestRepo(t)
 		_, ok, reason, err := resolveOpenapiBase(t.Context(), openapiCompareSettings{baseMode: OpenapiBaseLastTag})
 		require.NoError(t, err)
 		assert.False(t, ok)
-		assert.Contains(t, reason, "no vX.Y.Z release tag")
+		assert.Contains(t, reason, "no earlier vX.Y.Z release tag")
 	})
 
 	t.Run("pr-base from MAGE_X_BASE_REF", func(t *testing.T) {

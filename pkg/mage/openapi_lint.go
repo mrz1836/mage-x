@@ -3,12 +3,17 @@ package mage
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+
+	"gopkg.in/yaml.v3"
 
 	"github.com/mrz1836/mage-x/pkg/utils"
 )
@@ -24,10 +29,6 @@ const (
 // lintFailNone is the fail threshold of MAGE_X_OPENAPI_LINT_FAIL_SEVERITY=none:
 // no finding fails the check.
 const lintFailNone = -1
-
-// lintFindingsTableLimit caps the failing findings listed in the job summary;
-// the annotations and the log always carry all of them.
-const lintFindingsTableLimit = 50
 
 // vacuumExitFailed is vacuum's exit code when results meet its own fail
 // severity or minimum score. magex disables both, but a vacuum config file
@@ -164,6 +165,11 @@ func (r *openapiRunner) lint(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	if ruleset != "" {
+		if rulesetErr := validateLintRuleset(root, ruleset); rulesetErr != nil {
+			return rulesetErr
+		}
+	}
 	specs, err := discoverOpenapiSpecs(root, specCfg.patterns)
 	if err != nil {
 		return err
@@ -175,6 +181,11 @@ func (r *openapiRunner) lint(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	vacuumConfig, removeConfig, err := writeEmptyVacuumConfig()
+	if err != nil {
+		return err
+	}
+	defer removeConfig()
 
 	report := lintReport{
 		ruleset:  "vacuum recommended rules",
@@ -192,7 +203,7 @@ func (r *openapiRunner) lint(ctx context.Context, args []string) error {
 		report.ruleset, failName)
 
 	for _, spec := range report.specs {
-		results, err := r.vacuumLint(ctx, vacuum, root, spec, ruleset)
+		results, err := r.vacuumLint(ctx, vacuum, root, spec, ruleset, vacuumConfig)
 		if err != nil {
 			return err
 		}
@@ -201,13 +212,66 @@ func (r *openapiRunner) lint(ctx context.Context, args []string) error {
 	return r.reportLint(report)
 }
 
+// validateLintRuleset rejects a ruleset vacuum would accept but apply no rules
+// from, such as an empty mapping: it must be a YAML or JSON mapping with a
+// top-level extends or rules key.
+func validateLintRuleset(root, ruleset string) error {
+	name := ruleset
+	if rel, ok := repoRelativePath(root, ruleset); ok {
+		name = rel
+	}
+	// The path comes from the user's setting or a ruleset file in the
+	// repository, and is only read.
+	data, err := os.ReadFile(filepath.Clean(ruleset)) //nolint:gosec // G304: user-configured ruleset, read only
+	if err != nil {
+		return fmt.Errorf("%w: read ruleset %s: %w", errOpenapiSetting, name, err)
+	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return fmt.Errorf("%w: ruleset %s does not parse: %w", errOpenapiSetting, name, err)
+	}
+	if doc.Kind == yaml.DocumentNode && len(doc.Content) > 0 && doc.Content[0].Kind == yaml.MappingNode {
+		top := doc.Content[0]
+		for i := 0; i+1 < len(top.Content); i += 2 {
+			if key := top.Content[i].Value; key == "extends" || key == "rules" {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("%w: ruleset %s has no top-level extends or rules key, so vacuum would apply no rules; "+
+		"fix it or point %s at another ruleset", errOpenapiSetting, name, EnvOpenapiLintRuleset)
+}
+
+// writeEmptyVacuumConfig creates an empty vacuum configuration file and
+// returns its path with a function that removes it. Passing it with --config
+// stops vacuum from reading a vacuum.conf.yaml in its working directory, which
+// could switch the ruleset or other options behind the settings magex reports.
+func writeEmptyVacuumConfig() (string, func(), error) {
+	f, err := os.CreateTemp("", "magex-vacuum-*.yaml")
+	if err != nil {
+		return "", func() {}, fmt.Errorf("create empty vacuum config: %w", err)
+	}
+	name := f.Name()
+	remove := func() {
+		if removeErr := os.Remove(name); removeErr != nil && !errors.Is(removeErr, fs.ErrNotExist) {
+			utils.Debug("Could not remove %s: %v", name, removeErr)
+		}
+	}
+	if err := f.Close(); err != nil {
+		remove()
+		return "", func() {}, fmt.Errorf("close empty vacuum config: %w", err)
+	}
+	return name, remove, nil
+}
+
 // vacuumLint runs `vacuum lint` on one spec from root and returns its results.
 // vacuum's own failure exit and update check are disabled; magex applies the
-// fail severity itself.
-func (r *openapiRunner) vacuumLint(ctx context.Context, bin, root, spec, ruleset string) ([]vacuumResult, error) {
+// fail severity itself. configFile is an empty vacuum configuration, so only
+// the flags below and the resolved ruleset apply.
+func (r *openapiRunner) vacuumLint(ctx context.Context, bin, root, spec, ruleset, configFile string) ([]vacuumResult, error) {
 	args := []string{
 		"lint", spec, "--format", "json", "--no-update-check",
-		"--fail-severity", "none", "--min-score", "0",
+		"--fail-severity", "none", "--min-score", "0", "--config", configFile,
 	}
 	if ruleset != "" {
 		args = append(args, "--ruleset", ruleset)
@@ -312,8 +376,8 @@ func (report lintReport) summaryMarkdown(failing []lintFinding) string {
 	b.WriteString("| File | Line | Severity | Rule | Message |\n")
 	b.WriteString("| --- | ---: | --- | --- | --- |\n")
 	for i, finding := range failing {
-		if i == lintFindingsTableLimit {
-			fmt.Fprintf(&b, "\n%d more not shown; see the annotations.\n", len(failing)-lintFindingsTableLimit)
+		if i == openapiSummaryRowLimit {
+			fmt.Fprintf(&b, "\n%d more not shown; see the annotations.\n", len(failing)-openapiSummaryRowLimit)
 			break
 		}
 		line := ""

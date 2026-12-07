@@ -43,30 +43,33 @@ func (r *openapiRunner) changelog(ctx context.Context, args []string) error {
 		if discoverErr != nil {
 			return discoverErr
 		}
-		specs := sortedSpecUnion(baseSpecs, cmp.headSpecs)
-		if len(specs) == 0 {
+		pairs, pairErr := pairOpenapiSpecs(baseDir, root, baseSpecs, cmp.headSpecs)
+		if pairErr != nil {
+			return pairErr
+		}
+		if len(pairs) == 0 {
 			return noOpenapiSpecsError(cfg.specs)
 		}
 
-		for _, spec := range specs {
-			_, inBase := baseSpecs[spec]
-			_, inHead := cmp.headSpecs[spec]
+		for _, pair := range pairs {
 			switch {
-			case inBase && inHead:
-				basePath := filepath.Join(baseDir, filepath.FromSlash(spec))
-				section, changed, specErr := r.specChangelog(ctx, oasdiff, root, basePath, spec)
+			case pair.base != nil && pair.head != nil:
+				section, changed, specErr := r.specChangelog(ctx, oasdiff, baseDir, root, pair)
 				if specErr != nil {
 					return specErr
 				}
-				if changed {
+				switch {
+				case changed:
 					sections = append(sections, section)
-				} else {
-					unchanged = append(unchanged, spec)
+				case pair.renamed():
+					sections = append(sections, section+"No API changes.\n")
+				default:
+					unchanged = append(unchanged, pair.spec)
 				}
-			case inHead:
-				sections = append(sections, changelogSpecHeading(spec)+"New since the base; there is no earlier version to compare.\n")
+			case pair.head != nil:
+				sections = append(sections, changelogSpecHeading(pair)+"New since the base; there is no earlier version to compare.\n")
 			default:
-				sections = append(sections, changelogSpecHeading(spec)+"Removed since the base.\n")
+				sections = append(sections, changelogSpecHeading(pair)+"Removed since the base.\n")
 			}
 		}
 		return nil
@@ -76,52 +79,84 @@ func (r *openapiRunner) changelog(ctx context.Context, args []string) error {
 	}
 
 	markdown := changelogMarkdown(cmp.base, sections, unchanged)
-	if r.out.getenv(envGitHubStepSummary) != "" {
-		if err := r.out.appendStepSummary(markdown); err != nil {
-			return err
+	if r.out.getenv(envGitHubStepSummary) == "" {
+		if _, err := fmt.Fprint(r.out.out, markdown); err != nil {
+			return fmt.Errorf("write OpenAPI changelog: %w", err)
 		}
-		utils.Success("Wrote the OpenAPI changelog to the job summary")
 		return nil
 	}
-	if _, err := fmt.Fprint(r.out.out, markdown); err != nil {
-		return fmt.Errorf("write OpenAPI changelog: %w", err)
+
+	summary, truncated := truncateChangelogSummary(markdown)
+	if truncated {
+		// The summary cannot hold it all, so the full changelog goes to the log.
+		if _, err := fmt.Fprint(r.out.out, markdown); err != nil {
+			return fmt.Errorf("write OpenAPI changelog: %w", err)
+		}
 	}
+	if err := r.out.appendStepSummary(summary); err != nil {
+		return err
+	}
+	utils.Success("Wrote the OpenAPI changelog to the job summary")
 	return nil
 }
 
-// specChangelog returns the markdown changelog section for one spec, and
+// truncateChangelogSummary cuts markdown at a line boundary so the job
+// summary section stays under openapiSummaryByteLimit, and says where the
+// rest is.
+func truncateChangelogSummary(markdown string) (string, bool) {
+	if len(markdown) <= openapiSummaryByteLimit {
+		return markdown, false
+	}
+	const note = "\n_The changelog is too large for the job summary and was truncated here; " +
+		"the full changelog is in the job log._\n"
+	cut := markdown[:openapiSummaryByteLimit-len(note)]
+	if i := strings.LastIndexByte(cut, '\n'); i > 0 {
+		cut = cut[:i+1]
+	}
+	return cut + note, true
+}
+
+// specChangelog returns the markdown changelog section for one spec pair, and
 // whether oasdiff found any change. A JSON run decides that first, so
 // unchanged specs are listed briefly instead of with an empty changelog.
-func (r *openapiRunner) specChangelog(ctx context.Context, bin, root, basePath, spec string) (string, bool, error) {
-	headPath := filepath.FromSlash(spec)
+//
+// Like openapi:breaking, oasdiff runs in the base worktree so only the base's
+// .oasdiff configuration applies.
+func (r *openapiRunner) specChangelog(ctx context.Context, bin, baseDir, root string, pair openapiSpecPair) (string, bool, error) {
+	basePath := filepath.FromSlash(pair.baseSpec)
+	headPath := filepath.Join(root, filepath.FromSlash(pair.spec))
 	common := []string{"--open=false", "--composed=false"}
 
-	run, err := r.runTool(ctx, root, bin, append([]string{"changelog", basePath, headPath, "--format", "json"}, common...))
+	run, err := r.runTool(ctx, baseDir, bin, append([]string{"changelog", basePath, headPath, "--format", "json"}, common...))
 	if err != nil {
-		return "", false, fmt.Errorf("oasdiff changelog %s: %w", spec, err)
+		return "", false, fmt.Errorf("oasdiff changelog %s: %w", pair.spec, err)
 	}
-	changes, err := parseOasdiffChanges(run, "changelog", spec)
+	changes, err := parseOasdiffChanges(run, "changelog", pair.spec)
 	if err != nil {
 		return "", false, err
 	}
 	if len(changes) == 0 {
-		return "", false, nil
+		return changelogSpecHeading(pair), false, nil
 	}
 
-	run, err = r.runTool(ctx, root, bin, append([]string{"changelog", basePath, headPath, "--format", "markdown"}, common...))
+	run, err = r.runTool(ctx, baseDir, bin, append([]string{"changelog", basePath, headPath, "--format", "markdown"}, common...))
 	if err != nil {
-		return "", false, fmt.Errorf("oasdiff changelog %s: %w", spec, err)
+		return "", false, fmt.Errorf("oasdiff changelog %s: %w", pair.spec, err)
 	}
 	if run.exitCode != 0 && run.exitCode != oasdiffExitFailOn {
-		return "", false, toolFailure("oasdiff changelog", spec, run)
+		return "", false, toolFailure("oasdiff changelog", pair.spec, run)
 	}
 	body := shiftMarkdownHeadings(string(run.stdout), changelogHeadingShift)
-	return changelogSpecHeading(spec) + body, true, nil
+	return changelogSpecHeading(pair) + body, true, nil
 }
 
-// changelogSpecHeading starts the section of one spec.
-func changelogSpecHeading(spec string) string {
-	return "### `" + spec + "`\n\n"
+// changelogSpecHeading starts the section of one spec, noting a rename.
+func changelogSpecHeading(pair openapiSpecPair) string {
+	heading := "### `" + pair.spec + "`\n\n"
+	if pair.renamed() {
+		heading += "Renamed from `" + pair.baseSpec + "`.\n\n"
+	}
+	return heading
 }
 
 // changelogMarkdown assembles the changelog document.

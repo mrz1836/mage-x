@@ -508,7 +508,8 @@ func getOpenapiCommands() []CommandDef {
 				"  - major bump: info.version gains a major version\n" +
 				"  - path version: the change's path family gains a higher /vN version\n" +
 				"  - ignore file: the change is listed in the oasdiff ignore file (.oasdiff-ignore)\n\n" +
-				"The check is skipped with a notice when there is no base or no relevant change.\n" +
+				"The check is skipped when nothing changed since the base, or when there is no base\n" +
+				"outside pull request and merge queue events (there, a missing base is an error).\n" +
 				"Parameters: base=<ref> compares against a ref; spec=<path> checks only that spec.",
 			Usage: "magex openapi:breaking [base=<ref>] [spec=<path>]",
 			Examples: []string{

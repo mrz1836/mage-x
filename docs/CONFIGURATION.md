@@ -864,43 +864,60 @@ specs).
 - **Specs.** Every file the globs match that has a top-level `openapi` or `swagger` key
   (YAML or JSON). Shared schema files and other YAML under `api/` are skipped as specs. A
   file that does not parse but looks like a spec is still checked, so a syntax error
-  fails in the tool instead of reading as a removed spec. When the globs match no spec at
-  all, the command fails with a configuration error that names the setting.
+  fails in the tool instead of reading as a removed spec. Paths with control characters
+  are skipped with a warning, and a spec path containing `:` is an error, because oasdiff
+  reads `ref:path` as a git revision. When the globs match no spec at all, the command
+  fails with a configuration error that names the setting.
 - **Base.** With `pr-base`, the base comes from `MAGE_X_BASE_REF`, the pull request or push
-  event, or `origin/HEAD` (see [`MAGE_X_BASE_REF`](#ci-check-tool-variables)); with
-  `last-tag` it is the latest release tag and `MAGE_X_BASE_REF` is not used. When there is
-  no base, the check passes with a notice that says so. When `HEAD` is the tagged commit,
-  `last-tag` finds nothing changed.
-- **Relevant changes.** The check runs only when a committed change since the base
-  (`git diff <base> HEAD`, deletions included) matches the spec globs or lies inside the
-  directory of a spec, where external `$ref` targets usually live. Otherwise it passes
-  with a notice. Shared files elsewhere count when the globs match them, for example
-  `MAGE_X_OPENAPI_SPECS="api/**/*.yaml,shared/schemas/*.yaml"`. With `spec=<path>` the
-  named specs are compared regardless, which also covers uncommitted edits.
+  event, or `origin/HEAD` (see [`MAGE_X_BASE_REF`](#ci-check-tool-variables)). With
+  `last-tag` it is the highest release tag reachable from `HEAD` that does not point at
+  `HEAD` itself, so a tag push compares the new release with the previous one;
+  `MAGE_X_BASE_REF` is not used.
+- **No base.** In GitHub Actions, a `pull_request`, `pull_request_target`, or
+  `merge_group` event always has a base, so not finding it is an error that asks for the
+  base history (`actions/checkout` with `fetch-depth: 0`) or `MAGE_X_BASE_REF`; in a merge
+  queue, set `MAGE_X_BASE_REF: ${{ github.event.merge_group.base_sha }}`. Elsewhere (a
+  push that created a branch, a local clone) the check is skipped with a `warning`
+  annotation and a job summary line in Actions, or a notice locally. With `last-tag` and
+  no earlier release (the first release), it is skipped with a notice.
+- **When it runs.** The comparison runs whenever any committed file differs between the
+  base and `HEAD` (`git diff <base> HEAD`). Narrowing that to spec-like paths would miss
+  breaking changes in external `$ref` targets outside the globs, such as
+  `../schemas/user.yaml`. When nothing changed, the check passes with a notice. With
+  `spec=<path>` the named specs are compared even then, which also covers uncommitted
+  edits.
 - **Comparison.** The base commit is checked out into a temporary git worktree, so
   external `$ref`s resolve against the base tree, and every spec present at the base
   and/or `HEAD` is compared. A spec that is new since the base passes with a notice. A
   spec that was removed (or no longer has an `openapi` or `swagger` key) is a breaking
-  change, `api-spec-removed`, unless the pre-v1 rule allows it.
-- **oasdiff configuration.** oasdiff runs from the repository root, so a committed
-  `.oasdiff.yaml` applies (severity levels, deprecation days, path filters). magex always
-  sets the output format, disables composed mode and uploads, and passes the ignore file
-  itself, overriding those keys.
+  change, `api-spec-removed`, unless the pre-v1 rule or an `api-spec-removed` line in the
+  ignore file allows it. A removed spec and a new spec with byte-identical content
+  (`git mv`) are treated as a rename and compared with each other.
+- **oasdiff configuration.** oasdiff runs in the base worktree and reads its
+  `.oasdiff.*` configuration from its working directory only, so the **base's**
+  configuration applies (severity levels, deprecation days, path filters). A change to
+  `.oasdiff.*` therefore cannot loosen its own check; magex prints a notice when the file
+  changed, and the new configuration applies once it is merged. magex always sets the
+  output format, disables composed mode and uploads, and passes the ignore file itself,
+  overriding those keys.
 
 ### Breaking-change allow rules
 
-oasdiff rates each change as an error (breaking) or a warning (may break clients). A
-breaking change passes when **any enabled rule** matches it; it is then reported as a
-`warning` annotation that lists every rule that matched, for example
+oasdiff rates each change as an error (breaking), a warning (may break clients), or
+information. A breaking change passes when **any enabled rule** matches it; it is then
+reported as a `warning` annotation that lists every rule that matched, for example
 `[allowed by major version bump (1.4.0 -> 2.0.0)]`. oasdiff warnings are reported as
-`warning` annotations and never fail the check. Every remaining breaking change is an
-`error` annotation on the spec (or on the external `$ref` file and line oasdiff reports),
-a row in the job summary table, and makes the command exit with status 1.
+`warning` annotations and never fail the check; a change with a missing or unknown level
+is treated as breaking. Every remaining breaking change is an `error` annotation on the
+spec (or on the external `$ref` file and line oasdiff reports), a row in the job summary
+table, and makes the command exit with status 1.
 
 1. **Pre-v1** (`MAGE_X_OPENAPI_ALLOW_BREAKING_PRE_V1`). The **base** spec's `info.version`
    has major version 0. Versions are parsed leniently: `0.3`, `v0.3.1`, and `0.3.1-beta`
    are all pre-v1. A version that does not parse (`latest`, `1.x`, or none at all) means
-   the rule does not apply, and a notice says so.
+   the rule does not apply, and a notice says so. Dates and calendar versions
+   (`2024-11-15`, `20241115`, `2024.11.0`, or any major of 1000 or more) are not semantic
+   versions, so neither version rule applies to them.
 2. **Major version bump** (`MAGE_X_OPENAPI_ALLOW_BREAKING_ON_MAJOR`). The `HEAD`
    `info.version` has a higher major version than the base: `1.4.0` to `2.0.0` allows the
    change, `1.4.0` to `1.5.0` does not.
@@ -929,13 +946,27 @@ a row in the job summary table, and makes the command exit with status 1.
    # .oasdiff-ignore
    GET /admin/v1/stats api path removed without deprecation
    GET /v1/users removed the required property `email` from the response with the `200` status
+   api-spec-removed api/legacy/openapi.yaml retired in favour of api/v2/openapi.yaml
    ```
 
    magex runs oasdiff once without and once with the file, so ignored changes are still
-   reported, as warnings, instead of disappearing.
+   reported, as warnings, instead of disappearing. A removed spec has no operation for
+   oasdiff to match, so magex reads its own line form: `api-spec-removed` followed by the
+   spec path relative to the repository root (any text after it is a comment). oasdiff
+   matches nothing against such a line, so both forms share the file.
 
-A removed spec can only be allowed by the pre-v1 rule, since the other rules need a
-`HEAD` spec to compare with.
+A removed spec can only be allowed by the pre-v1 rule or an `api-spec-removed` ignore
+line, since the other rules need a `HEAD` spec to compare with.
+
+> **Policy consequences.** Two effects of these rules are easy to miss:
+>
+> - Adding any `/vN+1/...` path to a family allows **every** breaking change on the
+>   `/vN/...` paths of that family in the same change, not only on the paths that gained a
+>   new version. Review such changes with that in mind, or disable
+>   `MAGE_X_OPENAPI_ALLOW_BREAKING_ON_PATH_VERSION`.
+> - A base spec still at a framework's default `0.x` version (`0.0.1`, `0.1.0`) allows
+>   every breaking change under the pre-v1 rule. If the API is already relied on, set a
+>   real `info.version` or disable `MAGE_X_OPENAPI_ALLOW_BREAKING_PRE_V1`.
 
 ### Results and exit codes
 
@@ -944,20 +975,30 @@ A removed spec can only be allowed by the pre-v1 rule, since the other rules nee
 | A breaking change no rule allows                              | `error` annotation per change, summary table, `breaking OpenAPI changes are not allowed` | 1    |
 | Every breaking change is allowed                              | `warning` annotation per change with `[allowed by ...]`                                  | 0    |
 | Only compatible changes                                       | No annotations; the summary says "No breaking changes."                                  | 0    |
-| No base, or no relevant change since the base                 | `notice` saying why the check was skipped                                                | 0    |
+| Nothing changed since the base                                | `notice` saying the check was skipped, and a job summary line                           | 0    |
+| No base: push to a new branch, local clone, or first release  | `warning` annotation and job summary line in Actions; `notice` locally                  | 0    |
+| No base in a `pull_request`, `pull_request_target`, or `merge_group` event | `no comparison base` error explaining `fetch-depth: 0` and `MAGE_X_BASE_REF` | 1    |
 | The globs match no spec                                       | Configuration error naming `MAGE_X_OPENAPI_SPECS` (or `spec=`)                           | 1    |
 | Invalid setting or parameter, or git, oasdiff, or vacuum fails | The error, also as an `error` annotation in GitHub Actions                              | 1    |
 
+The job summary lists at most 50 rows (blocking changes first) and 50 notes; the
+annotations always list every change.
+
 **`openapi:changelog`** writes oasdiff's markdown changelog for every changed spec to the
 job summary in GitHub Actions and to stdout elsewhere. Unchanged specs are listed by name,
-and new or removed specs are noted. It never fails because of breaking changes, only on
-configuration or tool errors.
+and new, removed, and renamed specs are noted. A changelog larger than 900 KB is truncated
+in the job summary (which GitHub limits to 1 MiB per step) and printed in full to the job
+log. It never fails because of breaking changes, only on configuration or tool errors.
 
 **`openapi:lint`** runs vacuum on every spec the globs match, with the resolved ruleset.
-Findings at or above `MAGE_X_OPENAPI_LINT_FAIL_SEVERITY` are `error` annotations and fail
-the command; other `error` and `warn` findings are `warning` annotations, and `info` and
-`hint` findings are notices. The job summary has a per-spec count table and the failing
-findings. vacuum's update check is disabled.
+The ruleset must be a YAML or JSON mapping with a top-level `extends` or `rules` key;
+anything else (such as `{}`, which vacuum would accept and apply no rules from) is a
+configuration error. Findings at or above `MAGE_X_OPENAPI_LINT_FAIL_SEVERITY` are `error`
+annotations and fail the command; other `error` and `warn` findings are `warning`
+annotations, and `info` and `hint` findings are notices. The job summary has a per-spec
+count table and the failing findings. vacuum runs with an empty configuration file, so a
+`vacuum.conf.yaml` in the repository cannot change the ruleset behind the reported one,
+and its update check is disabled.
 
 ## ⚙️ Advanced Configuration
 

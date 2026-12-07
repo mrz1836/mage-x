@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -91,6 +92,13 @@ func TestParseOpenapiMajor(t *testing.T) {
 		{"1.2.3.4", 0, false},
 		{"version 1", 0, false},
 		{"99999999999999999999.0.0", 0, false},
+		{"999.0.0", 999, true},
+		{"2024-11-15", 0, false},
+		{"2025-01-02-beta", 0, false},
+		{"20241115", 0, false},
+		{"2024.11.0", 0, false},
+		{"v2024.1", 0, false},
+		{"1000.0.0", 0, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.version, func(t *testing.T) {
@@ -234,6 +242,25 @@ func TestEvaluateBreakingChangesAllowRules(t *testing.T) {
 			wantNotes: []string{`api.yaml: the major version rule does not apply because the HEAD info.version "next" is not a version number`},
 		},
 		{
+			name:   "date versions are not semantic versions",
+			rules:  openapiAllowRules{preV1: true, majorBump: true},
+			base:   doc("2024-11-15"),
+			head:   head("2025-01-02"),
+			change: change("/a"),
+			wantNotes: []string{
+				`api.yaml: the pre-v1 rule does not apply because the base info.version "2024-11-15" is a date or calendar version, not a semantic version`,
+				`api.yaml: the major version rule does not apply because the base info.version "2024-11-15" is a date or calendar version, not a semantic version`,
+			},
+		},
+		{
+			name:      "calendar version at HEAD",
+			rules:     openapiAllowRules{majorBump: true},
+			base:      doc("1.4.0"),
+			head:      head("2024.11.0"),
+			change:    change("/a"),
+			wantNotes: []string{`api.yaml: the major version rule does not apply because the HEAD info.version "2024.11.0" is a date or calendar version, not a semantic version`},
+		},
+		{
 			name:   "path version bump in the change's family",
 			rules:  openapiAllowRules{pathVersion: true},
 			base:   doc("1.0.0", "/v1/users"),
@@ -331,29 +358,78 @@ func TestEvaluateBreakingChangesWarningLevel(t *testing.T) {
 	assert.Empty(t, findings[0].allowedBy, "rules other than the ignore file are not listed for warnings")
 	assert.Equal(t, []string{"ignore file x"}, findings[1].allowedBy)
 	assert.Nil(t, notes, "version notes only matter for error-level changes")
+
+	t.Run("info level does not block", func(t *testing.T) {
+		info := oasdiffChange{ID: "api-version-changed", Text: "version", Level: oasdiffLevelInfo}
+		findings, _ := evaluateBreakingChanges("api.yaml", openapiDocument{version: "1.0.0"}, &openapiDocument{version: "1.0.0"},
+			[]oasdiffChange{info}, nil, openapiAllowRules{}, "")
+		require.Len(t, findings, 1)
+		assert.False(t, findings[0].blocking())
+	})
+
+	t.Run("missing or unknown levels block", func(t *testing.T) {
+		for _, level := range []int{0, 4, -1} {
+			unknown := oasdiffChange{ID: "x", Text: "t", Level: level}
+			findings, _ := evaluateBreakingChanges("api.yaml", openapiDocument{version: "0.1.0"}, &openapiDocument{version: "0.1.0"},
+				[]oasdiffChange{unknown}, nil, openapiAllowRules{}, "")
+			require.Len(t, findings, 1)
+			assert.True(t, findings[0].blocking(), "level %d", level)
+
+			allowed, _ := evaluateBreakingChanges("api.yaml", openapiDocument{version: "0.1.0"}, &openapiDocument{version: "0.1.0"},
+				[]oasdiffChange{unknown}, nil, openapiAllowRules{preV1: true}, "")
+			assert.Equal(t, []string{"pre-v1 (base info.version 0.1.0)"}, allowed[0].allowedBy, "rules apply as for errors")
+		}
+	})
 }
 
 func TestEvaluateRemovedSpec(t *testing.T) {
+	allRules := openapiAllowRules{preV1: true, majorBump: true, pathVersion: true}
+
 	t.Run("pre-v1 allows removal", func(t *testing.T) {
-		findings, _ := evaluateRemovedSpec("api/old.yaml", openapiDocument{version: "0.2.0"}, openapiAllowRules{preV1: true, majorBump: true, pathVersion: true})
+		findings, _ := evaluateRemovedSpec("api/old.yaml", openapiDocument{version: "0.2.0"}, allRules, false, "")
 		require.Len(t, findings, 1)
 		assert.Equal(t, openapiSpecRemovedID, findings[0].change.ID)
 		assert.Equal(t, []string{"pre-v1 (base info.version 0.2.0)"}, findings[0].allowedBy)
 	})
 
 	t.Run("stable spec removal is blocked", func(t *testing.T) {
-		findings, notes := evaluateRemovedSpec("api/old.yaml", openapiDocument{version: "1.0.0", paths: []string{"/v1/a"}},
-			openapiAllowRules{preV1: true, majorBump: true, pathVersion: true})
+		findings, notes := evaluateRemovedSpec("api/old.yaml", openapiDocument{version: "1.0.0", paths: []string{"/v1/a"}}, allRules, false, "")
 		require.Len(t, findings, 1)
 		assert.True(t, findings[0].blocking())
 		assert.Empty(t, notes)
 	})
 
+	t.Run("ignore file entry allows removal", func(t *testing.T) {
+		findings, _ := evaluateRemovedSpec("api/old.yaml", openapiDocument{version: "1.0.0"}, allRules, true, "ignore file .oasdiff-ignore")
+		require.Len(t, findings, 1)
+		assert.Equal(t, []string{"ignore file .oasdiff-ignore"}, findings[0].allowedBy)
+	})
+
 	t.Run("pre-v1 disabled", func(t *testing.T) {
-		findings, _ := evaluateRemovedSpec("api/old.yaml", openapiDocument{version: "0.2.0"}, openapiAllowRules{majorBump: true})
+		findings, _ := evaluateRemovedSpec("api/old.yaml", openapiDocument{version: "0.2.0"}, openapiAllowRules{majorBump: true}, false, "")
 		require.Len(t, findings, 1)
 		assert.True(t, findings[0].blocking())
 	})
+}
+
+func TestReadRemovedSpecIgnores(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "ignore")
+	require.NoError(t, os.WriteFile(file, []byte("# retired specs\n"+
+		"api-spec-removed api/old.yaml replaced by api/v2.yaml\n"+
+		"API-SPEC-REMOVED ./api/legacy.json\n"+
+		"api-spec-removed\n"+
+		"GET /v1/users api path removed without deprecation\n"), 0o600))
+
+	allowed, err := readRemovedSpecIgnores(file)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]bool{"api/old.yaml": true, "api/legacy.json": true}, allowed)
+
+	none, err := readRemovedSpecIgnores("")
+	require.NoError(t, err)
+	assert.Empty(t, none)
+
+	_, err = readRemovedSpecIgnores(filepath.Join(t.TempDir(), "missing"))
+	require.Error(t, err)
 }
 
 func TestParseOasdiffChanges(t *testing.T) {
@@ -528,16 +604,109 @@ func TestOpenapiBreakingBlocksUnallowedChanges(t *testing.T) {
 	assert.Equal(t, []string{"oasdiff"}, h.tools.installs)
 	require.Len(t, h.tools.calls, 1, "no ignore file means a single oasdiff run")
 	call := h.tools.calls[0]
-	assert.Equal(t, "/fake/bin/oasdiff", call[0])
-	assert.Equal(t, "breaking", call[1])
-	assert.True(t, filepath.IsAbs(call[2]))
-	assert.True(t, strings.HasSuffix(call[2], filepath.Join("tree", "api", "openapi.yaml")), call[2])
 	assert.Equal(t, []string{
-		filepath.FromSlash("api/openapi.yaml"), "--format", "json", "--open=false", "--composed=false",
-		"--err-ignore=", "--warn-ignore=",
-	}, call[3:])
-	assert.Equal(t, realPath(t, dir), realPath(t, h.tools.dirs[0]), "oasdiff runs from the repository root")
-	assert.NoDirExists(t, filepath.Dir(call[2]), "the base worktree is removed")
+		"/fake/bin/oasdiff", "breaking", filepath.FromSlash("api/openapi.yaml"),
+		filepath.Join(realPath(t, dir), "api", "openapi.yaml"),
+		"--format", "json", "--open=false", "--composed=false", "--err-ignore=", "--warn-ignore=",
+	}, call)
+	worktree := h.tools.dirs[0]
+	assert.Equal(t, "tree", filepath.Base(worktree), "oasdiff runs in the base worktree, so only the base's .oasdiff config applies")
+	assert.NoDirExists(t, worktree, "the base worktree is removed")
+}
+
+func TestOpenapiBreakingUsesBaseOasdiffConfig(t *testing.T) {
+	sample := readOpenapiSample(t, "oasdiff_breaking.json")
+	head := openapiBreakingHeadFiles("1.5.0")
+	head[".oasdiff.yaml"] = "unmatch-path: \".*\"\n"
+	_, base := newOpenapiTestRepo(t, openapiBreakingBaseFiles("1.4.0"), head)
+
+	var configSeen []bool
+	h := newOpenapiTestHarness(t, false, nil)
+	h.tools.handler = func(string, []string) (toolRun, error) {
+		_, err := os.Stat(filepath.Join(h.tools.dirs[len(h.tools.dirs)-1], ".oasdiff.yaml"))
+		configSeen = append(configSeen, err == nil)
+		return toolRun{stdout: sample}, nil
+	}
+
+	err := h.runner.breaking(t.Context(), []string{"base=" + base})
+	require.ErrorIs(t, err, errOpenapiBreaking, "a configuration added by the change cannot loosen its own check")
+	assert.Equal(t, []bool{false}, configSeen, "oasdiff's working directory is the base tree, without the new config")
+	assert.Contains(t, h.out.String(), `notice: openapi:breaking: ".oasdiff.yaml" changed since the base; `+
+		"oasdiff uses the base version of its configuration, so the change takes effect once it is merged\n")
+}
+
+func TestOpenapiBreakingRunsForChangesOutsideTheGlobs(t *testing.T) {
+	sample := readOpenapiSample(t, "oasdiff_breaking.json")
+	// The spec refs ../schemas/user.yaml, which the default globs do not match.
+	_, base := newOpenapiTestRepo(t,
+		map[string]string{
+			"api/openapi.yaml":  testOpenapiSpec("1.4.0", "/v1/users"),
+			"schemas/user.yaml": "type: object\n",
+		},
+		map[string]string{"schemas/user.yaml": "type: string\n"})
+	h := newOpenapiTestHarness(t, false, oasdiffSampleHandler(sample, sample))
+
+	require.ErrorIs(t, h.runner.breaking(t.Context(), []string{"base=" + base}), errOpenapiBreaking)
+	assert.Len(t, h.tools.calls, 1, "any committed change runs the comparison")
+}
+
+func TestOpenapiBreakingRemovedSpecIgnoreEntry(t *testing.T) {
+	_, base := newOpenapiTestRepo(t,
+		map[string]string{
+			"api/openapi.yaml": testOpenapiSpec("1.0.0", "/v1/a"),
+			"api/legacy.yaml":  testOpenapiSpec("1.0.0", "/v1/l"),
+		},
+		map[string]string{
+			"api/legacy.yaml":        "",
+			DefaultOpenapiIgnoreFile: "# Retired in favor of api/openapi.yaml\napi-spec-removed api/legacy.yaml\n",
+		})
+	h := newOpenapiTestHarness(t, false, nil)
+
+	require.NoError(t, h.runner.breaking(t.Context(), []string{"base=" + base}))
+	assert.Contains(t, h.out.String(), "api/legacy.yaml: warning: [api-spec-removed] the OpenAPI spec was removed "+
+		"(or no longer has a top-level openapi or swagger key) [allowed by ignore file .oasdiff-ignore]\n")
+}
+
+func TestOpenapiBreakingRenamedSpec(t *testing.T) {
+	spec := testOpenapiSpec("1.0.0", "/v1/a")
+	_, base := newOpenapiTestRepo(t,
+		map[string]string{"api/old.yaml": spec},
+		map[string]string{"api/old.yaml": "", "api/v1/openapi.yaml": spec})
+	h := newOpenapiTestHarness(t, false, nil)
+
+	require.NoError(t, h.runner.breaking(t.Context(), []string{"base=" + base}))
+	assert.Contains(t, h.out.String(), "notice: api/v1/openapi.yaml was renamed from api/old.yaml with identical content; "+
+		"compared it with the base version of api/old.yaml\n")
+	assert.NotContains(t, h.out.String(), openapiSpecRemovedID)
+	require.Len(t, h.tools.calls, 1)
+	assert.Equal(t, filepath.FromSlash("api/old.yaml"), h.tools.calls[0][2])
+	assert.True(t, strings.HasSuffix(h.tools.calls[0][3], filepath.Join("api", "v1", "openapi.yaml")))
+
+	t.Run("edited copies are not renames", func(t *testing.T) {
+		_, base := newOpenapiTestRepo(t,
+			map[string]string{"api/old.yaml": spec},
+			map[string]string{"api/old.yaml": "", "api/new.yaml": testOpenapiSpec("1.0.1", "/v1/a")})
+		h := newOpenapiTestHarness(t, false, nil)
+		require.ErrorIs(t, h.runner.breaking(t.Context(), []string{"base=" + base}), errOpenapiBreaking)
+		assert.Contains(t, h.out.String(), "api/old.yaml: error: [api-spec-removed]")
+	})
+}
+
+func TestBreakingSummaryMarkdownLimitsRows(t *testing.T) {
+	report := breakingReport{base: BaseRef{Commit: "abc", Ref: "main", Source: baseRefFromParam}, specs: 1}
+	for i := range openapiSummaryRowLimit + 5 {
+		report.findings = append(report.findings, breakingFinding{
+			spec:      "api/a.yaml",
+			change:    oasdiffChange{ID: "allowed-" + strconv.Itoa(i), Text: "t", Level: oasdiffLevelErr},
+			allowedBy: []string{"major version bump (1.0.0 -> 2.0.0)"},
+		})
+	}
+	report.findings = append(report.findings, breakingFinding{spec: "api/a.yaml", change: oasdiffChange{ID: "blocked", Text: "t", Level: oasdiffLevelErr}})
+
+	md := report.summaryMarkdown(1, openapiSummaryRowLimit+5, 0)
+	assert.Contains(t, md, "| `api/a.yaml` | `blocked` |  | t | **not allowed** |", "blocking rows come first")
+	assert.Equal(t, openapiSummaryRowLimit, strings.Count(md, "| `api/a.yaml` |"))
+	assert.Contains(t, md, "6 more not shown; see the annotations.")
 }
 
 func TestOpenapiBreakingAllowRulesEndToEnd(t *testing.T) {
@@ -678,8 +847,8 @@ func TestOpenapiBreakingSkipsNonOpenapiFiles(t *testing.T) {
 	h := newOpenapiTestHarness(t, false, nil)
 
 	require.NoError(t, h.runner.breaking(t.Context(), []string{"base=" + base}))
-	require.Len(t, h.tools.calls, 1, "the changed file is relevant, but only the spec is compared")
-	assert.Equal(t, filepath.FromSlash("api/openapi.yaml"), h.tools.calls[0][3])
+	require.Len(t, h.tools.calls, 1, "only the spec is compared")
+	assert.Equal(t, filepath.FromSlash("api/openapi.yaml"), h.tools.calls[0][2])
 }
 
 func TestOpenapiBreakingSkips(t *testing.T) {
@@ -687,21 +856,12 @@ func TestOpenapiBreakingSkips(t *testing.T) {
 
 	t.Run("nothing changed", func(t *testing.T) {
 		_, base := newOpenapiTestRepo(t, spec, nil)
-		h := newOpenapiTestHarness(t, false, nil)
-
-		require.NoError(t, h.runner.breaking(t.Context(), []string{"base=" + base}))
-		assert.Contains(t, h.out.String(), "notice: openapi:breaking skipped: no file matching "+
-			`MAGE_X_OPENAPI_SPECS="api/**/*.yaml,api/**/*.yml,api/**/*.json" or inside a spec's directory changed since `)
-		assert.Empty(t, h.tools.installs, "a skipped check installs nothing")
-	})
-
-	t.Run("only unrelated files changed", func(t *testing.T) {
-		_, base := newOpenapiTestRepo(t, spec, map[string]string{"cmd/main.go": "package main\n"})
 		h := newOpenapiTestHarness(t, true, nil)
 
 		require.NoError(t, h.runner.breaking(t.Context(), []string{"base=" + base}))
-		assert.Contains(t, h.out.String(), "::notice::openapi:breaking skipped: no file matching")
-		assert.Empty(t, h.tools.installs)
+		assert.Contains(t, h.out.String(), "::notice::openapi:breaking skipped: nothing changed since "+base[:12])
+		assert.Contains(t, h.summaryText(t), "## OpenAPI breaking changes\n\nSkipped: nothing changed since ")
+		assert.Empty(t, h.tools.installs, "a skipped check installs nothing")
 	})
 
 	t.Run("no base", func(t *testing.T) {
@@ -719,7 +879,7 @@ func TestOpenapiBreakingSkips(t *testing.T) {
 		h := newOpenapiTestHarness(t, false, nil)
 
 		require.NoError(t, h.runner.breaking(t.Context(), nil))
-		assert.Contains(t, h.out.String(), "notice: openapi:breaking skipped: no vX.Y.Z release tag is reachable from HEAD")
+		assert.Contains(t, h.out.String(), "notice: openapi:breaking skipped: no earlier vX.Y.Z release tag is reachable from HEAD")
 	})
 }
 
@@ -766,7 +926,7 @@ func TestOpenapiBreakingSpecParameter(t *testing.T) {
 
 	require.NoError(t, h.runner.breaking(t.Context(), []string{"base=" + base, "spec=api/openapi.yaml"}))
 	require.Len(t, h.tools.calls, 1)
-	assert.Equal(t, filepath.FromSlash("api/openapi.yaml"), h.tools.calls[0][3])
+	assert.Equal(t, filepath.FromSlash("api/openapi.yaml"), h.tools.calls[0][2])
 
 	t.Run("spec parameter matching nothing", func(t *testing.T) {
 		h := newOpenapiTestHarness(t, false, nil)
