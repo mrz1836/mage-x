@@ -246,6 +246,7 @@ func run(ctx context.Context, args []string) int {
 		}
 		// Continue even if discovery fails - we can still run built-in commands
 	}
+	noteMagefileNotMain(discovery)
 
 	// Get arguments early for help processing
 	cmdArgs := fs.Args()
@@ -1035,6 +1036,7 @@ func listCommands(reg *registry.Registry, discovery *CommandDiscovery, verbose b
 		listCommandsSimple(commands, customCommands)
 	}
 	printOverriddenBuiltins(reg, customCommands)
+	printMagefileNotMain(discovery)
 
 	utils.Println("\n💡 Run 'magex <command>' to execute a command")
 }
@@ -1144,6 +1146,7 @@ func listByNamespace(reg *registry.Registry, discovery *CommandDiscovery) {
 		}
 	}
 	printOverriddenBuiltins(reg, customCommands)
+	printMagefileNotMain(discovery)
 }
 
 // searchCommands searches for commands matching a query with enhanced results

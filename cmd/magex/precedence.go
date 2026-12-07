@@ -137,6 +137,28 @@ func noteRunningRepoTarget(reg *registry.Registry, running runningRepoTargets, c
 	}
 }
 
+// noteMagefileNotMain says on stderr, in verbose mode, that the magefiles
+// aren't in package main, so mage can't run their targets and none overrides a
+// built-in. Without -v it stays quiet, as magex did before repo targets could
+// override built-ins.
+func noteMagefileNotMain(discovery *CommandDiscovery) {
+	if discovery.notMain != nil && verboseOutput() {
+		fmt.Fprintf(os.Stderr, "magex: magefile package is %q, not \"main\"; mage cannot run its targets, so built-ins run\n",
+			discovery.notMain.Package)
+	}
+}
+
+// printMagefileNotMain ends a command listing with a notice that the
+// repository's custom targets can't run, when its magefiles aren't in package
+// main. It prints nothing otherwise.
+func printMagefileNotMain(discovery *CommandDiscovery) {
+	if discovery.notMain == nil {
+		return
+	}
+	fmt.Printf("\n⚠️  Custom targets can't run: %s declares package %q, but mage builds magefiles only in package main\n",
+		discovery.notMain.File, discovery.notMain.Package)
+}
+
 // preferBuiltins reports whether MAGE_X_PREFER_BUILTINS asks magex to run its
 // built-in commands ahead of repo targets. It accepts the spellings
 // env.ParseBool recognizes (true/1/yes/on, false/0/no/off); an unset, empty, or

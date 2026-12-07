@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -28,6 +29,9 @@ type CommandDiscovery struct {
 	// running lists the overriding repo targets running in ancestor magex
 	// processes, so verbose output says which built-ins run in their place
 	running runningRepoTargets
+	// notMain is set when the magefiles aren't in package main, so mage can't
+	// run any of their targets and discovery lists none
+	notMain *registry.MagefilePackageError
 }
 
 // NewCommandDiscovery creates a new command discovery instance
@@ -50,6 +54,17 @@ func (d *CommandDiscovery) Discover() error {
 	// Use the simplified loader to discover commands
 	loader := registry.NewLoader(nil)
 	commands, err := loader.DiscoverUserCommands(".")
+	// Magefiles outside package main parse fine, but mage can't build them, so
+	// they have no target magex could run: none overrides a built-in, and the
+	// reason is kept for -v and the listings instead of warning on every run
+	var pkgErr *registry.MagefilePackageError
+	if errors.As(err, &pkgErr) {
+		d.notMain = pkgErr
+		d.commands = nil
+		d.commandMap = map[string]*DiscoveredCommand{}
+		d.loaded = true
+		return nil
+	}
 	if err != nil {
 		// In verbose mode or when debugging, show the actual error
 		if d.verbose || os.Getenv("MAGEX_VERBOSE") == trueValue {
@@ -214,5 +229,6 @@ func (d *CommandDiscovery) isLikelyNamespaceWrapper(funcName string) bool {
 // Clear clears the discovery cache (useful for testing)
 func (d *CommandDiscovery) Clear() {
 	d.commands = nil
+	d.notMain = nil
 	d.loaded = false
 }

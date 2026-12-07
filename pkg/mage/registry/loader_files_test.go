@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -157,6 +158,85 @@ func TestDiscoverUserCommandsSelectsFilesLikeMage(t *testing.T) {
 				names = append(names, cmd.Name)
 			}
 			assert.ElementsMatch(t, tt.want, names)
+		})
+	}
+}
+
+// TestDiscoverUserCommandsRequiresMainPackage checks that magefiles mage can't
+// build, because they aren't in package main, yield a *MagefilePackageError,
+// and that test files, which mage doesn't build, never count.
+func TestDiscoverUserCommandsRequiresMainPackage(t *testing.T) {
+	inPackage := func(pkg, constraint, name string) string {
+		src := taggedTarget(constraint, name)
+		return strings.Replace(src, "package main", "package "+pkg, 1)
+	}
+	testFile := func(pkg string) string {
+		return "package " + pkg + "\n\nimport \"testing\"\n\nfunc TestTarget(t *testing.T) {}\n"
+	}
+
+	tests := []struct {
+		name        string
+		files       map[string]string
+		wantPackage string
+		wantFile    string
+		want        []string
+	}{
+		{
+			name:        "magefiles directory in another package",
+			files:       map[string]string{"magefiles/magefile.go": inPackage("magefiles", "", "Generate"), "magefiles/magefile_test.go": testFile("magefiles")},
+			wantPackage: "magefiles",
+			wantFile:    filepath.Join("magefiles", "magefile.go"),
+		},
+		{
+			name:        "root magefile in another package",
+			files:       map[string]string{"magefile.go": inPackage("tools", "mage", "Generate")},
+			wantPackage: "tools",
+			wantFile:    "magefile.go",
+		},
+		{
+			name:        "one file in another package",
+			files:       map[string]string{"magefiles/a.go": taggedTarget("", "Deploy"), "magefiles/b.go": inPackage("helpers", "", "Generate")},
+			wantPackage: "helpers",
+			wantFile:    filepath.Join("magefiles", "b.go"),
+		},
+		{
+			name:  "package main with a test file in another package",
+			files: map[string]string{"magefiles/magefile.go": taggedTarget("", "Generate"), "magefiles/magefile_test.go": testFile("magefiles")},
+			want:  []string{"Generate"},
+		},
+		{
+			name:  "package main with an external test file listed first",
+			files: map[string]string{"magefiles/magefile.go": taggedTarget("", "Generate"), "magefiles/a_test.go": testFile("main_test")},
+			want:  []string{"Generate"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for name, content := range tt.files {
+				path := filepath.Join(dir, name)
+				require.NoError(t, os.MkdirAll(filepath.Dir(path), secureDirPerm))
+				require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+			}
+
+			commands, err := NewLoader(NewRegistry()).DiscoverUserCommands(dir)
+			if tt.wantPackage == "" {
+				require.NoError(t, err)
+				names := make([]string, 0, len(commands))
+				for _, cmd := range commands {
+					names = append(names, cmd.Name)
+				}
+				assert.ElementsMatch(t, tt.want, names)
+				return
+			}
+
+			var pkgErr *MagefilePackageError
+			require.ErrorAs(t, err, &pkgErr)
+			assert.Equal(t, tt.wantPackage, pkgErr.Package)
+			assert.Equal(t, filepath.Join(dir, tt.wantFile), pkgErr.File)
+			assert.Contains(t, err.Error(), "mage builds magefiles only in package main")
+			assert.Nil(t, commands)
 		})
 	}
 }

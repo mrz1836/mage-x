@@ -43,6 +43,33 @@ const (
 	mageBuildTag = "mage"
 )
 
+// MagefilePackageError reports magefiles mage can't build because they don't
+// declare package main: mage compiles them together with a main file it
+// generates, so every file it builds must be in package main, or the build
+// fails with "found packages". Test files are not built, so they don't count.
+type MagefilePackageError struct {
+	// File is the path of the first file mage builds that isn't in package main.
+	File string
+	// Package is the package File declares.
+	Package string
+}
+
+// Error describes the file, its package, and why mage can't build it.
+func (e *MagefilePackageError) Error() string {
+	return fmt.Sprintf("%s declares package %q, but mage builds magefiles only in package main", e.File, e.Package)
+}
+
+// checkMainPackage returns a *MagefilePackageError for the first of files,
+// parsed with fset, that isn't in package main, or nil when all of them are.
+func checkMainPackage(fset *token.FileSet, files []*ast.File) error {
+	for _, file := range files {
+		if name := file.Name.Name; name != "main" {
+			return &MagefilePackageError{File: fset.Position(file.Package).Filename, Package: name}
+		}
+	}
+	return nil
+}
+
 // mageSource says which Go files mage builds when magex delegates a command:
 // rootFiles in the project root, or the files of magefilesDir. Both are empty
 // when there is nothing for mage to build.
@@ -59,8 +86,10 @@ type mageSource struct {
 // namespace type may be declared in a different file from its methods.
 //
 // Returns the targets found, or nil when mage has no files to build in dir.
-// An error means the files couldn't be listed, or a root magefile couldn't be
-// parsed; files in magefiles/ that can't be parsed are skipped.
+// An error means the files couldn't be listed, a root magefile couldn't be
+// parsed, or the files aren't in package main, so mage can't run any target
+// (a *MagefilePackageError, which errors.As finds); files in magefiles/ that
+// can't be parsed are skipped.
 func (l *Loader) DiscoverUserCommands(dir string) ([]CommandInfo, error) {
 	src, err := findMageSource(dir)
 	if err != nil {
@@ -199,7 +228,8 @@ type CommandInfo struct {
 }
 
 // parseMagefile parses root magefiles together to discover the targets mage
-// can run. A root magefile that can't be parsed is an error.
+// can run. A root magefile that can't be parsed is an error, and so are
+// magefiles outside package main (a *MagefilePackageError).
 func (l *Loader) parseMagefile(paths ...string) ([]CommandInfo, error) {
 	fset := token.NewFileSet()
 	files := make([]*ast.File, 0, len(paths))
@@ -210,6 +240,9 @@ func (l *Loader) parseMagefile(paths ...string) ([]CommandInfo, error) {
 		}
 		files = append(files, file)
 	}
+	if err := checkMainPackage(fset, files); err != nil {
+		return nil, err
+	}
 
 	return mageTargets(files), nil
 }
@@ -217,7 +250,8 @@ func (l *Loader) parseMagefile(paths ...string) ([]CommandInfo, error) {
 // parseMagefilesDir parses the Go files mage builds from a magefiles
 // directory, those that match the build constraints with or without the mage
 // tag, to discover the targets mage can run. Files that can't be parsed are
-// skipped rather than failing the discovery.
+// skipped rather than failing the discovery; files outside package main are an
+// error (a *MagefilePackageError), since mage can't build any of them then.
 func (l *Loader) parseMagefilesDir(dir string) ([]CommandInfo, error) {
 	paths, err := buildableGoFiles(mageBuildContext(mageBuildTag), dir)
 	if err != nil {
@@ -235,6 +269,9 @@ func (l *Loader) parseMagefilesDir(dir string) ([]CommandInfo, error) {
 			continue // Skip files that can't be parsed, don't fail the entire discovery
 		}
 		files = append(files, file)
+	}
+	if err := checkMainPackage(fset, files); err != nil {
+		return nil, err
 	}
 
 	return mageTargets(files), nil
