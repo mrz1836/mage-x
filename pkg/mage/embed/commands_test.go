@@ -1437,7 +1437,7 @@ func TestDataTableIntegrity(t *testing.T) {
 		{"releaseCommands", getReleaseCommands(), 9},
 		{"docsCommands", getDocsCommands(), 10},
 		{"toolsCommands", getToolsCommands(), 4},
-		{"generateCommands", getGenerateCommands(), 5},
+		{"generateCommands", getGenerateCommands(), 6},
 		{"updateCommands", getUpdateCommands(), 2},
 		{"modCommands", getModCommands(), 9},
 		{"metricsCommands", getMetricsCommands(), 7},
@@ -1735,16 +1735,16 @@ func TestTotalCommandCount(t *testing.T) {
 		}
 	}
 
-	// Namespace commands are unchanged: version:check/version:update moved out
-	// of the version data table into explicit deprecated registrations, so the
-	// count is the same. Top-level grew by one: the new `update` verb (its
-	// `upgrade` alias is not a separate command).
-	assert.Equal(t, 176, namespaceCommands,
-		"Should have 176 namespace commands (data tables + deps:audit + test:run + explicit version:check/update)")
+	// version:check/version:update moved out of the version data table into
+	// explicit deprecated registrations, which kept the namespace count the
+	// same; generate:check added one. Top-level grew by one: the new `update`
+	// verb (its `upgrade` alias is not a separate command).
+	assert.Equal(t, 177, namespaceCommands,
+		"Should have 177 namespace commands (data tables + deps:audit + test:run + explicit version:check/update)")
 	assert.Equal(t, 8, topLevelCommands,
 		"Should have 8 top-level commands (incl. the new update verb)")
-	assert.Len(t, commands, 184,
-		"Should have 184 total commands")
+	assert.Len(t, commands, 185,
+		"Should have 185 total commands")
 }
 
 // TestMissingBindingPanics verifies commands without bindings cause panic
@@ -2059,7 +2059,7 @@ func TestGetterFunctionsExpectedCounts(t *testing.T) {
 		{"getReleaseCommands", getReleaseCommands, 9},
 		{"getDocsCommands", getDocsCommands, 10},
 		{"getToolsCommands", getToolsCommands, 4},
-		{"getGenerateCommands", getGenerateCommands, 5},
+		{"getGenerateCommands", getGenerateCommands, 6},
 		{"getUpdateCommands", getUpdateCommands, 2},
 		{"getModCommands", getModCommands, 9},
 		{"getMetricsCommands", getMetricsCommands, 7},
@@ -2216,12 +2216,12 @@ func TestTotalCommandsFromGetters(t *testing.T) {
 		total += len(getter())
 	}
 
-	// Expected: 163 commands from data tables. test:run is registered separately
+	// Expected: 164 commands from data tables. test:run is registered separately
 	// via an explicit builder (Options + test:specific alias), and version:check
 	// / version:update moved out of the version table into explicit deprecated
 	// registrations, so the version getter now returns 4 instead of 6.
-	assert.Equal(t, 163, total,
-		"Total commands from all getters should equal 163")
+	assert.Equal(t, 164, total,
+		"Total commands from all getters should equal 164")
 }
 
 // BenchmarkGetterFunctions benchmarks the getter function calls

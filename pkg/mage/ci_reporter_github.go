@@ -93,18 +93,7 @@ func (r *githubReporter) WriteStepSummary(result *CIResult) error {
 		return nil
 	}
 
-	// Open file in append mode
-	f, err := os.OpenFile(r.stepSummaryFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, fileops.PermFileSensitive)
-	if err != nil {
-		return fmt.Errorf("failed to open step summary file: %w", err)
-	}
-	defer func() {
-		if closeErr := f.Close(); closeErr != nil && err == nil {
-			err = closeErr
-		}
-	}()
-
-	// Write markdown summary
+	// Build the markdown summary
 	var sb strings.Builder
 
 	sb.WriteString("## Test Results\n\n")
@@ -161,10 +150,7 @@ func (r *githubReporter) WriteStepSummary(result *CIResult) error {
 		}
 	}
 
-	if _, err = f.WriteString(sb.String()); err != nil {
-		return fmt.Errorf("failed to write step summary: %w", err)
-	}
-	return nil
+	return appendToFile(r.stepSummaryFile, sb.String(), "step summary")
 }
 
 // WriteOutputs writes key-value pairs to GITHUB_OUTPUT

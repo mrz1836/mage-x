@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -64,12 +65,22 @@ func NewSecureCommandRunner() CommandRunner {
 	}
 }
 
+// withCommandTimeout bounds ctx by timeout. A timeout of zero or less adds no
+// limit beyond ctx's own, which is how a setting such as
+// MAGE_X_GENERATE_TIMEOUT=0 turns the limit off.
+func withCommandTimeout(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if timeout <= 0 {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, timeout)
+}
+
 // RunCmd executes a command and returns an error if it fails
 func (r *SecureCommandRunner) RunCmd(name string, args ...string) error {
 	ctx := runtimectx.Context()
 	// Use adaptive timeout based on command type
 	timeout := r.getCommandTimeout(name, args)
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	ctx, cancel := withCommandTimeout(ctx, timeout)
 	defer cancel()
 
 	err := r.executor.Execute(ctx, name, args...)
@@ -81,7 +92,7 @@ func (r *SecureCommandRunner) RunCmdOutput(name string, args ...string) (string,
 	ctx := runtimectx.Context()
 	// Use adaptive timeout based on command type
 	timeout := r.getCommandTimeout(name, args)
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	ctx, cancel := withCommandTimeout(ctx, timeout)
 	defer cancel()
 
 	output, err := r.executor.ExecuteOutput(ctx, name, args...)
@@ -93,7 +104,7 @@ func (r *SecureCommandRunner) RunCmdOutput(name string, args ...string) (string,
 func (r *SecureCommandRunner) RunCmdInDir(dir, name string, args ...string) error {
 	ctx := runtimectx.Context()
 	timeout := r.getCommandTimeout(name, args)
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	ctx, cancel := withCommandTimeout(ctx, timeout)
 	defer cancel()
 
 	err := r.executor.ExecuteInDir(ctx, dir, name, args...)
@@ -105,7 +116,7 @@ func (r *SecureCommandRunner) RunCmdInDir(dir, name string, args ...string) erro
 func (r *SecureCommandRunner) RunCmdOutputInDir(dir, name string, args ...string) (string, error) {
 	ctx := runtimectx.Context()
 	timeout := r.getCommandTimeout(name, args)
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	ctx, cancel := withCommandTimeout(ctx, timeout)
 	defer cancel()
 
 	output, err := r.executor.ExecuteOutputInDir(ctx, dir, name, args...)
@@ -118,7 +129,7 @@ func (r *SecureCommandRunner) RunCmdOutputInDir(dir, name string, args ...string
 func (r *SecureCommandRunner) RunCmdWithEnv(envVars []string, name string, args ...string) error {
 	ctx := runtimectx.Context()
 	timeout := r.getCommandTimeout(name, args)
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	ctx, cancel := withCommandTimeout(ctx, timeout)
 	defer cancel()
 
 	err := r.executor.ExecuteWithEnv(ctx, envVars, name, args...)
@@ -159,6 +170,10 @@ func (r *SecureCommandRunner) getCommandTimeout(name string, args []string) time
 				// entire dependency tree; override with MAGE_X_BUILD_TIMEOUT when
 				// building large modules on constrained runners.
 				return env.GetDuration(EnvBuildTimeout, DefaultGoBuildTimeout)
+			case CmdGoGenerate:
+				// Generators (mockgen, protoc, a cold `go run`) can run for a
+				// long time; MAGE_X_GENERATE_TIMEOUT sets the limit, 0 removes it.
+				return goGenerateTimeout()
 			case CmdGoVet, CmdGoList:
 				// Allow 1 minute for vet and list operations
 				return 1 * time.Minute
@@ -201,8 +216,35 @@ func (r *SecureCommandRunner) getCommandTimeout(name string, args []string) time
 		// Allow projects to override via .mage.yaml (format.goimports_timeout).
 		return goimportsTimeout()
 	default:
+		if timeout, ok := checkToolTimeout(name); ok {
+			return timeout
+		}
 		// Default timeout for other commands
 		return 30 * time.Second
+	}
+}
+
+// checkToolTimeout returns the timeout for the tools behind the opt-in CI
+// checks (Docker Postgres, migration lint/apply, OpenAPI diff/lint). Those
+// tools are run by the absolute path EnsurePinnedBinary or EnsureGoTool
+// returns, so the match is on the base name without ".exe".
+func checkToolTimeout(name string) (time.Duration, bool) {
+	switch strings.TrimSuffix(filepath.Base(name), windowsExecutableSuffix) {
+	case CmdDocker:
+		// Covers pulling an image on a cold runner.
+		return 10 * time.Minute, true
+	case CmdPsql:
+		// Applying a long migration history can take a while.
+		return 10 * time.Minute, true
+	case CmdVacuum:
+		// Linting a large OpenAPI document with the full ruleset is slow.
+		return 5 * time.Minute, true
+	case CmdSquawk, CmdOasdiff:
+		return 3 * time.Minute, true
+	case CmdPgIsReady:
+		return time.Minute, true
+	default:
+		return 0, false
 	}
 }
 
@@ -295,6 +337,10 @@ func formatCanceledError(cmdCtx CommandContext, cause error) error {
 	if cmdCtx.Dir != "" {
 		return fmt.Errorf("command '%s' in '%s' was canceled: %w",
 			cmdCtx.Name, cmdCtx.Dir, cause)
+	}
+	// A timeout of zero or less means no limit, so there is no duration to report.
+	if cmdCtx.Timeout <= 0 {
+		return fmt.Errorf("command '%s' was canceled: %w", cmdCtx.Name, cause)
 	}
 	return fmt.Errorf("command '%s' was canceled after %s: %w",
 		cmdCtx.Name, cmdCtx.Timeout, cause)

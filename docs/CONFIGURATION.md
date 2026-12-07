@@ -469,7 +469,8 @@ export MAGE_X_INSTALL_DIR="$HOME/.local/bin"   # where `build:dev` installs (def
 
 > **`MAGE_X_BUILD_TIMEOUT`** caps how long a single `go build` (or `go run`) invocation
 > may run before it is canceled. It accepts any [Go duration string](https://pkg.go.dev/time#ParseDuration)
-> (e.g. `90s`, `10m`); invalid or empty values fall back to the 5-minute default.
+> (e.g. `90s`, `10m`); `0` means no limit, and invalid or empty values fall back to the
+> 5-minute default.
 > Raise it when warming a cold build cache for a large dependency tree — for example
 > `magex build:prebuild` with low parallelism on a constrained CI runner, where a
 > single batch can otherwise exceed the default and be killed mid-compile.
@@ -532,6 +533,207 @@ export MAGE_X_SECURITY_ENABLE_VULN_CHECK="true"
 export MAGE_X_SECURITY_ENABLE_CODE_SCAN="true"
 export MAGE_X_SECURITY_POLICY_FILE=".security-policy.yaml"
 ```
+
+### CI Check Tool Variables
+```bash
+export MAGE_X_SQUAWK_VERSION="v2.74.0"              # squawk release to use (default v2.74.0)
+export MAGE_X_SQUAWK_SHA256_LINUX_AMD64="<sha256>"  # sha256 of that release's asset, one variable per OS/arch
+export MAGE_X_OASDIFF_VERSION="v1.42.0"             # oasdiff module version for go install (default v1.42.0)
+export MAGE_X_VACUUM_VERSION="v0.43.0"              # vacuum module version for go install (default v0.43.0)
+export MAGE_X_BASE_REF="origin/main"                # comparison base for change-based checks (default: detected)
+```
+
+> **Pinned tools.** The opt-in CI checks (Postgres-backed tests, migration lint and
+> apply, OpenAPI diff and lint, generated-code checks) run third-party tools that magex
+> installs itself at exact versions and runs by absolute path, never from `PATH`.
+> Versions must be exact `vMAJOR.MINOR.PATCH` values; `latest`, ranges, and versions
+> without the leading `v` are rejected.
+>
+> - **Prebuilt binaries** (`squawk`) are downloaded over HTTPS only (redirects included)
+>   and accepted only when their sha256 matches the pin. magex ships pins for the default version on
+>   `linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, and `windows/amd64`.
+>   To use another version, set `MAGE_X_SQUAWK_VERSION` together with
+>   `MAGE_X_SQUAWK_SHA256_<OS>_<ARCH>` for every platform you run on, for example
+>   `MAGE_X_SQUAWK_SHA256_LINUX_AMD64` and `MAGE_X_SQUAWK_SHA256_DARWIN_ARM64`; GitHub
+>   shows each release asset's sha256 digest on the release page. A version override
+>   without its sha256 fails with the name of the variable to set. A sha256 variable
+>   also replaces the shipped pin when the version is the default.
+> - **Go tools** (`oasdiff`, `vacuum`) are installed with `go install <module>@<version>`,
+>   so their integrity comes from the Go checksum database. magex never disables it,
+>   and it warns when `GOSUMDB=off` or when a `GONOSUMDB` pattern (or `GOPRIVATE`, its
+>   default) covers the tool's module. Each install runs into a temporary directory for
+>   the go command's own platform (`go env GOHOSTOS GOHOSTARCH`), with a job's
+>   cross-compilation settings (`CC`, `CXX`, `CGO_*`, `GOFLAGS`, and levels such as
+>   `GOAMD64` or `GOARM`) cleared, so a job that cross-compiles, with or without cgo,
+>   still gets a tool it can run. The binary is moved into the cache only after its
+>   embedded build information shows it was built from the pinned package and version.
+>   A cached Go tool is checked the same way before each use and reinstalled if it
+>   names another package or version (for example a corrupted cache restore); if its
+>   build information cannot be read at all, the run fails and names the file to
+>   delete instead of discarding a tool that may be fine. That check is not a signature.
+> - **Cache.** Each version is installed once under `<user cache dir>/magex/`:
+>   `tools/<name>/<version>/<binary>` for prebuilt binaries and
+>   `gotools/<module path>@<version>/<binary>` for Go tools (with uppercase letters
+>   written as `!` plus the lowercase letter, as in the Go module cache). The user cache dir is
+>   `$XDG_CACHE_HOME` or `~/.cache` on Linux, `~/Library/Caches` on macOS, and
+>   `%LocalAppData%` on Windows, so a GitHub Actions workflow on Linux can keep tools
+>   between runs by caching `~/.cache/magex` with `actions/cache`. A cached prebuilt
+>   binary is re-verified against its sha256 every time it is used: a copy that does not
+>   match (for example a corrupted or tampered cache restore), or a symlink or directory
+>   in its place, is deleted and downloaded once more, and the run fails if the new
+>   download does not match either. Temporary files left by an interrupted download or
+>   install are removed after an hour.
+
+> **`MAGE_X_BASE_REF`** sets the commit that change-based checks compare `HEAD`
+> against. It accepts any branch, tag, or commit; when it shares history with `HEAD`,
+> their merge-base is used, so a branch name means "the changes since this branch
+> forked". An invalid value is an error. When it is unset, magex looks for a base in
+> this order:
+>
+> 1. GitHub `pull_request` events: `origin/<GITHUB_BASE_REF>` (or the base commit
+>    recorded in the event when that branch was not fetched), then its merge-base
+>    with `HEAD`. `pull_request_target` events skip this step, because their
+>    checkout is the base branch rather than the pull request.
+> 2. GitHub `merge_group` events: `merge_group.base_sha` from the event payload, then
+>    its merge-base with `HEAD`.
+> 3. GitHub `push` events: the `before` commit from the event payload, unless the push
+>    created the branch or that commit is not in the local clone, then its merge-base
+>    with `HEAD`, so a force push is compared with the history it kept rather than
+>    reporting the dropped commits as reverted.
+> 4. Local clones: the default branch from `origin/HEAD`, then its merge-base with
+>    `HEAD`.
+>
+> When none applies, checks that depend on a base either check everything or skip with
+> a notice. magex never fetches, so CI checkouts need enough history for the base to
+> exist, for example `actions/checkout` with `fetch-depth: 0`.
+>
+> Change-based checks never read a file through a symlink or inside `.git`: changed
+> paths that are symlinks or submodules are left out, glob patterns never match or
+> descend into symlinks, patterns that name `.git` (in any case) are rejected and
+> wildcards never enter it, and files are read only when no part of their path below
+> the repository root is a symlink or `.git`. A pull request therefore cannot make a
+> check print another file, such as `.git/config` with the checkout's credentials.
+
+> **Command settings.** Settings that hold a command line, such as the command a
+> database check uses to apply migrations, are run directly and never through a shell.
+> The line is split the way a POSIX shell splits words: spaces, tabs, and newlines
+> separate arguments; `'single quotes'` keep everything literally; `"double quotes"`
+> keep everything except `\"`, `\\`, and `\$`; outside quotes a backslash escapes only
+> whitespace, quotes, `\`, and `$` (so `C:\tools\migrate.exe` stays as written), and a
+> backslash at the end of a line continues the command on the next line. Put a Windows
+> path with spaces in single quotes (`'C:\Program Files\tool\migrate.exe'`); a UNC path
+> needs its leading backslashes doubled (`\\\\server\share\migrate.exe`) or single
+> quotes, and inside double quotes a path must not end in a backslash.
+> `$NAME` and `${NAME}` are replaced by the variable's value from the environment the
+> command receives, outside quotes and inside double quotes, for example
+> `migrate -path db/migrations -database ${DATABASE_URL} up`. A value is never split:
+> each argument stays one argument even when the value contains spaces. As in a shell,
+> an unquoted reference to an empty variable that forms a whole argument is dropped, so
+> `migrate ${MIGRATE_FLAGS} up` works with `MIGRATE_FLAGS` empty, while
+> `"${MIGRATE_FLAGS}"` passes an empty argument. `$$` is a literal `$`, single quotes
+> and `\$` prevent expansion, any other `${...}` form is rejected, and a reference to an
+> unset variable is an error that names it. Because no shell runs the line, characters
+> such as `;`, `&`, `|`, `<`, `>`, `` ` ``, and `$(` have no special meaning and reach
+> the program as written, so `psql -c "select 1; select 2"` and URLs containing `&`
+> work; there are no pipes, command chains, or redirection. Arguments must be valid
+> UTF-8 without control characters other than tab. A command cannot start with a
+> `NAME=value` assignment such as `PGPASSWORD=${DB_PASSWORD} psql`: set environment
+> variables in the env files, not in the command. Error messages name the command by
+> its first word as written in the setting and never repeat an argument or an expanded
+> value, which may be a secret.
+>
+> When the program is an interpreter, such as `sh -c` or `psql -c`, a value magex
+> expands becomes part of the code that program runs. Let the inner program read the
+> variable instead, for example `sh -c 'migrate -database "$DATABASE_URL" up'` (single
+> quotes keep magex from expanding it), and never put CI-provided pull request data,
+> such as branch names or titles, into a command.
+>
+> In `.github/env/*.env` files and other env files, single-quote command values, for
+> example `MAGE_X_GENERATE_COMMAND='go run ./cmd/gen -o ${OUT_DIR}'`: env file loaders
+> commonly expand an unquoted `${...}` when the file is loaded, before magex sees the
+> value, and keep single-quoted values literally, so magex expands the reference when
+> the command runs.
+
+### Code Generation Variables
+```bash
+export MAGE_X_GENERATE_COMMAND="magex generate"   # command generate:check runs, without a shell (default: magex generate)
+export MAGE_X_GENERATE_TOOLS=""                   # exact module@vX.Y.Z generators to install first (default: none)
+export MAGE_X_GENERATE_DIFF_LINES="200"           # diff lines generate:check prints on drift (default 200; 0 prints none)
+export MAGE_X_GENERATE_TIMEOUT="10m"              # generate: limit per module; generate:check: limit for the whole command (default 10m; 0 = no limit)
+```
+
+> **`magex generate`** runs `go generate ./...` in every Go module of the repository, so
+> nested modules are covered too (`./...` stops at a nested `go.mod`). Run from a
+> subdirectory, it works on the module that contains that directory (the directory of
+> `go env GOMOD`) and the modules nested in it, so running it in `pkg/` regenerates the
+> whole module rather than nothing; outside any module it starts from the current
+> directory. Like the Go
+> tooling, it skips modules and `//go:generate` lines under `vendor`, `testdata`, and
+> directories whose names start with `_` or `.` (such as `_examples` or `.github`), so
+> test fixtures are not regenerated. It runs only in modules that contain a directive,
+> which it recognizes the way `go generate` does: a line that starts with
+> `//go:generate` followed by a space or tab, so a mention in a comment or string does
+> not count. It passes the build tags from `build.tags` or
+> `MAGE_X_BUILD_TAGS`, skips modules listed in `test.exclude_modules` or
+> `MAGE_X_TEST_EXCLUDE_MODULES` as `test` and `lint` do (so an excluded module is
+> neither generated nor checked by `generate:check`), and adds `-v`, which lists every
+> file processed, only in verbose mode (`magex -v`, `MAGE_X_VERBOSE`, or `build.verbose`).
+> `MAGE_X_GENERATE_TIMEOUT` limits each `go generate` run, that is each module, and also
+> applies to `build:generate`; an invalid value fails `magex generate` before anything
+> runs. `magex generate:all` does the same as `magex generate`.
+
+> **`magex generate:check`** verifies that committed generated code is up to date:
+>
+> 1. It refuses to start unless the working tree is clean (`git status --porcelain
+>    --untracked-files=all` prints nothing) and lists the files to commit, stash, or
+>    discard.
+> 2. It runs `MAGE_X_GENERATE_COMMAND` directly, without a shell, at the repository root
+>    (`git rev-parse --show-toplevel`), so the check covers the whole repository from any
+>    subdirectory. `MAGE_X_GENERATE_TIMEOUT` limits the whole command, however many
+>    modules it generates, and is passed to the command's environment so a child
+>    `magex generate` limits each of its modules with it too. When that child finds no Go
+>    module to generate, the check fails instead of passing without generating anything.
+>    The value follows the **Command settings**
+>    rules above: it is split like shell words, `$NAME` and `${NAME}` expand from the
+>    environment the command gets (an unset variable fails the check before anything
+>    runs), and shell syntax such as `&&` reaches the program as plain arguments. A
+>    command that starts with `magex` after expansion runs the magex binary performing
+>    the check, so the same version generates and checks, and that magex resolves
+>    `generate` exactly as when you run `magex generate` yourself. When the check runs
+>    inside another program, such as a compiled magefile that calls `Generate.Check`,
+>    `magex` is taken from `PATH` instead, and the check fails before installing tools
+>    or generating anything if it is not there.
+> 3. Any file the command modified, added (untracked), or deleted fails the check, whether
+>    or not the command staged it. Each gets an error annotation titled
+>    `generated code drift` (the first 200 files, then one annotation counting the rest),
+>    followed by `git diff --stat` (also the first 200 files) and the diff against `HEAD`,
+>    capped at `MAGE_X_GENERATE_DIFF_LINES` lines and 256 KiB with a count of the lines
+>    left out. In GitHub Actions the file list and the capped diff also go to the step
+>    summary, and a passing run adds a one-line summary. A failing run exits non-zero
+>    and ends with ``run `magex generate` and commit the result``, with your command in
+>    place of `magex generate` when `MAGE_X_GENERATE_COMMAND` is set.
+>
+> The regenerated files are left in place, so after a local failure the fix is ready to
+> review and commit. When the generation command itself fails or times out, its partial
+> output is not something to commit: the check lists the files it left changed and prints
+> `git restore` and `git clean` commands that discard exactly those files. The commands
+> name every path (split into several commands for long lists) and never a directory or
+> the whole repository, so files whose local edits git status does not show, such as
+> files marked `assume-unchanged`, are left alone. The git index is never changed:
+> untracked files appear in the diff through a temporary copy of it. Invalid settings
+> fail before anything runs, naming the variable.
+
+> **Generator tools.** Prefer `tool` directives in `go.mod` (Go 1.24 and later) for the
+> generators your `//go:generate` lines run: `go get -tool golang.org/x/tools/cmd/stringer@v0.30.0`,
+> then `//go:generate go tool stringer -type=Kind`. The version is pinned in `go.mod`,
+> verified by `go.sum`, and identical for every developer and CI run, with no magex
+> setting involved. When that is not an option, list the generators in
+> `MAGE_X_GENERATE_TOOLS`, separated by commas or spaces. Each entry must pin an exact
+> version, `module/path/cmd/tool@vX.Y.Z`; `latest`, branch names, and ranges are
+> rejected. magex installs each with `go install` into its own versioned directory under
+> the user cache dir (see **Pinned tools** above) and puts those directories first on
+> `PATH` for the generation command only, so the magex process and later steps are not
+> affected.
 
 ### Legacy Environment Variables
 

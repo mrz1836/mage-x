@@ -433,9 +433,20 @@ magex version:bump 	     # Bump version (patch, minor, major)
 <summary>🏗️ <strong>Code Generation</strong></summary>
 
 ```bash
-magex generate:default    # Run go generate
+magex generate            # Run go generate ./... in every Go module (same as generate:default and generate:all)
+magex generate:check      # Regenerate on a clean tree and fail if any file changed, was added, or was deleted
 magex generate:clean      # Remove generated files
+
+# CI drift check with a different generation command (run without a shell)
+MAGE_X_GENERATE_COMMAND="go generate ./..." magex generate:check
 ```
+
+`generate:check` needs a clean working tree. On drift it writes an error annotation per
+file, prints `git diff --stat` and the diff (first 200 lines by default), adds the file
+list and the diff to the GitHub Actions step summary, and leaves the regenerated files in
+place, ready to commit.
+See [Code Generation Variables](docs/CONFIGURATION.md#code-generation-variables) for its
+settings and for pinning generator tools.
 
 </details>
 

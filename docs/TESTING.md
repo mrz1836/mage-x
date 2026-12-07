@@ -192,6 +192,16 @@ mage test:integration
 go test -tags integration ./...
 ```
 
+Every test package blocks outbound network access in `TestMain`, so a test run
+never reaches the internet. The few tests that must download real artifacts (for
+example the pinned `squawk` release and `go install` of the pinned `oasdiff`) live
+in `tests/network` and also require an explicit opt-in, because auto-discovered
+build tags include `integration` in every `magex test:*` run:
+
+```bash
+MAGE_X_NETWORK_TESTS=true go test -tags integration ./tests/network/
+```
+
 ### Benchmarks
 
 ```bash

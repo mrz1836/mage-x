@@ -633,6 +633,56 @@ func TestSecureCommandRunner_getCommandTimeout(t *testing.T) {
 			args:     []string{"status"},
 			expected: 30 * time.Second,
 		},
+		// Tools behind the opt-in CI checks, matched by base name because
+		// they are run by absolute path
+		{
+			name:     "docker gets 10 minutes",
+			cmd:      "docker",
+			args:     []string{"pull", "postgres:17"},
+			expected: 10 * time.Minute,
+		},
+		{
+			name:     "psql gets 10 minutes",
+			cmd:      "psql",
+			args:     []string{"-f", "schema.sql"},
+			expected: 10 * time.Minute,
+		},
+		{
+			name:     "pg_isready gets 1 minute",
+			cmd:      "pg_isready",
+			args:     []string{"-h", "localhost"},
+			expected: time.Minute,
+		},
+		{
+			name:     "squawk by absolute path gets 3 minutes",
+			cmd:      "/home/runner/.cache/magex/tools/squawk/v2.74.0/squawk",
+			args:     []string{"migrations/001.sql"},
+			expected: 3 * time.Minute,
+		},
+		{
+			name:     "squawk.exe gets 3 minutes",
+			cmd:      "squawk.exe",
+			args:     []string{"migrations/001.sql"},
+			expected: 3 * time.Minute,
+		},
+		{
+			name:     "oasdiff by absolute path gets 3 minutes",
+			cmd:      "/home/runner/.cache/magex/gotools/github.com/oasdiff/oasdiff@v1.42.0/oasdiff",
+			args:     []string{"breaking", "base.yaml", "head.yaml"},
+			expected: 3 * time.Minute,
+		},
+		{
+			name:     "vacuum gets 5 minutes",
+			cmd:      "vacuum",
+			args:     []string{"lint", "openapi.yaml"},
+			expected: 5 * time.Minute,
+		},
+		{
+			name:     "a path to an unrelated tool keeps the default",
+			cmd:      "/usr/local/bin/goreleaser",
+			args:     []string{"release"},
+			expected: 30 * time.Second,
+		},
 		// Edge cases
 		{
 			name:     "mage with no args gets 3 minutes",

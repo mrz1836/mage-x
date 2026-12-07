@@ -243,11 +243,39 @@ func getTmuxCommands() []CommandDef {
 
 func getGenerateCommands() []CommandDef {
 	return []CommandDef{
-		{Method: "default", Desc: "Run code generation", Aliases: []string{"generate"}},
-		{Method: "all", Desc: "Generate all code"},
+		{
+			Method:  "default",
+			Desc:    "Run go generate ./... in every Go module",
+			Aliases: []string{"generate"},
+			LongDesc: "Run `go generate ./...` in every Go module of the repository, with the\n" +
+				"build tags from build.tags or MAGE_X_BUILD_TAGS (and -v in verbose mode).\n" +
+				"Modules excluded with test.exclude_modules or MAGE_X_TEST_EXCLUDE_MODULES\n" +
+				"are skipped. Each run is limited by MAGE_X_GENERATE_TIMEOUT (default: 10m;\n" +
+				"0 means no limit).",
+		},
+		{Method: "all", Desc: "Same as generate (go generate ./... in every module)"},
 		{Method: "mocks", Desc: "Generate mock files"},
 		{Method: "proto", Desc: "Generate from protobuf files"},
 		{Method: "clean", Desc: "Clean generated files"},
+		{
+			Method: "check",
+			Desc:   "Fail when code generation changes, adds, or deletes files",
+			LongDesc: "Run the generation command on a clean working tree and fail when it changes,\n" +
+				"adds, or deletes any file. Each drifted file gets an error annotation, the diff\n" +
+				"is printed (and added to the GitHub Actions step summary), and the regenerated\n" +
+				"files stay in place so a local run leaves the fix ready to commit.\n\n" +
+				"Settings:\n" +
+				"  - MAGE_X_GENERATE_COMMAND     command to run, without a shell (default: magex generate)\n" +
+				"  - MAGE_X_GENERATE_TOOLS       exact module@vX.Y.Z tools to install first (default: none)\n" +
+				"  - MAGE_X_GENERATE_DIFF_LINES  diff lines to print (default: 200)\n" +
+				"  - MAGE_X_GENERATE_TIMEOUT     timeout for the command (default: 10m)",
+			Usage: "magex generate:check",
+			Examples: []string{
+				"magex generate:check",
+				"MAGE_X_GENERATE_COMMAND=\"go generate ./...\" magex generate:check",
+				"MAGE_X_GENERATE_TOOLS=golang.org/x/tools/cmd/stringer@v0.30.0 magex generate:check",
+			},
+		},
 	}
 }
 
@@ -619,6 +647,7 @@ func generateMethodBindings(g mage.Generate) map[string]MethodBinding {
 		"mocks":   {NoArgs: g.Mocks},
 		"proto":   {NoArgs: g.Proto},
 		"clean":   {NoArgs: g.Clean},
+		"check":   {NoArgs: g.Check},
 	}
 }
 
