@@ -949,36 +949,22 @@ func BuildDefault() error {
 	require.NoError(t, err)
 	reg.MustRegister(buildDefault)
 
-	// Capture stdout
-	oldStdout := os.Stdout
-	r, w, err := os.Pipe()
-	require.NoError(t, err)
-	os.Stdout = w
-
 	// Create discovery with verbose mode
 	cd := &CommandDiscovery{
 		registry: reg,
 		verbose:  true,
 	}
 
-	// Run discovery
-	err = cd.Discover()
-
-	if closeErr := w.Close(); closeErr != nil {
-		t.Logf("Failed to close writer: %v", closeErr)
-	}
-	os.Stdout = oldStdout
-
-	var buf bytes.Buffer
-	if _, readErr := buf.ReadFrom(r); readErr != nil {
-		t.Logf("Failed to read from pipe: %v", readErr)
-	}
-	output := buf.String()
+	// Run discovery; verbose notes go to stderr, keeping stdout for the command
+	stdout, output := captureOutput(t, func() {
+		err = cd.Discover()
+	})
 
 	// In verbose mode, should show discovered commands if any were found
 	if err == nil && len(cd.commands) > 0 {
 		assert.Contains(t, output, "Discovered")
 	}
+	assert.Empty(t, stdout, "verbose discovery writes nothing to stdout")
 }
 
 // TestCommandDiscovery_Discover_VerboseError tests verbose error output

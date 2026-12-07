@@ -175,9 +175,12 @@ func overrideWarning(target string) string {
 // preferBuiltinsHint tells the user how to run the built-in command named
 // command instead of the repo target. Env files magex loads override the
 // process environment, so setting the variable in one always works, while
-// prefixing the command works only when no env file sets it.
+// prefixing the command works only when no env file sets it. 90-project.env
+// comes first because it applies in CI too: magex skips 99-local.env when
+// CI=true, and reads .env only in a repository without .github/env/.
 func preferBuiltinsHint(command string) string {
-	return fmt.Sprintf("Or run the built-in instead: set %[1]s=true in .github/env/99-local.env or another env file magex loads (such as .env);\n"+
+	return fmt.Sprintf("Or run the built-in instead: set %[1]s=true in .github/env/90-project.env"+
+		" (.github/env/99-local.env for this machine only, skipped in CI; .env in a repository without .github/env/);\n"+
 		"   prefixing the command (%[1]s=true magex %[2]s) works only when no env file sets %[1]s",
 		EnvPreferBuiltins, command)
 }

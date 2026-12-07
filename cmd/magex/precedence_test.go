@@ -326,6 +326,36 @@ func TestRepoOverrideFollowsMageFileSelection(t *testing.T) {
 	}
 }
 
+// TestRepoOverrideThroughBuiltinAliases checks that a top-level repo target
+// named like a built-in's alias overrides the built-in under its full name too,
+// which the behavior-change notes call out.
+func TestRepoOverrideThroughBuiltinAliases(t *testing.T) {
+	t.Setenv(EnvPreferBuiltins, "")
+	dir := t.TempDir()
+	t.Chdir(dir)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, magefileFilename), []byte("//go:build mage\n\npackage main\n"), secureFilePerm))
+	discovery := newTestDiscovery([]DiscoveredCommand{
+		{Name: "install", OriginalName: "Install"},
+		{Name: "clean", OriginalName: "Clean"},
+		{Name: "tidy", OriginalName: "Tidy"},
+	})
+	reg := builtinRegistry()
+
+	for command, want := range map[string]string{
+		"build:install": "install",
+		"build:clean":   "clean",
+		"deps:tidy":     "tidy",
+		"install":       "install",
+		"tidy":          "tidy",
+	} {
+		t.Run(command, func(t *testing.T) {
+			target, overridden := repoOverride(reg, discovery, command)
+			require.True(t, overridden)
+			assert.Equal(t, want, target.Name)
+		})
+	}
+}
+
 // TestRepoOverrideNoMagefile checks that without a magefile nothing is
 // overridden, even when discovery holds a matching target, so a repository
 // with only built-in commands never consults discovery.
@@ -400,7 +430,8 @@ func TestOverrideWarning(t *testing.T) {
 func TestCheckOverrideTools(t *testing.T) {
 	const customGo = "/opt/go-custom/bin/go"
 	preferHint := []string{
-		"Or run the built-in instead: set MAGE_X_PREFER_BUILTINS=true in .github/env/99-local.env or another env file magex loads",
+		"Or run the built-in instead: set MAGE_X_PREFER_BUILTINS=true in .github/env/90-project.env",
+		".github/env/99-local.env for this machine only, skipped in CI",
 		"prefixing the command (MAGE_X_PREFER_BUILTINS=true magex deps:update) works only when no env file sets MAGE_X_PREFER_BUILTINS",
 	}
 
@@ -559,7 +590,7 @@ func TestRunRepoTargetOverrideWithoutMage(t *testing.T) {
 	assert.Equal(t, 1, exitCode)
 	assert.Contains(t, stderr, ErrMageNotFound.Error())
 	assert.Contains(t, stderr, mageInstallHint)
-	assert.Contains(t, stderr, "set MAGE_X_PREFER_BUILTINS=true in .github/env/99-local.env")
+	assert.Contains(t, stderr, "set MAGE_X_PREFER_BUILTINS=true in .github/env/90-project.env")
 	assert.Contains(t, stderr, "MAGE_X_PREFER_BUILTINS=true magex metrics:loc")
 	assert.Empty(t, stdout, "the built-in must not run in place of the repo target")
 }

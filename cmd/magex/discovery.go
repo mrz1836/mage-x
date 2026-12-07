@@ -36,6 +36,9 @@ func NewCommandDiscovery(reg *registry.Registry) *CommandDiscovery {
 }
 
 // Discover finds all custom commands in magefile.go
+//
+// In verbose mode it reports what it found on stderr: discovery runs before
+// every command, and its notes must not end up in what a piped command prints.
 func (d *CommandDiscovery) Discover() error {
 	if d.loaded {
 		return nil // Already discovered
@@ -47,7 +50,7 @@ func (d *CommandDiscovery) Discover() error {
 	if err != nil {
 		// In verbose mode or when debugging, show the actual error
 		if d.verbose || os.Getenv("MAGEX_VERBOSE") == trueValue {
-			fmt.Printf("Warning: Failed to discover custom commands: %v\n", err)
+			fmt.Fprintf(os.Stderr, "Warning: Failed to discover custom commands: %v\n", err)
 		}
 		return fmt.Errorf("failed to discover commands: %w", err)
 	}
@@ -83,13 +86,11 @@ func (d *CommandDiscovery) Discover() error {
 		// Skip functions that look like namespace wrappers (e.g., BuildDefault -> build:default)
 		if d.isLikelyNamespaceWrapper(discovered.Name) {
 			if d.verbose {
-				fmt.Printf("Skipping '%s' - appears to be a namespace wrapper function\n", discovered.Name)
+				fmt.Fprintf(os.Stderr, "Skipping '%s' - appears to be a namespace wrapper function\n", discovered.Name)
 			}
 			continue
 		}
 
-		// Announced on stderr: discovery runs before every command, and its
-		// output must not end up in what a piped command prints
 		if d.verbose && isBuiltin(d.registry, discovered.Name) {
 			if preferBuiltins() {
 				fmt.Fprintf(os.Stderr, "Repo target '%s' is shadowed by the built-in command (%s=true)\n", discovered.Name, EnvPreferBuiltins)
@@ -110,9 +111,9 @@ func (d *CommandDiscovery) Discover() error {
 	d.loaded = true
 
 	if d.verbose && len(d.commands) > 0 {
-		fmt.Printf("Discovered %d custom commands:\n", len(d.commands))
+		fmt.Fprintf(os.Stderr, "Discovered %d custom commands:\n", len(d.commands))
 		for _, cmd := range d.commands {
-			fmt.Printf("  • %s - %s\n", cmd.Name, cmd.Description)
+			fmt.Fprintf(os.Stderr, "  • %s - %s\n", cmd.Name, cmd.Description)
 		}
 	}
 
