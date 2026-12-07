@@ -936,15 +936,16 @@ stop the command with an error that names the variable. Like every magex setting
 can live in the `.github/env/*.env` files magex loads at startup; values there replace
 the same variables from the process environment.
 
-| Variable                             | Default                                | Meaning                                                                                                                                                                                                                                                       |
-|--------------------------------------|----------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `MAGE_X_MIGRATION_PATHS`             | `db/migrations/**/*.sql`               | Comma-separated globs of the migration files, relative to the repository root. `**` matches any number of directories. Globs that match no file at all are a configuration error.                                                                             |
-| `MAGE_X_MIGRATION_LINT_CHANGED_ONLY` | `true`                                 | `migrations:lint` lints only the files added or modified since the comparison base. `false` lints every file, like the `all=true` parameter.                                                                                                                  |
-| `MAGE_X_SQUAWK_CONFIG`               | (none)                                 | squawk config file, relative to the repository root or absolute, passed as `--config`. A path that does not exist is an error. Unset, squawk finds `.squawk.toml` itself.                                                                                     |
-| `MAGE_X_SQUAWK_PG_VERSION`           | (from the `MAGE_X_POSTGRES_IMAGE` tag) | PostgreSQL version squawk lints for (`--pg-version`), such as `18.7` or `17`. Unset, it comes from the image tag: `postgres:18.7@sha256:…` gives `18.7`, `postgres:18` gives `18.0`, and `postgres:17.6-alpine` gives `17.6`.                                 |
-| `MAGE_X_MIGRATE_COMMAND`             | (none; required by `migrations:apply`) | Command that applies every pending migration to the database whose URL is in `MAGE_X_POSTGRES_URL_ENV` (default `DATABASE_URL`), for example `go run ./cmd/migrate up`. It runs without a shell; see [Writing a migrate command](#writing-a-migrate-command). |
-| `MAGE_X_MIGRATE_BASE_REF`            | (the latest release tag)               | Branch, tag, or commit the upgrade check starts from. Unset, it is the highest `vX.Y.Z` tag reachable from the comparison base, or from `HEAD` when there is no base. The `base=<ref>` parameter overrides it.                                                |
-| `MAGE_X_MIGRATE_TIMEOUT`             | `10m`                                  | Time limit of each run of the migrate command: a Go duration (`10m`, `90s`) or whole seconds (`600`); above zero.                                                                                                                                             |
+| Variable                             | Default                                | Meaning                                                                                                                                                                                                                                                                                                                                                      |
+|--------------------------------------|----------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `MAGE_X_MIGRATION_PATHS`             | `db/migrations/**/*.sql`               | Comma-separated globs of the migration files, relative to the repository root. `**` matches any number of directories. Globs that match no file at all are a configuration error.                                                                                                                                                                            |
+| `MAGE_X_MIGRATION_LINT_CHANGED_ONLY` | `true`                                 | `migrations:lint` lints only the files added or modified since the comparison base. `false` lints every file, like the `all=true` parameter.                                                                                                                                                                                                                 |
+| `MAGE_X_SQUAWK_CONFIG`               | (none)                                 | squawk config file, relative to the repository root or absolute, passed as `--config`. A path that does not exist is an error. Unset, squawk finds `.squawk.toml` in the working directory or a parent directory itself.                                                                                                                                     |
+| `MAGE_X_SQUAWK_PG_VERSION`           | (see meaning)                          | PostgreSQL version squawk lints for, passed as `--pg-version`, such as `18.7` or `17`. Unset: when the squawk config sets `pg_version`, no flag is passed and that value applies; otherwise the version comes from the `MAGE_X_POSTGRES_IMAGE` tag when the image is a `postgres` image (`postgres:18.7@sha256:…` gives `18.7`, `postgres:18` gives `18.0`). |
+| `MAGE_X_MIGRATE_COMMAND`             | (none; required by `migrations:apply`) | Command that applies every pending migration to the database whose URL is in `MAGE_X_POSTGRES_URL_ENV` (default `DATABASE_URL`), for example `go run ./cmd/migrate up`. It runs without a shell; see [Writing a migrate command](#writing-a-migrate-command).                                                                                                |
+| `MAGE_X_MIGRATE_BASE_REF`            | (the latest release tag)               | Branch, tag, or commit the upgrade check starts from. Unset, it is the highest `vX.Y.Z` tag reachable from the comparison base, or from `HEAD` when there is no base, ignoring tags on `HEAD` itself. The `base=<ref>` parameter overrides it.                                                                                                               |
+| `MAGE_X_MIGRATE_TIMEOUT`             | `10m`                                  | Time limit of each run of the migrate command: a Go duration (`10m`, `90s`) or whole seconds (`600`); above zero.                                                                                                                                                                                                                                            |
+| `MAGE_X_MIGRATE_SCHEMA_COMPARE`      | `true`                                 | After the fresh and upgrade phases pass, compare their schemas with `pg_dump`. `false` skips the comparison.                                                                                                                                                                                                                                                 |
 
 ```bash
 export MAGE_X_MIGRATION_PATHS="db/migrations/*.up.sql"      # lint only the up migrations
@@ -968,47 +969,83 @@ and the comparison base comes from `MAGE_X_BASE_REF` or the CI event as describe
 >    `MAGE_X_MIGRATION_LINT_CHANGED_ONLY=false`, or no comparison base, every file is
 >    linted and the output says why. With a base and no changed migration, the check
 >    passes with a notice that it was skipped.
-> 3. It prints `Linting N migration file(s):` followed by one path per line, then runs
->    the pinned squawk with `--reporter=json`, `--config` when `MAGE_X_SQUAWK_CONFIG` is
->    set, and `--pg-version`. When the image tag has no version (`latest`, or a digest
->    only) it warns and leaves `--pg-version` out. The flag takes precedence over a
->    `pg_version` in `.squawk.toml`, so set `MAGE_X_SQUAWK_PG_VERSION` when they differ.
-> 4. It prints each violation as `file:line:col: error: [squawk/<rule>] message`, with
->    squawk's note, help, and a link to the rule's documentation on the lines below.
->    In GitHub Actions each one is also an error annotation on that line, titled
->    `squawk/<rule>`, and the job summary gets a table of file, line, rule, and message.
->    Any violation fails the command. A squawk failure that is not a violation (an
+> 3. It checks that each selected file name has no control characters or shell
+>    metacharacters and that its content is UTF-8, and fails naming the file otherwise.
+> 4. It prints `Linting N migration file(s):` followed by one path per line, then runs
+>    the pinned squawk with `--reporter=json`, `--no-error-on-unmatched-pattern`,
+>    `--config` when `MAGE_X_SQUAWK_CONFIG` is set, and `--pg-version` as described for
+>    `MAGE_X_SQUAWK_PG_VERSION` above. When no version can be found (the image is not a
+>    `postgres` image, or its tag has no version, such as `latest` or a digest only) it
+>    warns and leaves `--pg-version` out. squawk reads its path arguments as glob
+>    patterns, so magex escapes `[`, `]`, `*`, and `?` in file names.
+> 5. It prints each violation as `file:line:col: error: [squawk/<rule>] message`, with
+>    squawk's note, help, and a link to the rule's documentation on the lines below;
+>    columns count characters. In GitHub Actions each one is also an error annotation on
+>    that line, titled `squawk/<rule>`, and the job summary gets a table of file (from the
+>    repository root), line, rule, and message with the note and help, capped at 200
+>    rows. Any violation fails the command. A squawk failure that is not a violation (an
 >    unreadable config file, for example) fails it with squawk's own message instead.
+>    When `excluded_paths` in the squawk config covers every selected file, nothing is
+>    linted and the check passes with a notice that says so.
 >
-> Choose and tune rules in `.squawk.toml`, for example `excluded_rules` or
-> `assume_in_transaction = true` when your migration tool wraps each file in a
-> transaction. squawk is available for `linux/amd64`, `linux/arm64`, `darwin/amd64`,
-> `darwin/arm64`, and `windows/amd64`; elsewhere `migrations:lint` fails and says so.
+> In GitHub Actions, output that contains file names or tool messages is wrapped in
+> `::stop-commands::`, so a crafted name cannot run a workflow command. Choose and tune
+> rules in `.squawk.toml`, for example `excluded_rules` or `assume_in_transaction = true`
+> when your migration tool wraps each file in a transaction. squawk is available for
+> `linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, and `windows/amd64`;
+> elsewhere `migrations:lint` fails and says so.
 
-> **`migrations:apply`** checks that the migrations apply, in two phases:
+> **`migrations:apply`** checks that the migrations apply, in three phases:
 >
-> 1. **fresh:** it recreates the `magex_migrate_fresh` database and runs
+> 1. **fresh:** it recreates the `magex_migrate_fresh` database, runs
 >    `MAGE_X_MIGRATE_COMMAND` in the repository with the database's URL in
->    `MAGE_X_POSTGRES_URL_ENV`.
+>    `MAGE_X_POSTGRES_URL_ENV`, and checks that the database now has at least one table,
+>    which proves the command used that URL.
 > 2. **upgrade:** it recreates `magex_migrate_upgrade`, checks the starting point out
 >    into a temporary git worktree, runs the command there (building the released
->    schema), and runs it again in the repository, which must apply `HEAD`'s new
->    migrations on top. This catches migrations that only work on an empty database
->    and edits to migrations that were already released. Without a starting point (no
->    `vX.Y.Z` tag and no `MAGE_X_MIGRATE_BASE_REF`), the phase is skipped with the notice
+>    schema), runs it again in the repository, which must apply `HEAD`'s new migrations
+>    on top, and checks the database has tables. This catches new migrations that only
+>    work on an empty database. The starting point is the latest `vX.Y.Z` tag below
+>    `HEAD`: a tag on `HEAD` itself (a release build, or a tag you just made) is ignored,
+>    since upgrading from it would apply the same migrations twice. Without a starting
+>    point the phase is skipped with the notice
 >    `no release tag found; skipping upgrade check`. `fresh-only=true` skips it too, and
 >    it does not run when the fresh phase failed.
+> 3. **schema comparison:** it runs `pg_dump --schema-only --no-owner --no-privileges`
+>    on both databases, drops comments, session `SET` lines, and blank lines, and fails
+>    when the schemas differ, with a unified diff (capped at 200 lines) in the output and
+>    the job summary. Migration tools skip versions they already applied, so an edit to
+>    a released migration reaches the fresh database but not the upgraded one; this
+>    phase is what catches it. `pg_dump` runs in the PostgreSQL container when one is
+>    known (`MAGE_X_POSTGRES_CONTAINER` or the `postgres:up` container), else from
+>    `PATH`; without either, or with a `pg_dump` older than the server, the comparison
+>    is skipped with a notice. `MAGE_X_MIGRATE_SCHEMA_COMPARE=false` turns it off. It
+>    compares structure only: data, such as the rows of the migration tool's own
+>    bookkeeping table, is not compared.
 >
-> Before either phase it checks that PostgreSQL accepts connections on
+> Before any phase it checks that PostgreSQL accepts connections on
 > `127.0.0.1:<MAGE_X_POSTGRES_PORT>`; start it with `magex postgres:up` locally, or run
 > a PostgreSQL service container in CI and point the settings at it. Both scratch
 > databases are dropped at the end, also after a failure or an interrupt. The output
 > has a heading per phase, the command's own output, and a summary of each phase's
 > result and duration, which also goes to the GitHub Actions job summary. The command
-> fails when a phase fails, and its error names the phase and the step, for example
-> `upgrade from v1.4.0 failed while applying HEAD's migrations on top of v1.4.0`.
+> fails when a phase fails, with one sentence naming the phase, the step, and the
+> reason, for example
+> `migrations:apply: upgrade from v1.4.0 failed while applying HEAD's migrations on top of v1.4.0: exit status 1`.
 > Fetch the tags in CI (`actions/checkout` with `fetch-depth: 0`) so the upgrade check
 > can find the release.
+>
+> Limitations:
+>
+> - The scratch database names are fixed, so two `migrations:apply` runs against the
+>   same server at the same time interfere with each other; give concurrent CI jobs
+>   their own PostgreSQL service.
+> - Only plain `vX.Y.Z` tags are searched. Monorepo tags with a prefix, such as
+>   `api/v1.2.0`, are not; set `MAGE_X_MIGRATE_BASE_REF` (or `base=`) to one of them.
+> - When a run of the command hits `MAGE_X_MIGRATE_TIMEOUT`, magex stops the process
+>   it started. With `go run`, that is the `go` command, so the compiled program it
+>   launched may keep running until it finishes on its own; build the migrate tool
+>   first and run the binary if your migrations can run long.
 
 #### Writing a migrate command
 
@@ -1016,7 +1053,9 @@ and the comparison base comes from `MAGE_X_BASE_REF` or the CI event as describe
 
 - reads the database URL from `DATABASE_URL` (or the variable `MAGE_X_POSTGRES_URL_ENV`
   names), in the form `postgres://test:test@127.0.0.1:5432/magex_migrate_fresh?sslmode=disable`;
-  only that command sees the variable, never magex itself;
+  only that command sees the variable, never magex itself. A command that connects
+  somewhere else (from `DB_HOST` settings or its own `.env` file, say) leaves the scratch
+  database empty, and `migrations:apply` fails because it finds no tables there;
 - applies every pending migration in order, exits `0` on success, and exits non-zero on
   any failure;
 - records what it applied, so a second run applies only what is new. The upgrade phase
