@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	osexec "os/exec"
 	"path/filepath"
 	"regexp"
@@ -123,9 +122,9 @@ func newMigrationsLinter(root string) *migrationsLinter {
 		resolveBase:  ResolveBaseRef,
 		changedFiles: ChangedFiles,
 		expandGlobs:  ExpandGlobs,
-		readFile: func(rel string) ([]byte, error) {
-			return os.ReadFile(filepath.Join(root, filepath.FromSlash(rel))) //nolint:gosec // G304: a migration file the configured globs matched
-		},
+		// ReadRegularFile refuses symlinks, so a link in the repository cannot
+		// make the check read, and then print, a file outside it.
+		readFile: func(rel string) ([]byte, error) { return ReadRegularFile(root, rel) },
 		ensureSquawk: func(ctx context.Context) (string, error) {
 			return EnsurePinnedBinary(ctx, SquawkBinary())
 		},

@@ -218,6 +218,7 @@ func TestMigrationsApplyFreshUpgradeAndSchemaSucceed(t *testing.T) {
 func TestMigrationsApplySetsDatabaseURLOnlyForTheCommand(t *testing.T) {
 	env := newApplyTestEnv(t)
 	t.Setenv(DefaultPostgresURLEnv, "postgres://outer@127.0.0.1:5432/app")
+	t.Setenv("MAGE_X_ENV_PRESERVE", "")
 
 	require.NoError(t, env.run(t.Context()))
 	require.Len(t, env.commands, 3)
@@ -226,9 +227,27 @@ func TestMigrationsApplySetsDatabaseURLOnlyForTheCommand(t *testing.T) {
 		assert.Equal(t, EnvMigrateCommand, cmd.Setting)
 		assert.Equal(t, "go run ./cmd/migrate up", cmd.Line)
 		assert.Equal(t, 3*time.Minute, cmd.Timeout)
-		assert.Equal(t, []string{"DATABASE_URL=postgres://test:test@127.0.0.1:5432/" + db + "?sslmode=disable"}, cmd.Env)
+		assert.Equal(t, []string{
+			"DATABASE_URL=postgres://test:test@127.0.0.1:5432/" + db + "?sslmode=disable",
+			"MAGE_X_ENV_PRESERVE=DATABASE_URL",
+		}, cmd.Env, "env files a nested loader reads cannot replace the scratch URL")
 	}
 	assert.Equal(t, "postgres://outer@127.0.0.1:5432/app", os.Getenv(DefaultPostgresURLEnv), "magex's own environment is unchanged")
+}
+
+func TestMigrationsApplyKeepsTheExistingEnvPreserveList(t *testing.T) {
+	for existing, want := range map[string]string{
+		"MAGE_X_POSTGRES_PORT":               "MAGE_X_POSTGRES_PORT,DATABASE_URL",
+		"DATABASE_URL, MAGE_X_POSTGRES_PORT": "DATABASE_URL,MAGE_X_POSTGRES_PORT",
+	} {
+		env := newApplyTestEnv(t)
+		env.cfg.freshOnly = true
+		t.Setenv("MAGE_X_ENV_PRESERVE", existing)
+
+		require.NoError(t, env.run(t.Context()))
+		require.Len(t, env.commands, 1)
+		assert.Equal(t, "MAGE_X_ENV_PRESERVE="+want, env.commands[0].Env[1], existing)
+	}
 }
 
 // TestMigrationsApplyHelperProcess is the migrate command of
@@ -240,7 +259,8 @@ func TestMigrationsApplyHelperProcess(t *testing.T) {
 	}
 	wd, err := os.Getwd()
 	require.NoError(t, err)
-	_, err = fmt.Fprintf(os.Stdout, "helper url=%s dir=%s\n", os.Getenv("MIGRATE_TEST_URL"), filepath.Base(wd))
+	_, err = fmt.Fprintf(os.Stdout, "helper url=%s dir=%s preserve=%s\n",
+		os.Getenv("MIGRATE_TEST_URL"), filepath.Base(wd), os.Getenv("MAGE_X_ENV_PRESERVE"))
 	require.NoError(t, err)
 }
 
@@ -260,11 +280,13 @@ func TestMigrationsApplyPassesURLToRealCommand(t *testing.T) {
 	}
 	t.Setenv(applyTestHelperEnv, "1")
 	t.Setenv("MIGRATE_TEST_URL", "")
+	t.Setenv("MAGE_X_ENV_PRESERVE", "")
 
 	require.NoError(t, env.run(t.Context()))
 	assert.Contains(t, env.out.String(),
-		"helper url=postgres://test:test@127.0.0.1:5432/magex_migrate_fresh?sslmode=disable dir="+filepath.Base(repo)+"\n")
+		"helper url=postgres://test:test@127.0.0.1:5432/magex_migrate_fresh?sslmode=disable dir="+filepath.Base(repo)+" preserve=MIGRATE_TEST_URL\n")
 	assert.Empty(t, os.Getenv("MIGRATE_TEST_URL"))
+	assert.Empty(t, os.Getenv("MAGE_X_ENV_PRESERVE"))
 }
 
 func TestMigrationsApplyFreshFailureStopsAndCleansUp(t *testing.T) {

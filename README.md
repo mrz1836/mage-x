@@ -738,6 +738,8 @@ from your `.squawk.toml`; the PostgreSQL version comes from `MAGE_X_SQUAWK_PG_VE
 pending migration to the database in `DATABASE_URL`:
 ```bash
 export MAGE_X_MIGRATE_COMMAND="go run ./cmd/migrate up"
+# or a CLI that takes the URL as an argument; ${DATABASE_URL} is expanded without a shell:
+# export MAGE_X_MIGRATE_COMMAND='migrate -path db/migrations -database ${DATABASE_URL} up'
 magex postgres:up && magex migrations:apply
 ```
 It recreates `magex_migrate_fresh` and runs the command once (fresh), then recreates

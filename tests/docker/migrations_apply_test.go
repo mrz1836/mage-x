@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/mrz1836/mage-x/pkg/common/env"
 	"github.com/mrz1836/mage-x/pkg/mage"
 )
 
@@ -45,6 +46,7 @@ func TestMigrateRunnerHelperProcess(t *testing.T) {
 	if os.Getenv(envMigrateRunner) != "1" || os.Getenv(envMigrateRunnerNoop) == "1" {
 		return
 	}
+	require.NoError(t, env.LoadEnvFiles(), "load the repository's .env like a nested magex")
 	dsn, err := url.Parse(os.Getenv("DATABASE_URL"))
 	require.NoError(t, err)
 	db := strings.TrimPrefix(dsn.Path, "/")
@@ -162,6 +164,11 @@ func TestMigrationsApplyWithRealPostgres(t *testing.T) {
 	isolateGit(t)
 	repo := migrateRepo{dir: t.TempDir()}
 	repo.git(t, "init", "-q")
+	// A committed .env that points elsewhere, as many services have. The
+	// runner loads env files like a nested magex would; MAGE_X_ENV_PRESERVE,
+	// which migrations:apply sets, must keep the scratch URL.
+	require.NoError(t, os.WriteFile(filepath.Join(repo.dir, ".env"),
+		[]byte("DATABASE_URL=postgres://test:test@127.0.0.1:1/not_the_scratch_db?sslmode=disable\n"), 0o600))
 	repo.commit(t, "create widgets", map[string]string{
 		"001_create_widgets.sql": "CREATE TABLE widgets (id bigint PRIMARY KEY, name text NOT NULL);\n",
 	})

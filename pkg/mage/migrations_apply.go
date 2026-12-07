@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/mrz1836/mage-x/pkg/common/env"
 )
 
 const (
@@ -470,15 +472,22 @@ func (a *migrationsApplier) requireTables(ctx context.Context, pg PostgresConfig
 }
 
 // migrate runs MAGE_X_MIGRATE_COMMAND in dir with the URL of db in the
-// child's environment only; magex's own environment is never changed. A
-// failure comes back as a migrateCommandError with a short reason.
+// child's environment only; magex's own environment is never changed. The
+// URL variable is also added to MAGE_X_ENV_PRESERVE (keeping any names
+// already listed), so a nested magex or another env-file loader the command
+// starts cannot replace the scratch URL with a value from .env or
+// .github/env. A failure comes back as a migrateCommandError with a short
+// reason.
 func (a *migrationsApplier) migrate(ctx context.Context, pg PostgresConfig, cfg migrateApplyConfig, dir, rev, db string) error {
 	a.logf("running `%s` at %s in %s with %s set to database %s", cfg.command, rev, dir, pg.URLEnv, db)
 	err := a.runCommand(ctx, ConfiguredCommand{
 		Setting: EnvMigrateCommand,
 		Line:    cfg.command,
 		Dir:     dir,
-		Env:     []string{pg.URLEnv + "=" + pg.URLForDB(db)},
+		Env: []string{
+			pg.URLEnv + "=" + pg.URLForDB(db),
+			env.EnvPreserve + "=" + appendToNameList(a.out.getenv(env.EnvPreserve), pg.URLEnv),
+		},
 		Timeout: cfg.timeout,
 		Stdout:  a.out.out,
 		Stderr:  a.stderr,

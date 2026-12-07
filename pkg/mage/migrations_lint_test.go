@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -784,4 +785,13 @@ func TestNewMigrationsLinterWiresRealDependencies(t *testing.T) {
 	data, err := linter.readFile("db/migrations/001.sql")
 	require.NoError(t, err)
 	assert.Equal(t, "SELECT 1;\n", string(data), "files are read relative to the root")
+
+	if runtime.GOOS == OSWindows {
+		return
+	}
+	outside := filepath.Join(t.TempDir(), "secret.txt")
+	require.NoError(t, os.WriteFile(outside, []byte("token"), 0o600))
+	require.NoError(t, os.Symlink(outside, filepath.Join(root, "db", "migrations", "002.sql")))
+	_, err = linter.readFile("db/migrations/002.sql")
+	require.ErrorIs(t, err, ErrNotRegularFile, "a symlink is never followed")
 }

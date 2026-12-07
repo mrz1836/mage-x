@@ -921,8 +921,8 @@ export MAGE_X_ENV_PRESERVE="DATABASE_URL,MAGE_X_POSTGRES_PORT"   # never replace
 > other variable keeps the normal precedence, where the files win. The list is read
 > only from the environment: an env file cannot set or extend it. On Windows, names
 > match regardless of case, like Windows environment variables.
-> `postgres:test` adds its URL variable to the list for the tests it runs. To pin a
-> setting for one command:
+> `postgres:test` adds its URL variable to the list for the tests it runs, and
+> `migrations:apply` for the migrate command it runs. To pin a setting for one command:
 >
 > ```bash
 > MAGE_X_ENV_PRESERVE=MAGE_X_POSTGRES_PORT MAGE_X_POSTGRES_PORT=55432 magex postgres:up
@@ -1053,9 +1053,11 @@ and the comparison base comes from `MAGE_X_BASE_REF` or the CI event as describe
 
 - reads the database URL from `DATABASE_URL` (or the variable `MAGE_X_POSTGRES_URL_ENV`
   names), in the form `postgres://test:test@127.0.0.1:5432/magex_migrate_fresh?sslmode=disable`;
-  only that command sees the variable, never magex itself. A command that connects
-  somewhere else (from `DB_HOST` settings or its own `.env` file, say) leaves the scratch
-  database empty, and `migrations:apply` fails because it finds no tables there;
+  only that command sees the variable, never magex itself. The variable is also added
+  to `MAGE_X_ENV_PRESERVE` for the command, so a nested `magex` or another loader of
+  `.env` and `.github/env` files keeps the scratch URL. A command that connects
+  somewhere else (from `DB_HOST` settings, say) leaves the scratch database empty, and
+  `migrations:apply` fails because it finds no tables there;
 - applies every pending migration in order, exits `0` on success, and exits non-zero on
   any failure;
 - records what it applied, so a second run applies only what is new. The upgrade phase
@@ -1064,11 +1066,18 @@ and the comparison base comes from `MAGE_X_BASE_REF` or the CI event as describe
 - works from the repository root. In the upgrade phase it runs in the same directory of
   the release's checkout, so it must also work at that release.
 
-magex splits the command line itself and runs it without a shell, so `$DATABASE_URL`,
-pipes, and `&&` are not interpreted; put such logic in the program, or in a script that
-the command line runs. A small Go program with
-[golang-migrate](https://github.com/golang-migrate/migrate) fits the contract, with
-migrations named `1_create_users.up.sql` and so on:
+magex splits the command line itself and runs it without a shell. `$NAME` and `${NAME}`
+are expanded from the command's environment, which includes the scratch database URL,
+so a migration CLI that takes the URL as an argument works directly:
+
+```bash
+export MAGE_X_MIGRATE_COMMAND='migrate -path db/migrations -database ${DATABASE_URL} up'
+```
+
+Pipes, redirection, and `&&` are not interpreted (they reach the program as plain
+arguments); put such logic in the program, or in a script that the command line runs. A
+small Go program with [golang-migrate](https://github.com/golang-migrate/migrate) fits
+the contract too, with migrations named `1_create_users.up.sql` and so on:
 
 ```go
 // cmd/migrate/main.go applies the migrations in db/migrations to $DATABASE_URL.
