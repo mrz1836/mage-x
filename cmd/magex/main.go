@@ -191,6 +191,10 @@ func run(ctx context.Context, args []string) int {
 		return 1
 	}
 
+	// Read which overriding repo targets are running in ancestor magex
+	// processes before env files load, so they can neither set nor clear it
+	running := inheritedRepoTargets()
+
 	// Load environment variables from .env files (early startup hook)
 	// This loads .github/.env.base and other env files before tool version checks
 	if err := env.LoadStartupEnv(); err != nil && *flags.Debug {
@@ -231,6 +235,7 @@ func run(ctx context.Context, args []string) int {
 
 	// Initialize command discovery for custom commands
 	discovery := NewCommandDiscovery(reg)
+	discovery.running = running
 	// Always try to discover commands early, regardless of verbose mode
 	// This ensures custom commands are available for listing and execution
 	if err := discovery.Discover(); err != nil {
@@ -255,7 +260,7 @@ func run(ctx context.Context, args []string) int {
 	if *flags.Help || *flags.HelpLong {
 		if len(cmdArgs) > 0 {
 			// Command-specific help: magex -h build
-			showHelp(reg, discovery, cmdArgs[0])
+			showHelp(reg, discovery, running, cmdArgs[0])
 		} else {
 			// General help: magex -h
 			showUnifiedHelp("")
@@ -266,7 +271,7 @@ func run(ctx context.Context, args []string) int {
 	// Handle help command: magex help [command]
 	if len(cmdArgs) > 0 && cmdArgs[0] == "help" {
 		if len(cmdArgs) > 1 {
-			showHelp(reg, discovery, cmdArgs[1])
+			showHelp(reg, discovery, running, cmdArgs[1])
 		} else {
 			showUnifiedHelp("")
 		}
@@ -336,7 +341,7 @@ func run(ctx context.Context, args []string) int {
 	// GNU-style `magex test:run --help` see the help page instead of
 	// accidentally executing the command (which silently ignored unknown args).
 	if hasHelpFlag(commandArgs) {
-		showHelp(reg, discovery, command)
+		showHelp(reg, discovery, running, command)
 		return 0
 	}
 
@@ -364,12 +369,17 @@ func run(ctx context.Context, args []string) int {
 	}
 
 	// A repo target with the same name as a built-in command runs in its place,
-	// unless MAGE_X_PREFER_BUILTINS=true. Otherwise the built-in runs, and a
-	// command magex doesn't know falls through to the repo's magefile.
-	if target, overridden := repoOverride(reg, discovery, command); overridden {
-		exitCode = runRepoOverride(ctx, target, commandArgs, discovery, delegateTimeout)
-	} else if err := reg.Execute(command, commandArgs...); err != nil {
-		exitCode = handleCommandError(ctx, reg, command, commandArgs, discovery, delegateTimeout, err)
+	// unless MAGE_X_PREFER_BUILTINS=true or that target is the one calling
+	// magex now. Otherwise the built-in runs, and a command magex doesn't know
+	// falls through to the repo's magefile.
+	if target, overridden := repoOverride(reg, discovery, running, command); overridden {
+		active := running.with(builtinNames(reg, command))
+		exitCode = runRepoOverride(ctx, target, active, commandArgs, discovery, delegateTimeout)
+	} else {
+		noteRunningRepoTarget(reg, running, command)
+		if err := reg.Execute(command, commandArgs...); err != nil {
+			exitCode = handleCommandError(ctx, reg, command, commandArgs, discovery, delegateTimeout, err)
+		}
 	}
 
 	// Check for update notification after command execution

@@ -105,14 +105,15 @@ func builtinRegistry() *registry.Registry {
 }
 
 // quietRunEnv keeps run from adding output a test doesn't expect: no update
-// check, no verbose discovery, and no precedence override left in the process
-// environment by an earlier test that loaded the repository's env files.
+// check, no verbose discovery, and no precedence override or running repo
+// target left in the process environment by an earlier test.
 func quietRunEnv(t *testing.T) {
 	t.Helper()
 	t.Setenv("MAGEX_DISABLE_UPDATE_CHECK", trueValue)
 	t.Setenv("MAGE_X_VERBOSE", "")
 	t.Setenv("MAGEX_VERBOSE", "")
 	t.Setenv(EnvPreferBuiltins, "")
+	t.Setenv(EnvRepoTargetActive, "")
 }
 
 // captureOutput redirects os.Stdout and os.Stderr while fn runs, and returns
@@ -239,7 +240,7 @@ func TestRepoOverride(t *testing.T) {
 			writeOverrideFixture(t, dir, tt.layout)
 			reg, discovery := discoverIn(t, dir)
 
-			target, overridden := repoOverride(reg, discovery, normalizeCommandName(tt.command))
+			target, overridden := repoOverride(reg, discovery, nil, normalizeCommandName(tt.command))
 			if tt.wantTarget == "" {
 				assert.False(t, overridden, "the built-in should run")
 				return
@@ -320,7 +321,7 @@ func TestRepoOverrideFollowsMageFileSelection(t *testing.T) {
 			}
 			reg, discovery := discoverIn(t, dir)
 
-			_, overridden := repoOverride(reg, discovery, "generate")
+			_, overridden := repoOverride(reg, discovery, nil, "generate")
 			assert.Equal(t, tt.want, overridden)
 		})
 	}
@@ -349,7 +350,7 @@ func TestRepoOverrideThroughBuiltinAliases(t *testing.T) {
 		"tidy":          "tidy",
 	} {
 		t.Run(command, func(t *testing.T) {
-			target, overridden := repoOverride(reg, discovery, command)
+			target, overridden := repoOverride(reg, discovery, nil, command)
 			require.True(t, overridden)
 			assert.Equal(t, want, target.Name)
 		})
@@ -367,7 +368,7 @@ func TestRepoOverrideNoMagefile(t *testing.T) {
 		{Name: "deps:update", OriginalName: "Deps:Update", IsNamespace: true, Namespace: "Deps", Method: "Update"},
 	})
 
-	_, overridden := repoOverride(builtinRegistry(), discovery, "deps:update")
+	_, overridden := repoOverride(builtinRegistry(), discovery, nil, "deps:update")
 	assert.False(t, overridden)
 }
 

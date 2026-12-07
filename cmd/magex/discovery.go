@@ -25,6 +25,9 @@ type CommandDiscovery struct {
 	loaded     bool
 	verbose    bool
 	registry   *registry.Registry
+	// running lists the overriding repo targets running in ancestor magex
+	// processes, so verbose output says which built-ins run in their place
+	running runningRepoTargets
 }
 
 // NewCommandDiscovery creates a new command discovery instance
@@ -92,9 +95,12 @@ func (d *CommandDiscovery) Discover() error {
 		}
 
 		if d.verbose && isBuiltin(d.registry, discovered.Name) {
-			if preferBuiltins() {
+			switch {
+			case preferBuiltins():
 				fmt.Fprintf(os.Stderr, "Repo target '%s' is shadowed by the built-in command (%s=true)\n", discovered.Name, EnvPreferBuiltins)
-			} else {
+			case d.running.covers(builtinNames(d.registry, discovered.Name)):
+				fmt.Fprintf(os.Stderr, "Repo target '%s' is running and called magex, which runs the built-in command (%s)\n", discovered.Name, EnvRepoTargetActive)
+			default:
 				fmt.Fprintf(os.Stderr, "Repo target '%s' overrides the built-in command (set %s=true to run the built-in)\n", discovered.Name, EnvPreferBuiltins)
 			}
 		}

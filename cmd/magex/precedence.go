@@ -22,6 +22,21 @@ import (
 // could override built-in commands.
 const EnvPreferBuiltins = "MAGE_X_PREFER_BUILTINS"
 
+// EnvRepoTargetActive names the environment variable through which magex tells
+// the processes a repo target starts which built-in commands that target
+// overrides: a comma-separated list of the commands' normalized names, the
+// names of commands overridden by ancestor targets first.
+//
+// A magex started inside such a target runs the built-in for a command on the
+// list instead of delegating to the repo target again, so a target can wrap
+// the built-in it overrides by calling `magex <same command>` without
+// recursing. Other commands still follow the normal precedence.
+//
+// magex reads it once at startup, before loading env files, and sets it only
+// in the environment of the mage process it delegates to, so env files can
+// neither set nor clear it.
+const EnvRepoTargetActive = "MAGEX_REPO_TARGET_ACTIVE"
+
 const (
 	// mageInstallHint tells the user how to install mage, which runs repo targets.
 	mageInstallHint = "go install github.com/magefile/mage@latest"
@@ -56,6 +71,69 @@ func overrideTools() []overrideTool {
 	return []overrideTool{
 		{name: "mage", missing: ErrMageNotFound, install: mageInstallHint},
 		goTool,
+	}
+}
+
+// runningRepoTargets holds the names of the built-in commands whose overriding
+// repo targets are running in ancestor magex processes, as EnvRepoTargetActive
+// passes them down.
+type runningRepoTargets []string
+
+// inheritedRepoTargets returns the running repo targets EnvRepoTargetActive
+// names in the environment magex started with. run calls it before loading env
+// files, which would otherwise be able to set or clear the variable.
+func inheritedRepoTargets() runningRepoTargets {
+	return parseRunningRepoTargets(os.Getenv(EnvRepoTargetActive))
+}
+
+// parseRunningRepoTargets parses an EnvRepoTargetActive value: comma-separated
+// names, matched case-insensitively, with blanks and repeats dropped.
+func parseRunningRepoTargets(value string) runningRepoTargets {
+	var names runningRepoTargets
+	for _, name := range strings.Split(value, ",") {
+		if name = strings.ToLower(strings.TrimSpace(name)); name != "" && !slices.Contains(names, name) {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// covers reports whether a running repo target overrides the built-in command
+// with any of names.
+func (r runningRepoTargets) covers(names []string) bool {
+	return slices.ContainsFunc(names, func(name string) bool {
+		return slices.Contains(r, name)
+	})
+}
+
+// with returns the EnvRepoTargetActive value for the processes of a repo target
+// that overrides the built-in command with names: r, then those of names it
+// lacks.
+func (r runningRepoTargets) with(names []string) string {
+	all := slices.Clone(r)
+	for _, name := range names {
+		if !slices.Contains(all, name) {
+			all = append(all, name)
+		}
+	}
+	return strings.Join(all, ",")
+}
+
+// verboseOutput reports whether -v or MAGEX_VERBOSE / MAGE_X_VERBOSE asks for
+// verbose output.
+func verboseOutput() bool {
+	magexVerbose, _ := env.ParseBool("MAGEX_VERBOSE")
+	mageXVerbose, _ := env.ParseBool("MAGE_X_VERBOSE")
+	return magexVerbose || mageXVerbose
+}
+
+// noteRunningRepoTarget says on stderr, in verbose mode, that the built-in
+// command named command runs because a repo target overriding it is running,
+// and has called magex to run the built-in it wraps.
+func noteRunningRepoTarget(reg *registry.Registry, running runningRepoTargets, command string) {
+	if verboseOutput() && running.covers(builtinNames(reg, command)) {
+		fmt.Fprintf(os.Stderr, "magex: running the built-in %q for the repo target that overrides it (%s)\n",
+			command, EnvRepoTargetActive)
 	}
 }
 
@@ -115,6 +193,9 @@ func builtinNames(reg *registry.Registry, name string) []string {
 // A repo target overrides a built-in when all of these hold:
 //   - MAGE_X_PREFER_BUILTINS is not true
 //   - command is a built-in command, alias, or namespace
+//   - no repo target overriding that built-in is already running in an
+//     ancestor magex (running, from EnvRepoTargetActive), so a target that
+//     calls `magex <same command>` gets the built-in instead of itself
 //   - the repository has a magefile.go or magefiles/ directory
 //   - discovery found a target whose normalized name is a name of that
 //     built-in (see builtinNames): command itself first, then full names and
@@ -129,12 +210,12 @@ func builtinNames(reg *registry.Registry, name string) []string {
 //     registry lookup, and the stat calls of HasMagefile.
 //   - Commands that are not built-ins are left to handleCommandError, which
 //     already delegates them to the repo when no built-in exists.
-func repoOverride(reg *registry.Registry, discovery *CommandDiscovery, command string) (*DiscoveredCommand, bool) {
+func repoOverride(reg *registry.Registry, discovery *CommandDiscovery, running runningRepoTargets, command string) (*DiscoveredCommand, bool) {
 	if preferBuiltins() {
 		return nil, false
 	}
 	names := builtinNames(reg, command)
-	if names == nil || !HasMagefile() {
+	if names == nil || running.covers(names) || !HasMagefile() {
 		return nil, false
 	}
 	for _, name := range names {
@@ -215,18 +296,24 @@ func checkOverrideTools(target string, lookPath func(file string) (string, error
 // This function performs the following steps:
 //   - Checks that mage and the go command are available, failing with an actionable error if not
 //   - Prints the override warning as one line on stderr, keeping stdout clean
-//   - Delegates to the repo target through tryCustomCommand, with -t and the arguments
+//   - Delegates to the repo target through tryCustomCommand, with -t and the
+//     arguments, setting EnvRepoTargetActive to active for the mage process
+//
+// Parameters:
+// - active: the EnvRepoTargetActive value for the target's processes, naming the overridden built-in
 //
 // Notes:
 //   - It never falls back to the built-in: a repo target that cannot run fails,
 //     and the error says how to choose the built-in instead.
-func runRepoOverride(ctx context.Context, target *DiscoveredCommand, commandArgs []string, discovery *CommandDiscovery, timeout time.Duration) int {
+func runRepoOverride(ctx context.Context, target *DiscoveredCommand, active string, commandArgs []string, discovery *CommandDiscovery, timeout time.Duration) int {
 	if err := checkOverrideTools(target.Name, exec.LookPath); err != nil {
 		fmt.Fprintf(os.Stderr, "❌ %v\n", err)
 		return 1
 	}
 	fmt.Fprintln(os.Stderr, overrideWarning(target.Name))
 
+	// A magex the target starts then runs the built-in for this command
+	ctx = withDelegateEnv(ctx, EnvRepoTargetActive+"="+active)
 	exitCode, err := tryCustomCommand(ctx, target.Name, commandArgs, discovery, timeout)
 	return customCommandExitCode(exitCode, err)
 }
@@ -246,9 +333,9 @@ func printOverriddenBuiltins(reg *registry.Registry, customCommands []Discovered
 // showHelp displays the unified help for name, or the general help when name
 // is empty. When a repo target runs in place of the built-in command the help
 // describes, it first says so, and that the built-in help below won't run.
-func showHelp(reg *registry.Registry, discovery *CommandDiscovery, name string) {
+func showHelp(reg *registry.Registry, discovery *CommandDiscovery, running runningRepoTargets, name string) {
 	if name != "" {
-		if target, overridden := repoOverride(reg, discovery, normalizeCommandName(name)); overridden {
+		if target, overridden := repoOverride(reg, discovery, running, normalizeCommandName(name)); overridden {
 			fmt.Printf("%s\n", overrideWarning(target.Name))
 			runs := "   magex runs the repo target " + target.OriginalName
 			if target.Description != "" {
