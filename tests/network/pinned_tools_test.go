@@ -111,7 +111,7 @@ func TestPinnedOasdiffInstallsWithGoInstall(t *testing.T) {
 	spec := mage.OasdiffTool()
 	t.Setenv(spec.VersionEnv(), "")
 
-	t.Run("a fresh cache installs a host binary while the job cross-compiles", func(t *testing.T) {
+	t.Run("a fresh cache installs a host binary while the job cross-compiles with cgo", func(t *testing.T) {
 		// Keep the real module and build caches (the module cache is read-only
 		// and would break temp dir cleanup) while the tool cache starts empty.
 		for _, name := range []string{"GOMODCACHE", "GOCACHE", "GOPATH"} {
@@ -127,6 +127,11 @@ func TestPinnedOasdiffInstallsWithGoInstall(t *testing.T) {
 		}
 		t.Setenv("GOOS", foreignOS)
 		t.Setenv("GOARCH", foreignArch)
+		// A cgo cross-compiling job also points CC at a cross compiler and may
+		// set GOFLAGS that go install rejects for module@version installs.
+		t.Setenv("CC", filepath.Join(t.TempDir(), "aarch64-linux-gnu-gcc"))
+		t.Setenv("CGO_ENABLED", "1")
+		t.Setenv("GOFLAGS", "-mod=vendor")
 
 		bin, err := mage.EnsureGoTool(t.Context(), spec)
 		require.NoError(t, err)

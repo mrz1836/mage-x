@@ -2,6 +2,7 @@ package mage
 
 import (
 	"context"
+	"debug/buildinfo"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,6 +33,8 @@ var (
 	errGoToolNotInstalled  = errors.New("go install did not produce the expected binary")
 	errGoToolNotRegularBin = errors.New("installed go tool path is not a regular file")
 	errGoToolBuildMismatch = errors.New("go tool binary does not match its pinned package and version")
+	errGoToolUnverifiable  = errors.New("could not read the build info of the go tool binary")
+	errGoHostUnknown       = errors.New("go env did not report GOHOSTOS and GOHOSTARCH")
 )
 
 var (
@@ -63,13 +66,17 @@ type goToolRef struct {
 // - Resolves the version from MAGE_X_<NAME>_VERSION, else spec.DefaultVersion;
 // it must be strict vMAJOR.MINOR.PATCH (no "latest")
 // - Reuses <UserCacheDir>/magex/gotools/<escaped package>@<escaped version>/<binary>
-// when `go version -m` reports that it was built from the package at that
-// version; any other file there is removed
+// when its embedded build info (read with debug/buildinfo, or `go version -m`
+// as a fallback) names the package at that version; a binary built from
+// anything else, or a symlink or directory there, is removed and reinstalled,
+// and a binary whose build info cannot be read is reported, not removed
 // - Otherwise runs `go install <package>@<version>` into a temporary GOBIN
-// beside that directory (with GOWORK=off and GOOS/GOARCH set to the host, so a
-// cross-compiling job still installs a runnable tool), checks the result the
-// same way, and renames it into place, after warning when GOSUMDB=off or
-// GONOSUMDB (or GOPRIVATE, its default) patterns cover the package
+// beside that directory, checks the result the same way, and renames it into
+// place, after warning when GOSUMDB=off or GONOSUMDB (or GOPRIVATE, its
+// default) patterns cover the package. The install uses GOWORK=off, GOOS and
+// GOARCH from `go env GOHOSTOS GOHOSTARCH`, and clears a job's
+// cross-compilation settings (CC, CXX, CGO_*, GOFLAGS, GOAMD64, GOARM, ...),
+// so a cross-compiling job still installs a tool this machine can run
 //
 // Parameters:
 // - ctx: Cancels the install
@@ -108,12 +115,39 @@ func (in *toolInstaller) ensureGoTool(ctx context.Context, spec GoTool) (string,
 		return "", err
 	}
 
+	host, err := in.goHost(ctx)
+	if err != nil {
+		return "", fmt.Errorf("install %s %s: %w", spec.Name, version, err)
+	}
 	dir := in.goToolDir(spec.Package, version)
-	binPath := filepath.Join(dir, executableName(spec.Binary, in.goos))
-	if err := in.installGoPackage(ctx, spec.Package, version, dir, binPath); err != nil {
+	binPath := filepath.Join(dir, executableName(spec.Binary, host.goos))
+	if err := in.installGoPackage(ctx, host, spec.Package, version, dir, binPath); err != nil {
 		return "", fmt.Errorf("install %s %s: %w", spec.Name, version, err)
 	}
 	return binPath, nil
+}
+
+// goHostPlatform is the platform the go command builds for when nothing
+// overrides it: the machine the installed tools run on.
+type goHostPlatform struct {
+	goos   string
+	goarch string
+}
+
+// goHost returns GOHOSTOS and GOHOSTARCH as the go command reports them. They
+// can differ from magex's own runtime.GOARCH, e.g. an amd64 magex under
+// Rosetta with an arm64 toolchain, and installing for any other platform with
+// GOBIN set fails.
+func (in *toolInstaller) goHost(ctx context.Context) (goHostPlatform, error) {
+	values, err := in.goEnv(ctx, "GOHOSTOS", "GOHOSTARCH")
+	if err != nil {
+		return goHostPlatform{}, fmt.Errorf("read the go command's host platform: %w", err)
+	}
+	host := goHostPlatform{goos: strings.TrimSpace(values["GOHOSTOS"]), goarch: strings.TrimSpace(values["GOHOSTARCH"])}
+	if host.goos == "" || host.goarch == "" {
+		return goHostPlatform{}, errGoHostUnknown
+	}
+	return host, nil
 }
 
 // InstallGoToolList installs every package@version entry of list, each into
@@ -160,11 +194,15 @@ func InstallGoToolList(ctx context.Context, list string) ([]string, error) {
 
 // installGoToolRefs installs each parsed entry and returns its GOBIN directory.
 func (in *toolInstaller) installGoToolRefs(ctx context.Context, refs []goToolRef) ([]string, error) {
+	host, err := in.goHost(ctx)
+	if err != nil {
+		return nil, err
+	}
 	dirs := make([]string, 0, len(refs))
 	for _, ref := range refs {
 		dir := in.goToolDir(ref.pkg, ref.version)
-		binPath := filepath.Join(dir, executableName(goBinaryName(ref.pkg), in.goos))
-		if err := in.installGoPackage(ctx, ref.pkg, ref.version, dir, binPath); err != nil {
+		binPath := filepath.Join(dir, executableName(goBinaryName(ref.pkg), host.goos))
+		if err := in.installGoPackage(ctx, host, ref.pkg, ref.version, dir, binPath); err != nil {
 			return nil, fmt.Errorf("install %s@%s: %w", ref.pkg, ref.version, err)
 		}
 		dirs = append(dirs, dir)
@@ -181,13 +219,14 @@ func (in *toolInstaller) goToolDir(pkg, version string) string {
 	return filepath.Join(in.cacheRoot, goToolsDir, filepath.FromSlash(escapeGoPath(pkg))+"@"+escapeGoPath(version))
 }
 
-// installGoPackage makes binPath, in dir, hold pkg@version built by go install.
+// installGoPackage makes binPath, in dir, hold pkg@version built by go install
+// for the go command's host platform.
 //
 // A binary already at binPath is reused only when its build info names pkg at
 // version. Otherwise go install runs into a temporary GOBIN beside dir, the
 // result is checked the same way, and it is renamed into place, so binPath
 // only ever holds a complete binary.
-func (in *toolInstaller) installGoPackage(ctx context.Context, pkg, version, dir, binPath string) (err error) {
+func (in *toolInstaller) installGoPackage(ctx context.Context, host goHostPlatform, pkg, version, dir, binPath string) (err error) {
 	reuse, err := in.reusableGoTool(ctx, pkg, version, binPath)
 	if err != nil || reuse {
 		return err
@@ -215,12 +254,7 @@ func (in *toolInstaller) installGoPackage(ctx context.Context, pkg, version, dir
 	}()
 
 	in.infof("Installing %s@%s", pkg, version)
-	// GOWORK=off keeps a go.work file in the caller's tree out of the install,
-	// and the host GOOS/GOARCH keep a cross-compiling job's settings from
-	// producing a binary this machine cannot run (go install also refuses to
-	// cross-compile into GOBIN).
-	env := []string{EnvGOBIN + "=" + staging, "GOWORK=off", EnvGOOS + "=" + in.goos, EnvGOARCH + "=" + in.goarch}
-	if err = in.runGo(ctx, staging, env, CmdGoInstall, pkg+"@"+version); err != nil {
+	if err = in.runGo(ctx, staging, goToolInstallEnv(staging, host), CmdGoInstall, pkg+"@"+version); err != nil {
 		return fmt.Errorf("go install %s@%s: %w", pkg, version, err)
 	}
 
@@ -245,9 +279,37 @@ func (in *toolInstaller) installGoPackage(ctx context.Context, pkg, version, dir
 	return nil
 }
 
-// reusableGoTool reports whether binPath is a regular file whose build info
-// names pkg at version. Anything else at binPath is removed with a warning so
-// it is reinstalled.
+// goToolInstallEnv returns the entries go install gets on top of the
+// inherited environment.
+//
+// GOBIN is the staging directory and GOWORK=off keeps a go.work file in the
+// caller's tree out of the install. GOOS/GOARCH are the go command's host, and
+// the settings that only make sense for a job's own cross-compiled build are
+// cleared: a C cross compiler (CC=aarch64-linux-gnu-gcc), cgo flags, GOFLAGS,
+// and architecture levels such as GOAMD64. Left in place they would build the
+// tool for the wrong machine or fail the build; go install also refuses to
+// cross-compile into GOBIN. An empty value means "use the default" to the go
+// command.
+func goToolInstallEnv(gobin string, host goHostPlatform) []string {
+	cleared := []string{
+		"CC", "CXX", EnvCGOEnabled, "CGO_CFLAGS", "CGO_CPPFLAGS", "CGO_CXXFLAGS", "CGO_FFLAGS", "CGO_LDFLAGS",
+		"GOFLAGS", "GOAMD64", "GOARM", "GOARM64", "GO386", "GOMIPS", "GOMIPS64", "GOPPC64", "GORISCV64", "GOWASM",
+	}
+	env := make([]string, 0, 4+len(cleared))
+	env = append(env, EnvGOBIN+"="+gobin, "GOWORK=off", EnvGOOS+"="+host.goos, EnvGOARCH+"="+host.goarch)
+	for _, name := range cleared {
+		env = append(env, name+"=")
+	}
+	return env
+}
+
+// reusableGoTool reports whether binPath holds pkg at version.
+//
+// A binary whose build info names another package or version, and a symlink
+// or directory in its place, are removed with a warning so they are
+// reinstalled. A binary whose build info cannot be read at all is kept and
+// reported instead: removing it would turn a temporary problem with the go
+// command (e.g. an offline toolchain download) into a lost cache.
 func (in *toolInstaller) reusableGoTool(ctx context.Context, pkg, version, binPath string) (bool, error) {
 	info, err := os.Lstat(binPath)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -261,6 +323,9 @@ func (in *toolInstaller) reusableGoTool(ctx context.Context, pkg, version, binPa
 		err = fmt.Errorf("%w: %s", errGoToolNotRegularBin, binPath)
 	} else {
 		err = in.checkGoToolBuild(ctx, binPath, pkg, version)
+		if errors.Is(err, errGoToolUnverifiable) {
+			return false, fmt.Errorf("%w; remove %s to reinstall it", err, binPath)
+		}
 	}
 	if err == nil {
 		return true, nil
@@ -274,19 +339,36 @@ func (in *toolInstaller) reusableGoTool(ctx context.Context, pkg, version, binPa
 }
 
 // checkGoToolBuild returns an error wrapping errGoToolBuildMismatch unless
-// `go version -m bin` reports pkg as the main package and version as the
-// version of its module.
+// bin's build info reports pkg as the main package and version as the version
+// of its module, or wrapping errGoToolUnverifiable when the build info cannot
+// be read.
 func (in *toolInstaller) checkGoToolBuild(ctx context.Context, bin, pkg, version string) error {
-	out, err := in.goBuildInfo(ctx, bin)
+	mainPath, modPath, modVersion, err := in.goToolBuildInfo(ctx, bin)
 	if err != nil {
-		return fmt.Errorf("%w: read build info of %s: %w", errGoToolBuildMismatch, bin, err)
+		return fmt.Errorf("%w: %s: %w", errGoToolUnverifiable, bin, err)
 	}
-	mainPath, modPath, modVersion := parseGoBuildInfo(out)
 	if mainPath != pkg || modVersion != version || (pkg != modPath && !strings.HasPrefix(pkg, modPath+"/")) {
 		return fmt.Errorf("%w: %s reports %s in %s@%s, want %s@%s",
 			errGoToolBuildMismatch, bin, mainPath, modPath, modVersion, pkg, version)
 	}
 	return nil
+}
+
+// goToolBuildInfo returns the main package path and the main module's path
+// and version embedded in bin. It reads them in-process with debug/buildinfo,
+// which needs no go command; only when that fails, e.g. for a binary from a
+// newer toolchain with a format this magex cannot parse, it asks
+// `go version -m`.
+func (in *toolInstaller) goToolBuildInfo(ctx context.Context, bin string) (mainPath, modPath, modVersion string, err error) {
+	if info, readErr := buildinfo.ReadFile(bin); readErr == nil {
+		return info.Path, info.Main.Path, info.Main.Version, nil
+	}
+	out, err := in.goBuildInfo(ctx, bin)
+	if err != nil {
+		return "", "", "", err
+	}
+	mainPath, modPath, modVersion = parseGoBuildInfo(out)
+	return mainPath, modPath, modVersion, nil
 }
 
 // parseGoBuildInfo extracts the main package path and the main module's path

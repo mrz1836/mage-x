@@ -561,13 +561,16 @@ export MAGE_X_BASE_REF="origin/main"                # comparison base for change
 > - **Go tools** (`oasdiff`, `vacuum`) are installed with `go install <module>@<version>`,
 >   so their integrity comes from the Go checksum database. magex never disables it,
 >   and it warns when `GOSUMDB=off` or when a `GONOSUMDB` pattern (or `GOPRIVATE`, its
->   default) covers the tool's module. Each install runs into a temporary directory with
->   `GOOS`/`GOARCH` set to the machine running magex, so a job that cross-compiles still
->   gets a tool it can run, and the binary is moved into the cache only after
->   `go version -m` confirms it was built from the pinned package and version. A cached
->   Go tool is checked the same way before each use and reinstalled if it does not
->   match (for example a corrupted cache restore). That check reads build information
->   embedded in the binary; it is not a signature.
+>   default) covers the tool's module. Each install runs into a temporary directory for
+>   the go command's own platform (`go env GOHOSTOS GOHOSTARCH`), with a job's
+>   cross-compilation settings (`CC`, `CXX`, `CGO_*`, `GOFLAGS`, and levels such as
+>   `GOAMD64` or `GOARM`) cleared, so a job that cross-compiles, with or without cgo,
+>   still gets a tool it can run. The binary is moved into the cache only after its
+>   embedded build information shows it was built from the pinned package and version.
+>   A cached Go tool is checked the same way before each use and reinstalled if it
+>   names another package or version (for example a corrupted cache restore); if its
+>   build information cannot be read at all, the run fails and names the file to
+>   delete instead of discarding a tool that may be fine. That check is not a signature.
 > - **Cache.** Each version is installed once under `<user cache dir>/magex/`:
 >   `tools/<name>/<version>/<binary>` for prebuilt binaries and
 >   `gotools/<module path>@<version>/<binary>` for Go tools (with uppercase letters

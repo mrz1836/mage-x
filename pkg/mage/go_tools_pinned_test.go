@@ -91,6 +91,9 @@ func requireStagedInstall(t *testing.T, call goInstallCall, wantDir string) {
 	assert.Contains(t, call.env, "GOWORK=off")
 	assert.Contains(t, call.env, "GOOS="+OSLinux)
 	assert.Contains(t, call.env, "GOARCH="+ArchAMD64)
+	for _, cleared := range []string{"CC=", "CXX=", "CGO_ENABLED=", "CGO_CFLAGS=", "CGO_LDFLAGS=", "GOFLAGS=", "GOAMD64=", "GOARM64="} {
+		assert.Contains(t, call.env, cleared, "a job's cross-compilation setting is cleared")
+	}
 	assert.NoDirExists(t, call.dir, "the staging GOBIN is removed")
 }
 
@@ -158,9 +161,6 @@ func TestEnsureGoToolReinstallsUnusableCacheEntries(t *testing.T) {
 		"another version": func(t *testing.T, binPath string) {
 			require.NoError(t, os.WriteFile(binPath, []byte("github.com/oasdiff/oasdiff@v1.41.0"), 0o600))
 		},
-		"a truncated binary": func(t *testing.T, binPath string) {
-			require.NoError(t, os.WriteFile(binPath, nil, 0o600))
-		},
 		"a directory": func(t *testing.T, binPath string) {
 			require.NoError(t, os.Remove(binPath))
 			require.NoError(t, os.MkdirAll(filepath.Join(binPath, "x"), 0o750))
@@ -200,6 +200,101 @@ func TestEnsureGoToolReinstallsUnusableCacheEntries(t *testing.T) {
 			assert.Contains(t, out, "\tmod\tgithub.com/oasdiff/oasdiff\tv1.42.0\t")
 		})
 	}
+}
+
+func TestEnsureGoToolKeepsUnreadableCacheEntry(t *testing.T) {
+	// When neither debug/buildinfo nor `go version -m` can read the build
+	// info (here: the go command fails), the binary may still be good, so it
+	// is reported, not deleted.
+	installer, _ := newTestToolInstaller(t, nil)
+	var calls []goInstallCall
+	installer.runGo = fakeGoInstall(t, installer.goos, fakeInstallBinary, &calls)
+	binPath, err := installer.ensureGoTool(t.Context(), OasdiffTool())
+	require.NoError(t, err)
+
+	installer.goBuildInfo = func(context.Context, string) (string, error) { return "", errFakeNotGoBinary }
+	_, err = installer.ensureGoTool(t.Context(), OasdiffTool())
+	require.ErrorIs(t, err, errGoToolUnverifiable)
+	assert.Contains(t, err.Error(), "remove "+binPath+" to reinstall it")
+	assert.FileExists(t, binPath)
+	assert.Len(t, calls, 1, "nothing is reinstalled")
+}
+
+func TestEnsureGoToolInstallsForTheGoHost(t *testing.T) {
+	// magex itself may be amd64 under Rosetta while the go command is arm64:
+	// the install must target the go command's host, not runtime.GOARCH.
+	tests := []struct {
+		name     string
+		hostOS   string
+		hostArch string
+		wantBin  string
+	}{
+		{name: "arm64 toolchain under an amd64 magex", hostOS: OSDarwin, hostArch: ArchARM64, wantBin: "oasdiff"},
+		{name: "windows host", hostOS: OSWindows, hostArch: ArchAMD64, wantBin: "oasdiff.exe"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			installer, _ := newTestToolInstaller(t, nil)
+			installer.goEnv = func(context.Context, ...string) (map[string]string, error) {
+				return map[string]string{"GOHOSTOS": tt.hostOS, "GOHOSTARCH": tt.hostArch, "GOSUMDB": "sum.golang.org"}, nil
+			}
+			var calls []goInstallCall
+			installer.runGo = fakeGoInstall(t, tt.hostOS, fakeInstallBinary, &calls)
+
+			binPath, err := installer.ensureGoTool(t.Context(), OasdiffTool())
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantBin, filepath.Base(binPath))
+			require.Len(t, calls, 1)
+			assert.Contains(t, calls[0].env, "GOOS="+tt.hostOS)
+			assert.Contains(t, calls[0].env, "GOARCH="+tt.hostArch)
+		})
+	}
+
+	t.Run("go env without a host fails", func(t *testing.T) {
+		installer, _ := newTestToolInstaller(t, nil)
+		installer.goEnv = func(context.Context, ...string) (map[string]string, error) {
+			return map[string]string{}, nil
+		}
+		_, err := installer.ensureGoTool(t.Context(), OasdiffTool())
+		require.ErrorIs(t, err, errGoHostUnknown)
+
+		_, err = installer.installGoToolRefs(t.Context(), []goToolRef{{pkg: "github.com/a/b", version: "v1.0.0"}})
+		require.ErrorIs(t, err, errGoHostUnknown)
+	})
+
+	t.Run("go env failure is reported", func(t *testing.T) {
+		installer, _ := newTestToolInstaller(t, nil)
+		installer.goEnv = func(context.Context, ...string) (map[string]string, error) { return nil, errFakeGoInstall }
+		_, err := installer.ensureGoTool(t.Context(), OasdiffTool())
+		require.ErrorIs(t, err, errFakeGoInstall)
+	})
+}
+
+func TestGoToolInstallEnvClearsCrossCompilation(t *testing.T) {
+	env := goToolInstallEnv("/gobin", goHostPlatform{goos: OSLinux, goarch: ArchARM64})
+	for _, want := range []string{
+		"GOBIN=/gobin", "GOWORK=off", "GOOS=linux", "GOARCH=arm64",
+		"CC=", "CXX=", "CGO_ENABLED=", "CGO_CFLAGS=", "CGO_CPPFLAGS=", "CGO_CXXFLAGS=", "CGO_LDFLAGS=",
+		"GOFLAGS=", "GOAMD64=", "GOARM=", "GOARM64=", "GO386=", "GOMIPS=", "GOMIPS64=", "GOPPC64=", "GORISCV64=", "GOWASM=",
+	} {
+		assert.Contains(t, env, want)
+	}
+}
+
+func TestGoToolBuildInfoReadsInProcess(t *testing.T) {
+	goBin, err := exec.LookPath(CmdGo)
+	if err != nil {
+		t.Skip("go is not on PATH")
+	}
+	installer, _ := newTestToolInstaller(t, nil)
+	installer.goBuildInfo = func(context.Context, string) (string, error) {
+		t.Error("a readable binary must not need the go command")
+		return "", errFakeNotGoBinary
+	}
+
+	mainPath, _, _, err := installer.goToolBuildInfo(t.Context(), goBin)
+	require.NoError(t, err)
+	assert.Equal(t, "cmd/go", mainPath)
 }
 
 func TestEnsureGoToolRejectsBuildThatDoesNotMatch(t *testing.T) {
@@ -321,7 +416,10 @@ func TestEnsureGoToolWarnsWhenChecksumDatabaseIsBypassed(t *testing.T) {
 			installer, logs := newTestToolInstaller(t, nil)
 			var calls []goInstallCall
 			installer.runGo = fakeGoInstall(t, installer.goos, fakeInstallBinary, &calls)
-			installer.goEnv = func(context.Context, ...string) (map[string]string, error) {
+			installer.goEnv = func(_ context.Context, names ...string) (map[string]string, error) {
+				if names[0] == "GOHOSTOS" {
+					return map[string]string{"GOHOSTOS": OSLinux, "GOHOSTARCH": ArchAMD64}, nil
+				}
 				return tt.goEnv, tt.envErr
 			}
 

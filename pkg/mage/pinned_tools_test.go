@@ -102,7 +102,7 @@ func newTestToolInstaller(t *testing.T, env map[string]string) (*toolInstaller, 
 			return nil
 		},
 		goEnv: func(context.Context, ...string) (map[string]string, error) {
-			return map[string]string{"GOSUMDB": "sum.golang.org"}, nil
+			return map[string]string{"GOSUMDB": "sum.golang.org", "GOHOSTOS": OSLinux, "GOHOSTARCH": ArchAMD64}, nil
 		},
 		goBuildInfo: fakeGoBuildInfo,
 		now:         time.Now,
