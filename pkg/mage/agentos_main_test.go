@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/suite"
 
 	"github.com/mrz1836/mage-x/pkg/mage/testutil"
+	"github.com/mrz1836/mage-x/pkg/utils"
 )
 
 // AgentOSMainTestSuite defines the test suite for AgentOS main methods
@@ -25,8 +26,21 @@ type AgentOSMainTestSuite struct {
 func (ts *AgentOSMainTestSuite) SetupTest() {
 	ts.env = testutil.NewTestEnvironment(ts.T())
 	ts.env.CreateGoMod("test/module")
-	ts.T().Setenv("GOTELEMETRY", "off")
+	ts.stubGoList()
 	ts.agentos = AgentOS{}
+}
+
+// stubGoList answers the "go list -m" that GetConfig runs to detect the module,
+// so the suite never starts a go process. Several tests point HOME at the temp
+// dir before calling Check or Upgrade, and a go process started under that HOME
+// initializes Go telemetry in its config dir: setting GOTELEMETRY in the
+// environment does not stop it, because go reads the mode from that dir. The
+// detached telemetry process go leaves behind can still be writing there when
+// the t.TempDir cleanup runs, which then fails with "directory not empty".
+func (ts *AgentOSMainTestSuite) stubGoList() {
+	original := utils.DefaultExecutor
+	utils.SetExecutor(&goListStubExecutor{output: "test/module"})
+	ts.T().Cleanup(func() { utils.SetExecutor(original) })
 }
 
 // TearDownTest runs after each test
