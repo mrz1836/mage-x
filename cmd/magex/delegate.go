@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -101,6 +102,27 @@ func (o delegateOptions) processTree() map[int][]int {
 		return nil
 	}
 	return children
+}
+
+// delegateEnvKey is the context key under which extra environment entries for
+// delegated commands are stored.
+type delegateEnvKey struct{}
+
+// withDelegateEnv returns a copy of ctx whose delegated commands get entries,
+// each "KEY=value", added to their environment after magex's own, so an entry
+// replaces a variable of the same name that magex has.
+func withDelegateEnv(ctx context.Context, entries ...string) context.Context {
+	return context.WithValue(ctx, delegateEnvKey{}, append(slices.Clip(delegateEnvFrom(ctx)), entries...))
+}
+
+// delegateEnvFrom returns the extra environment entries ctx carries for
+// delegated commands, or nil if it carries none.
+func delegateEnvFrom(ctx context.Context) []string {
+	entries, ok := ctx.Value(delegateEnvKey{}).([]string)
+	if !ok {
+		return nil
+	}
+	return entries
 }
 
 // DelegateResult contains the result of a delegated mage command execution
@@ -231,8 +253,9 @@ func delegateToMage(ctx context.Context, command string, timeout time.Duration, 
 		}
 	}
 
-	// Set up environment
-	cmd.Env = os.Environ()
+	// Set up environment; os/exec uses the last of duplicate entries, so the
+	// extra entries from ctx win over magex's own
+	cmd.Env = append(os.Environ(), delegateEnvFrom(ctx)...)
 
 	// Make arguments available via environment variables for magefile functions to
 	// access (utils.MageArgs reads them): MAGE_ARGS joins them with spaces, and

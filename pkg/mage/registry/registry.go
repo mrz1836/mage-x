@@ -131,6 +131,21 @@ func (r *Registry) Get(name string) (*Command, bool) {
 	return nil, false
 }
 
+// AliasTarget returns the full name of the command registered with alias as
+// one of its aliases. Unlike Get, it ignores a command registered under the
+// same name, which Get returns ahead of the alias: the top-level "build"
+// command shadows "build" as an alias of "build:default", for example.
+//
+// Returns the command's full name and true, or "" and false when alias is not
+// a registered alias.
+func (r *Registry) AliasTarget(alias string) (string, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	name, ok := r.aliases[strings.ToLower(alias)]
+	return name, ok
+}
+
 // List returns all registered commands
 func (r *Registry) List() []*Command {
 	r.mu.RLock()

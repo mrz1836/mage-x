@@ -534,11 +534,13 @@ func TestLoader_DiscoverUserCommands_InvalidGo(t *testing.T) {
 	r := NewRegistry()
 	loader := NewLoader(r)
 
-	// Create a directory with invalid Go code
+	// Create a directory with invalid Go code, tagged so mage would build it
 	tmpDir := t.TempDir()
 	magefilePath := filepath.Join(tmpDir, "magefile.go")
 
-	invalidGo := `package main
+	invalidGo := `//go:build mage
+
+package main
 	this is not valid go syntax
 	`
 

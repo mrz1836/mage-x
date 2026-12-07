@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -25,6 +26,12 @@ type CommandDiscovery struct {
 	loaded     bool
 	verbose    bool
 	registry   *registry.Registry
+	// running lists the overriding repo targets running in ancestor magex
+	// processes, so verbose output says which built-ins run in their place
+	running runningRepoTargets
+	// notMain is set when the magefiles aren't in package main, so mage can't
+	// run any of their targets and discovery lists none
+	notMain *registry.MagefilePackageError
 }
 
 // NewCommandDiscovery creates a new command discovery instance
@@ -36,6 +43,9 @@ func NewCommandDiscovery(reg *registry.Registry) *CommandDiscovery {
 }
 
 // Discover finds all custom commands in magefile.go
+//
+// In verbose mode it reports what it found on stderr: discovery runs before
+// every command, and its notes must not end up in what a piped command prints.
 func (d *CommandDiscovery) Discover() error {
 	if d.loaded {
 		return nil // Already discovered
@@ -44,10 +54,21 @@ func (d *CommandDiscovery) Discover() error {
 	// Use the simplified loader to discover commands
 	loader := registry.NewLoader(nil)
 	commands, err := loader.DiscoverUserCommands(".")
+	// Magefiles outside package main parse fine, but mage can't build them, so
+	// they have no target magex could run: none overrides a built-in, and the
+	// reason is kept for -v and the listings instead of warning on every run
+	var pkgErr *registry.MagefilePackageError
+	if errors.As(err, &pkgErr) {
+		d.notMain = pkgErr
+		d.commands = nil
+		d.commandMap = map[string]*DiscoveredCommand{}
+		d.loaded = true
+		return nil
+	}
 	if err != nil {
 		// In verbose mode or when debugging, show the actual error
 		if d.verbose || os.Getenv("MAGEX_VERBOSE") == trueValue {
-			fmt.Printf("Warning: Failed to discover custom commands: %v\n", err)
+			fmt.Fprintf(os.Stderr, "Warning: Failed to discover custom commands: %v\n", err)
 		}
 		return fmt.Errorf("failed to discover commands: %w", err)
 	}
@@ -73,24 +94,30 @@ func (d *CommandDiscovery) Discover() error {
 			discovered.OriginalName = cmd.Name
 		}
 
-		// Don't skip commands that exist as built-in - custom commands should override built-ins
-		// This allows users to customize behavior of standard commands like build, test, etc.
+		// Keep targets that share a built-in command's name: run executes them in
+		// place of the built-in unless MAGE_X_PREFER_BUILTINS=true (see repoOverride)
 		if d.registry == nil {
 			d.commands = append(d.commands, discovered)
 			continue
 		}
 
-		// Still log if we're overriding a built-in command, but allow it
-		if _, exists := d.registry.Get(discovered.Name); exists && d.verbose {
-			fmt.Printf("Custom command '%s' will override built-in command\n", discovered.Name)
-		}
-
-		// Also skip functions that look like namespace wrappers (e.g., BuildDefault -> build:default)
+		// Skip functions that look like namespace wrappers (e.g., BuildDefault -> build:default)
 		if d.isLikelyNamespaceWrapper(discovered.Name) {
 			if d.verbose {
-				fmt.Printf("Skipping '%s' - appears to be a namespace wrapper function\n", discovered.Name)
+				fmt.Fprintf(os.Stderr, "Skipping '%s' - appears to be a namespace wrapper function\n", discovered.Name)
 			}
 			continue
+		}
+
+		if d.verbose && isBuiltin(d.registry, discovered.Name) {
+			switch {
+			case preferBuiltins():
+				fmt.Fprintf(os.Stderr, "Repo target '%s' is shadowed by the built-in command (%s=true)\n", discovered.Name, EnvPreferBuiltins)
+			case d.running.covers(builtinNames(d.registry, discovered.Name)):
+				fmt.Fprintf(os.Stderr, "Repo target '%s' is running and called magex, which runs the built-in command (%s)\n", discovered.Name, EnvRepoTargetActive)
+			default:
+				fmt.Fprintf(os.Stderr, "Repo target '%s' overrides the built-in command (set %s=true to run the built-in)\n", discovered.Name, EnvPreferBuiltins)
+			}
 		}
 
 		d.commands = append(d.commands, discovered)
@@ -105,9 +132,9 @@ func (d *CommandDiscovery) Discover() error {
 	d.loaded = true
 
 	if d.verbose && len(d.commands) > 0 {
-		fmt.Printf("Discovered %d custom commands:\n", len(d.commands))
+		fmt.Fprintf(os.Stderr, "Discovered %d custom commands:\n", len(d.commands))
 		for _, cmd := range d.commands {
-			fmt.Printf("  • %s - %s\n", cmd.Name, cmd.Description)
+			fmt.Fprintf(os.Stderr, "  • %s - %s\n", cmd.Name, cmd.Description)
 		}
 	}
 
@@ -202,5 +229,6 @@ func (d *CommandDiscovery) isLikelyNamespaceWrapper(funcName string) bool {
 // Clear clears the discovery cache (useful for testing)
 func (d *CommandDiscovery) Clear() {
 	d.commands = nil
+	d.notMain = nil
 	d.loaded = false
 }
