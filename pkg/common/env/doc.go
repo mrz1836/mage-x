@@ -44,4 +44,8 @@
 // loads .github/env/*.env in lexicographic order or, without them, the legacy
 // files .github/.env.base, .env.base, .github/.env.custom, .env.custom,
 // .env.local, and .env; a later file overrides an earlier one.
+//
+// Variables listed in MAGE_X_ENV_PRESERVE (see EnvPreserve) that are set when
+// the process first loads env files are never replaced by any file, and
+// LoadedFrom reports which file set a variable.
 package env

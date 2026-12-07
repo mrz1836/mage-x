@@ -952,6 +952,9 @@ three parent directories:
   last, so when several directories define the same variable, **the nearest directory
   wins**: a repository's own env files override those of any directory above it, and a
   value can reference a variable defined in a parent directory.
+- **Except for preserved variables**: a variable listed in `MAGE_X_ENV_PRESERVE` that is
+  already set when `magex` starts keeps that value in every directory and file (see
+  [Env File Preservation](#env-file-preservation)).
 
 Values follow shell and dotenv quoting rules:
 

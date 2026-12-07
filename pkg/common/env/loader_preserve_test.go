@@ -108,6 +108,44 @@ func TestLoadEnvFilesPreserveListIsCapturedOncePerProcess(t *testing.T) {
 	assert.Equal(t, "from-process", os.Getenv("PRESERVE_TEST_KEPT"), "set at the first load, so kept by every load")
 }
 
+func TestLoadEnvFilesPreserveAcrossDirectoriesAndFailures(t *testing.T) {
+	// Farthest directory first, as LoadStartupEnv passes them: a modular
+	// directory, a directory whose modular files fail to load, and a nearest
+	// directory with legacy files.
+	far := t.TempDir()
+	farEnv := filepath.Join(far, ".github", "env")
+	require.NoError(t, os.MkdirAll(farEnv, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(farEnv, "00-core.env"),
+		[]byte("PRESERVE_MULTI_KEPT=far\nPRESERVE_MULTI_WON=far\n"), 0o600))
+
+	broken := t.TempDir()
+	brokenEnv := filepath.Join(broken, ".github", "env")
+	require.NoError(t, os.MkdirAll(brokenEnv, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(brokenEnv, "00-core.env"), []byte("PRESERVE_MULTI_KEPT=broken\n"), 0o600))
+	require.NoError(t, os.Mkdir(filepath.Join(brokenEnv, "10-unreadable.env"), 0o750))
+
+	near := t.TempDir()
+	nearFile := filepath.Join(near, ".env")
+	require.NoError(t, os.WriteFile(nearFile, []byte("PRESERVE_MULTI_KEPT=near\nPRESERVE_MULTI_WON='near'\n"), 0o600))
+
+	t.Setenv(EnvPreserve, "PRESERVE_MULTI_KEPT")
+	t.Setenv("PRESERVE_MULTI_KEPT", "from-process")
+	unsetForTest(t, "PRESERVE_MULTI_WON")
+	resetPreserveCapture(t)
+
+	err := LoadEnvFiles(far, broken, near)
+
+	require.Error(t, err, "the broken directory is reported")
+	assert.Equal(t, "from-process", os.Getenv("PRESERVE_MULTI_KEPT"),
+		"no directory, broken or not, replaces a preserved variable")
+	_, ok := LoadedFrom("PRESERVE_MULTI_KEPT")
+	assert.False(t, ok)
+	assert.Equal(t, "near", os.Getenv("PRESERVE_MULTI_WON"), "the nearest directory wins")
+	path, ok := LoadedFrom("PRESERVE_MULTI_WON")
+	assert.True(t, ok)
+	assert.Equal(t, nearFile, path, "LoadedFrom names the file whose value won")
+}
+
 func TestLoadEnvDirPreservesListedVariables(t *testing.T) {
 	envDir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(envDir, "00-core.env"), []byte("PRESERVE_TEST_DIR=from-file\n"), 0o600))
