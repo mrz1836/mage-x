@@ -744,12 +744,12 @@ magex postgres:up && magex migrations:apply
 ```
 It recreates `magex_migrate_fresh` and runs the command once (fresh), then recreates
 `magex_migrate_upgrade`, runs the command from a temporary worktree of the latest `vX.Y.Z`
-tag below `HEAD`, and runs it again at `HEAD` (upgrade); both databases must end up with
-tables. Finally it compares the two schemas with `pg_dump` (schema comparison). The upgrade
-catches new migrations that only work on an empty database; the schema comparison catches
-edits to migrations that were already released, which migration tools skip on an existing
-database. Both databases are dropped afterwards, even when a phase fails or the run is
-interrupted.
+tag below `HEAD`, and runs it again at `HEAD` (upgrade); each run must create tables in
+its database. Finally it compares the two schemas with `pg_dump` (schema comparison),
+leaving out the migration tools' bookkeeping tables. The upgrade catches new migrations
+that only work on an empty database; the schema comparison catches edits to migrations
+that were already released, which migration tools skip on an existing database. Both
+databases are dropped afterwards, even when a phase fails or the run is interrupted.
 
 All settings, and how to write a migrate command, are in [Configuration](docs/CONFIGURATION.md#migration-variables).
 

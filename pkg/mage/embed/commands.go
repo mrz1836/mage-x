@@ -683,7 +683,8 @@ func getMigrationsCommands() []CommandDef {
 				"  fresh-only=true  skip the upgrade check\n" +
 				"  base=<ref>       start the upgrade check from this branch, tag, or commit\n\n" +
 				"Settings: MAGE_X_MIGRATE_COMMAND, MAGE_X_MIGRATE_BASE_REF, MAGE_X_MIGRATE_TIMEOUT\n" +
-				"(default 10m per run), MAGE_X_MIGRATE_SCHEMA_COMPARE (default true), and the\n" +
+				"(default 10m per run), MAGE_X_MIGRATE_SCHEMA_COMPARE (default true),\n" +
+				"MAGE_X_MIGRATE_SCHEMA_EXCLUDE (default: migration tools' tables), and the\n" +
 				"MAGE_X_POSTGRES_* connection settings.",
 			Usage: "magex migrations:apply [fresh-only=true] [base=<ref>]",
 			Examples: []string{
