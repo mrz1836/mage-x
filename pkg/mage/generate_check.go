@@ -44,10 +44,6 @@ const (
 	// generateDriftTitle is the title of the annotation for each drifted file.
 	generateDriftTitle = "generated code drift"
 
-	// magexCommandName is the command name generate:check replaces with the
-	// running binary, so the check and the generation use one magex version.
-	magexCommandName = "magex"
-
 	// porcelainUntracked is the `git status --porcelain` code of untracked files.
 	porcelainUntracked = "??"
 
@@ -79,14 +75,16 @@ var (
 // their directories first on PATH for the generation command only
 // - Runs MAGE_X_GENERATE_COMMAND without a shell under the timeout; when it
 // starts with "magex", the magex binary running the check runs it, so the
-// same version generates and checks
+// same version generates and checks. When the check runs inside another
+// program, such as a compiled magefile, magex is taken from PATH instead
 // - Runs git status again: no changes passes; any modified, added, or deleted
 // file is drift
 //
 // Returns:
 // - nil when generation leaves the working tree unchanged
 // - An error wrapping ErrGeneratedFilesNeedRegen on drift, or describing an
-// invalid setting, a dirty tree, or a failed generation command
+// invalid setting, a dirty tree, a missing magex binary, or a failed
+// generation command
 //
 // Side Effects:
 // - Runs the generation command, which writes files. On drift the regenerated
@@ -189,8 +187,8 @@ func (c worktreeChange) describe() string {
 // generateChecker runs generate:check. Its fields are the processes and
 // outputs the check uses, so tests can replace them.
 type generateChecker struct {
-	// executable returns the path of the running binary.
-	executable func() (string, error)
+	// magexPath returns the magex binary that runs a command starting with "magex".
+	magexPath func() (string, error)
 
 	// installTools installs a MAGE_X_GENERATE_TOOLS list and returns the
 	// directories holding the binaries.
@@ -214,7 +212,7 @@ type generateChecker struct {
 // newGenerateChecker returns a checker that runs real processes.
 func newGenerateChecker() *generateChecker {
 	return &generateChecker{
-		executable:   os.Executable,
+		magexPath:    magexExecutable,
 		installTools: InstallGoToolList,
 		runCommand:   RunConfiguredCommand,
 		git: func(ctx context.Context, dir string, env []string, args ...string) (string, error) {
@@ -354,7 +352,12 @@ func (c *generateChecker) generationCommand(ctx context.Context, s generateCheck
 
 	switch {
 	case argv[0] == magexCommandName:
-		argv[0] = c.magexExecutable()
+		path, err := c.magexPath()
+		if err != nil {
+			return ConfiguredCommand{}, fmt.Errorf("%s starts with magex: %w; install magex or set %s to a command that does not need it",
+				envGenerateCommand, err, envGenerateCommand)
+		}
+		argv[0] = path
 	case len(toolDirs) > 0:
 		argv[0] = lookPathIn(argv[0], toolDirs)
 	}
@@ -367,17 +370,6 @@ func (c *generateChecker) generationCommand(ctx context.Context, s generateCheck
 		Stdout:  c.stdout,
 		Stderr:  c.stderr,
 	}, nil
-}
-
-// magexExecutable returns the path of the running magex binary, or "magex"
-// (found on PATH) when it cannot be determined.
-func (c *generateChecker) magexExecutable() string {
-	exe, err := c.executable()
-	if err != nil {
-		utils.Warn("Could not find the running magex binary, using magex from PATH: %v", err)
-		return magexCommandName
-	}
-	return filepath.Clean(exe)
 }
 
 // prependPathList returns a PATH value with dirs ahead of current.

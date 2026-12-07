@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"testing"
 	"time"
@@ -40,9 +42,9 @@ type fakeGenerateRepo struct {
 	gitCalls       []fakeGitCall
 	addedPathspecs []string
 
-	// executable is the running binary; executableErr fails its lookup.
-	executable    string
-	executableErr error
+	// magex is the magex binary found; magexErr fails its lookup.
+	magex    string
+	magexErr error
 
 	// installedLists records installTools calls; toolDirs and installErr are
 	// what it returns.
@@ -83,11 +85,11 @@ func newFakeGenerateRepo(t *testing.T) *fakeGenerateRepo {
 	t.Helper()
 	clearGenerateCheckSettings(t)
 	return &fakeGenerateRepo{
-		t:          t,
-		statuses:   []string{"", ""},
-		top:        t.TempDir(),
-		executable: "/usr/local/bin/magex",
-		env:        map[string]string{},
+		t:        t,
+		statuses: []string{"", ""},
+		top:      t.TempDir(),
+		magex:    "/usr/local/bin/magex",
+		env:      map[string]string{},
 	}
 }
 
@@ -134,7 +136,7 @@ func (f *fakeGenerateRepo) git(_ context.Context, dir string, env []string, args
 // checker returns a generateChecker wired to the fake.
 func (f *fakeGenerateRepo) checker() *generateChecker {
 	return &generateChecker{
-		executable: func() (string, error) { return f.executable, f.executableErr },
+		magexPath: func() (string, error) { return f.magex, f.magexErr },
 		installTools: func(_ context.Context, list string) ([]string, error) {
 			f.installedLists = append(f.installedLists, list)
 			return f.toolDirs, f.installErr
@@ -283,53 +285,139 @@ func TestGenerateCheckToolsOnChildPath(t *testing.T) {
 }
 
 // TestGenerateCheckRunsCurrentMagex tests that a leading "magex" runs the
-// binary performing the check.
+// binary magexExecutable finds.
 func TestGenerateCheckRunsCurrentMagex(t *testing.T) {
 	tests := []struct {
-		name          string
-		command       string
-		executable    string
-		executableErr error
-		want          []string
+		name    string
+		command string
+		magex   string
+		want    []string
 	}{
 		{
-			name:       "default command",
-			executable: "/usr/local/bin/magex",
-			want:       []string{"/usr/local/bin/magex", "generate"},
+			name:  "default command",
+			magex: "/usr/local/bin/magex",
+			want:  []string{"/usr/local/bin/magex", "generate"},
 		},
 		{
-			name:       "path with spaces and quotes survives the command line",
-			command:    "magex generate:all",
-			executable: "/opt/it's my tools/magex",
-			want:       []string{"/opt/it's my tools/magex", "generate:all"},
+			name:    "path with spaces and quotes survives the command line",
+			command: "magex generate:all",
+			magex:   "/opt/it's my tools/magex",
+			want:    []string{"/opt/it's my tools/magex", "generate:all"},
 		},
 		{
-			name:          "unknown executable falls back to PATH",
-			executableErr: assert.AnError,
-			want:          []string{"magex", "generate"},
+			name:    "other commands are not rewritten",
+			command: "go generate -tags tools ./...",
+			magex:   "/usr/local/bin/magex",
+			want:    []string{"go", "generate", "-tags", "tools", "./..."},
 		},
 		{
-			name:       "other commands are not rewritten",
-			command:    "go generate -tags tools ./...",
-			executable: "/usr/local/bin/magex",
-			want:       []string{"go", "generate", "-tags", "tools", "./..."},
-		},
-		{
-			name:       "a name that only starts with magex is not rewritten",
-			command:    "magex-gen run",
-			executable: "/usr/local/bin/magex",
-			want:       []string{"magex-gen", "run"},
+			name:    "a name that only starts with magex is not rewritten",
+			command: "magex-gen run",
+			magex:   "/usr/local/bin/magex",
+			want:    []string{"magex-gen", "run"},
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			f := newFakeGenerateRepo(t)
 			t.Setenv(envGenerateCommand, tt.command)
-			f.executable, f.executableErr = tt.executable, tt.executableErr
+			f.magex = tt.magex
 
 			require.NoError(t, f.run())
 
 			assert.Equal(t, tt.want, f.argv())
+		})
+	}
+
+	t.Run("missing magex fails before generation", func(t *testing.T) {
+		f := newFakeGenerateRepo(t)
+		f.magexErr = fmt.Errorf("%w: the running program is not magex", errMagexNotFound)
+
+		err := f.run()
+
+		require.ErrorIs(t, err, errMagexNotFound)
+		assert.Contains(t, err.Error(), envGenerateCommand+" starts with magex")
+		assert.Contains(t, err.Error(), "install magex or set "+envGenerateCommand)
+		assert.Empty(t, f.commands)
+	})
+}
+
+// TestFindMagexExecutable tests how magexExecutable picks the binary.
+func TestFindMagexExecutable(t *testing.T) {
+	buildInfo := func(path string, ok bool) func() (*debug.BuildInfo, bool) {
+		return func() (*debug.BuildInfo, bool) { return &debug.BuildInfo{Path: path}, ok }
+	}
+	running := func(path string, err error) func() (string, error) {
+		return func() (string, error) { return path, err }
+	}
+	onPath := func(path string, err error) func(string) (string, error) {
+		return func(name string) (string, error) {
+			assert.Equal(t, magexCommandName, name)
+			return path, err
+		}
+	}
+
+	tests := []struct {
+		name       string
+		buildInfo  func() (*debug.BuildInfo, bool)
+		executable func() (string, error)
+		lookPath   func(string) (string, error)
+		want       string
+		wantErr    string
+	}{
+		{
+			name:       "the running magex binary",
+			buildInfo:  buildInfo(magexMainPackage, true),
+			executable: running("/opt/bin/../bin/magex", nil),
+			lookPath:   onPath("/usr/bin/magex", nil),
+			want:       filepath.Clean("/opt/bin/../bin/magex"),
+		},
+		{
+			name:       "a magefile binary uses magex from PATH",
+			buildInfo:  buildInfo("command-line-arguments", true),
+			executable: running("/home/me/.magefile/abc123", nil),
+			lookPath:   onPath("/usr/bin/magex", nil),
+			want:       "/usr/bin/magex",
+		},
+		{
+			name:       "no build info uses magex from PATH",
+			buildInfo:  buildInfo("", false),
+			executable: running("/tmp/prog", nil),
+			lookPath:   onPath("/usr/bin/magex", nil),
+			want:       "/usr/bin/magex",
+		},
+		{
+			name:       "an unlocatable magex binary uses magex from PATH",
+			buildInfo:  buildInfo(magexMainPackage, true),
+			executable: running("", assert.AnError),
+			lookPath:   onPath("/usr/bin/magex", nil),
+			want:       "/usr/bin/magex",
+		},
+		{
+			name:       "not magex and nothing on PATH",
+			buildInfo:  buildInfo("example.com/tool", true),
+			executable: running("/tmp/tool", nil),
+			lookPath:   onPath("", exec.ErrNotFound),
+			wantErr:    "the running program is not magex, and magex is not on PATH",
+		},
+		{
+			name:       "unlocatable magex and nothing on PATH",
+			buildInfo:  buildInfo(magexMainPackage, true),
+			executable: running("", assert.AnError),
+			lookPath:   onPath("", exec.ErrNotFound),
+			wantErr:    "the running magex binary cannot be located",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := findMagexExecutable(tt.buildInfo, tt.executable, tt.lookPath)
+			if tt.wantErr != "" {
+				require.ErrorIs(t, err, errMagexNotFound)
+				assert.Contains(t, err.Error(), tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
 		})
 	}
 }

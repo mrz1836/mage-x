@@ -657,7 +657,9 @@ export MAGE_X_GENERATE_TIMEOUT="10m"              # limit for each go generate r
 >    and shell syntax such as `&&`, `|`, `;`, `>`, or `$(...)` is rejected. A command
 >    starting with `magex` runs the magex binary performing the check, so the same
 >    version generates and checks, and that magex resolves `generate` exactly as when you
->    run `magex generate` yourself.
+>    run `magex generate` yourself. When the check runs inside another program, such as
+>    a compiled magefile that calls `Generate.Check`, `magex` is taken from `PATH`
+>    instead, and the check fails before generating anything if it is not there.
 > 3. Any file the command modified, added (untracked), or deleted fails the check. Each
 >    gets an error annotation titled `generated code drift`, followed by `git diff --stat`
 >    and the diff, capped at `MAGE_X_GENERATE_DIFF_LINES` lines with a count of the lines

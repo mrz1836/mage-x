@@ -44,9 +44,22 @@ func generatedVersionFile(v string) string {
 		"// Version is the generated version.\nconst Version = \"" + v + "\"\n"
 }
 
+// pathWithoutMagex returns PATH without the directories that hold a magex
+// binary, so a child magex can only be the binary under test.
+func pathWithoutMagex(path string) string {
+	var kept []string
+	for _, dir := range filepath.SplitList(path) {
+		if _, err := os.Stat(filepath.Join(dir, "magex")); err == nil { // #nosec G703 -- dir is an entry of the test's own PATH
+			continue
+		}
+		kept = append(kept, dir)
+	}
+	return strings.Join(kept, string(os.PathListSeparator))
+}
+
 // generateCheckEnv returns the environment for the magex and git runs: the
-// test's environment without GitHub, git, and generate:check settings, with
-// git pointed at a throwaway config.
+// test's environment without GitHub, git, and generate:check settings and
+// without magex on PATH, with git pointed at a throwaway config.
 func generateCheckEnv(t *testing.T) []string {
 	t.Helper()
 	gitconfig := filepath.Join(t.TempDir(), "gitconfig")
@@ -60,12 +73,15 @@ func generateCheckEnv(t *testing.T) []string {
 	for _, kv := range os.Environ() {
 		name, _, _ := strings.Cut(kv, "=")
 		if strings.HasPrefix(name, "GITHUB_") || strings.HasPrefix(name, "GIT_") ||
-			strings.HasPrefix(name, "MAGE_X_GENERATE_") || name == "GOFLAGS" || name == "GOWORK" {
+			strings.HasPrefix(name, "MAGE_X_GENERATE_") || name == "GOFLAGS" || name == "GOWORK" || name == "PATH" {
 			continue
 		}
 		env = append(env, kv)
 	}
-	return append(env, "GIT_CONFIG_GLOBAL="+gitconfig, "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0", "GOWORK=off")
+	// A child magex found on PATH could be another version; the check must
+	// start the binary under test itself.
+	return append(env, "PATH="+pathWithoutMagex(os.Getenv("PATH")),
+		"GIT_CONFIG_GLOBAL="+gitconfig, "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0", "GOWORK=off")
 }
 
 // runIn runs name with args in dir and returns its combined output and exit code.
