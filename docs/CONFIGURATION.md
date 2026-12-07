@@ -933,8 +933,11 @@ The `migrations:*` commands check SQL migration files: `migrations:lint` runs
 [squawk](https://squawkhq.com) on them, and `migrations:apply` applies them to scratch
 PostgreSQL databases. Unset or blank variables take their defaults, and invalid values
 stop the command with an error that names the variable. Like every magex setting they
-can live in the `.github/env/*.env` files magex loads at startup; values there replace
-the same variables from the process environment.
+can live in the env files magex loads at startup (see [Environment Files](#environment-files));
+values there replace the same variables from the process environment unless
+`MAGE_X_ENV_PRESERVE` lists them. In an env file, single-quote a `MAGE_X_MIGRATE_COMMAND`
+that refers to `${DATABASE_URL}`, so the reference expands when the command runs, against
+the scratch database's URL, rather than when the file is loaded.
 
 | Variable                             | Default                                | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 |--------------------------------------|----------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
