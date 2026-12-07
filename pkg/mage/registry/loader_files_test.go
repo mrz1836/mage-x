@@ -3,6 +3,7 @@ package registry
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -25,12 +26,32 @@ func taggedTarget(constraint, name string) string {
 	return src + "package main\n\n// " + name + " is a target.\nfunc " + name + "() error { return nil }\n"
 }
 
+// foreignGOOS returns an operating system other than the one the tests run on.
+func foreignGOOS() string {
+	if runtime.GOOS == "windows" {
+		return "linux"
+	}
+	return "windows"
+}
+
+// foreignGOARCH returns an architecture other than the one the tests run on.
+func foreignGOARCH() string {
+	if runtime.GOARCH == "arm64" {
+		return "amd64"
+	}
+	return "arm64"
+}
+
 // TestDiscoverUserCommandsSelectsFilesLikeMage checks that discovery lists the
-// targets of exactly the files mage builds when magex delegates to it.
+// targets of exactly the files mage builds when magex delegates to it. mage
+// selects files for the platform it runs on, which is the host, so the
+// platform cases are relative to runtime.GOOS.
 func TestDiscoverUserCommandsSelectsFilesLikeMage(t *testing.T) {
+	host, foreign := runtime.GOOS, foreignGOOS()
+
 	tests := []struct {
 		name  string
-		goos  string
+		env   map[string]string
 		files map[string]string
 		want  []string
 	}{
@@ -55,14 +76,12 @@ func TestDiscoverUserCommandsSelectsFilesLikeMage(t *testing.T) {
 		},
 		{
 			name:  "root: files for another GOOS are left out",
-			goos:  "linux",
-			files: map[string]string{"magefile.go": mageTarget("Deploy"), "gen.go": taggedTarget("mage && windows", "Generate")},
+			files: map[string]string{"magefile.go": mageTarget("Deploy"), "gen.go": taggedTarget("mage && "+foreign, "Generate")},
 			want:  []string{"Deploy"},
 		},
 		{
-			name:  "root: files for this GOOS are built",
-			goos:  "windows",
-			files: map[string]string{"magefile.go": mageTarget("Deploy"), "gen.go": taggedTarget("mage && windows", "Generate")},
+			name:  "root: files for the host GOOS are built",
+			files: map[string]string{"magefile.go": mageTarget("Deploy"), "gen.go": taggedTarget("mage && "+host, "Generate")},
 			want:  []string{"Deploy", "Generate"},
 		},
 		{
@@ -76,15 +95,29 @@ func TestDiscoverUserCommandsSelectsFilesLikeMage(t *testing.T) {
 		},
 		{
 			name:  "magefiles: files for another GOOS are left out",
-			goos:  "darwin",
-			files: map[string]string{"magefiles/magefile.go": taggedTarget("", "Deploy"), "magefiles/gen_windows.go": taggedTarget("windows", "Generate")},
+			files: map[string]string{"magefiles/magefile.go": taggedTarget("", "Deploy"), "magefiles/gen_" + foreign + ".go": taggedTarget(foreign, "Generate")},
 			want:  []string{"Deploy"},
 		},
 		{
-			name:  "magefiles: files for this GOOS are built",
-			goos:  "windows",
-			files: map[string]string{"magefiles/magefile.go": taggedTarget("", "Deploy"), "magefiles/gen_windows.go": taggedTarget("windows", "Generate")},
+			name:  "magefiles: files named for another GOOS are left out",
+			files: map[string]string{"magefiles/magefile.go": taggedTarget("", "Deploy"), "magefiles/gen_" + foreign + ".go": taggedTarget("", "Generate")},
+			want:  []string{"Deploy"},
+		},
+		{
+			name:  "magefiles: files for the host GOOS are built",
+			files: map[string]string{"magefiles/magefile.go": taggedTarget("", "Deploy"), "magefiles/gen_" + host + ".go": taggedTarget(host, "Generate")},
 			want:  []string{"Deploy", "Generate"},
+		},
+		{
+			name: "GOOS and GOARCH in the environment don't change the platform",
+			env:  map[string]string{"GOOS": foreign, "GOARCH": foreignGOARCH()},
+			files: map[string]string{
+				"magefiles/magefile.go":                     taggedTarget("", "Deploy"),
+				"magefiles/gen_" + foreign + ".go":          taggedTarget(foreign, "Generate"),
+				"magefiles/host.go":                         taggedTarget(host, "Build"),
+				"magefiles/arch_" + foreignGOARCH() + ".go": taggedTarget("", "Arch"),
+			},
+			want: []string{"Deploy", "Build"},
 		},
 		{
 			name:  "magefiles: ignored files are left out",
@@ -105,11 +138,9 @@ func TestDiscoverUserCommandsSelectsFilesLikeMage(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			goos := tt.goos
-			if goos == "" {
-				goos = "linux"
+			for key, value := range tt.env {
+				t.Setenv(key, value)
 			}
-			t.Setenv("GOOS", goos)
 
 			dir := t.TempDir()
 			for name, content := range tt.files {

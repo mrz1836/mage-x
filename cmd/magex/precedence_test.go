@@ -253,14 +253,21 @@ func TestRepoOverride(t *testing.T) {
 // TestRepoOverrideFollowsMageFileSelection checks that a target overrides a
 // built-in only when it is in a file mage builds, so magex never warns about a
 // target mage then can't find, nor runs the built-in over one mage would run.
+// mage selects files for the host platform, whatever GOOS and GOARCH say, so
+// the platform cases are relative to runtime.GOOS.
 func TestRepoOverrideFollowsMageFileSelection(t *testing.T) {
 	const tag = "/" + "/go:build "
 	deploy := "package main\n\n// Deploy deploys.\nfunc Deploy() error { return nil }\n"
 	generate := "package main\n\n// Generate generates.\nfunc Generate() error { return nil }\n"
+	host, foreign := runtime.GOOS, "windows"
+	if host == foreign {
+		foreign = "linux"
+	}
+	foreignFile := "magefiles/gen_" + foreign + ".go"
 
 	tests := []struct {
 		name  string
-		goos  string
+		env   map[string]string
 		files map[string]string
 		want  bool
 	}{
@@ -279,13 +286,22 @@ func TestRepoOverrideFollowsMageFileSelection(t *testing.T) {
 		},
 		{
 			name:  "magefiles file for another GOOS",
-			goos:  "darwin",
-			files: map[string]string{"magefiles/magefile.go": deploy, "magefiles/gen_windows.go": tag + "windows\n\n" + generate},
+			files: map[string]string{"magefiles/magefile.go": deploy, foreignFile: tag + foreign + "\n\n" + generate},
 		},
 		{
-			name:  "magefiles file for this GOOS",
-			goos:  "windows",
-			files: map[string]string{"magefiles/magefile.go": deploy, "magefiles/gen_windows.go": tag + "windows\n\n" + generate},
+			name:  "magefiles file for another GOOS, with that GOOS in the environment",
+			env:   map[string]string{"GOOS": foreign},
+			files: map[string]string{"magefiles/magefile.go": deploy, foreignFile: tag + foreign + "\n\n" + generate},
+		},
+		{
+			name:  "magefiles file for the host GOOS",
+			files: map[string]string{"magefiles/magefile.go": deploy, "magefiles/gen.go": tag + host + "\n\n" + generate},
+			want:  true,
+		},
+		{
+			name:  "magefiles file for the host GOOS, with another GOOS in the environment",
+			env:   map[string]string{"GOOS": foreign},
+			files: map[string]string{"magefiles/magefile.go": deploy, "magefiles/gen.go": tag + host + "\n\n" + generate},
 			want:  true,
 		},
 	}
@@ -293,11 +309,9 @@ func TestRepoOverrideFollowsMageFileSelection(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Setenv(EnvPreferBuiltins, "")
-			goos := tt.goos
-			if goos == "" {
-				goos = "linux"
+			for key, value := range tt.env {
+				t.Setenv(key, value)
 			}
-			t.Setenv("GOOS", goos)
 			dir := t.TempDir()
 			for name, content := range tt.files {
 				path := filepath.Join(dir, name)

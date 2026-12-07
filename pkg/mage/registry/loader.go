@@ -9,6 +9,7 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -149,18 +150,17 @@ func rootMageFiles(dir string) ([]string, error) {
 }
 
 // mageBuildContext returns the build context mage lists magefiles with: the
-// default context with the given build tags, for the GOOS and GOARCH in the
-// environment now. build.Default reads them when the program starts, before
-// magex loads the env files that may set them, and mage inherits magex's
-// environment.
+// default context with the given build tags, for the platform magex runs on.
+//
+// mage selects magefiles for its own platform whatever GOOS and GOARCH say in
+// the environment (internal.EnvWithGOOS; its -goos and -goarch flags apply only
+// with -compile, which magex never passes), and magex runs mage on the same
+// host. build.Default takes GOOS and GOARCH from the environment, so both are
+// set back explicitly; otherwise a cross-compiling job would discover targets
+// mage can't run, and miss ones it can.
 func mageBuildContext(tags ...string) build.Context {
 	ctx := build.Default
-	if goos := os.Getenv("GOOS"); goos != "" {
-		ctx.GOOS = goos
-	}
-	if goarch := os.Getenv("GOARCH"); goarch != "" {
-		ctx.GOARCH = goarch
-	}
+	ctx.GOOS, ctx.GOARCH = runtime.GOOS, runtime.GOARCH
 	ctx.BuildTags = tags
 	return ctx
 }
