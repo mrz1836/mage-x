@@ -266,7 +266,7 @@ This means:
 
 #### Command Precedence
 
-When your magefile (`magefile.go` or `magefiles/`) defines a target whose name matches a built-in command, `magex` runs your target instead of the built-in. Names are matched the way `magex` normalizes commands, across all spellings of a command, so `Deps.Update` overrides `magex deps:update`, `Build.Default` overrides both `magex build:default` and its alias `magex build`, and a top-level `Generate` overrides `magex generate`. Only targets in files `mage` itself would build count. `magex` prints one warning line on stderr, so piped stdout is unaffected:
+When your magefile (`magefile.go` or `magefiles/`) defines a target whose name matches a built-in command, `magex` runs your target instead of the built-in. Names are matched the way `magex` normalizes commands, across all spellings of a command, so `Deps.Update` overrides `magex deps:update`, `Build.Default` overrides both `magex build:default` and its alias `magex build`, and a top-level `Generate` overrides `magex generate`. Only targets in files `mage` itself would build count, and those must declare `package main`: with another package (such as `package magefiles`), mage can't run the targets, so the built-ins run and `magex -l` says the custom targets can't run. `magex` prints one warning line on stderr, so piped stdout is unaffected:
 
 ```text
 ⚠️  magex: repo target "deps:update" overrides the built-in command (set MAGE_X_PREFER_BUILTINS=true to run the built-in)

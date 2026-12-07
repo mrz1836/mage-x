@@ -295,6 +295,7 @@ Only targets that `mage` itself would build count, because those are the ones ma
 
 - **Project root** (next to a `magefile.go`): every file tagged `//go:build mage`, not just `magefile.go`. A `magefile.go` without the `mage` tag is not a magefile, as for `mage`.
 - **`magefiles/` directory**: every Go file whose build constraints match, with or without the `mage` tag. When a `magefile.go` sits next to `magefiles/`, magex moves it aside while mage runs; if other `mage`-tagged files remain in the root, mage builds the root instead, and so does discovery.
+- **`package main` only**: mage compiles the magefiles together with a `main` file it generates, so they must declare `package main`. If they declare another package, for example `package magefiles` so the magefile can be unit-tested, mage can't run any of their targets; none overrides a built-in, the built-ins run as before, `magex -v` says why on stderr, and `magex -l` notes that the custom targets can't run. `_test.go` files, which mage doesn't build, may use any package.
 - Files excluded by their build constraints, such as `//go:build ignore` or a `_windows.go` file on macOS, and test files don't count. Like mage, magex judges platform constraints for the machine it runs on; `GOOS` and `GOARCH` in the environment, as in a cross-compiling CI job, don't change which targets exist.
 
 ```go
