@@ -587,9 +587,9 @@ Values follow shell and dotenv quoting rules:
   from the process environment (which includes files loaded before it). An unset variable
   becomes an empty string. Substituted text is never expanded again.
 - `$NAME` without braces expands only when it is the whole value, such as `KEY=$HOME`: the
-  value starts with `$`, contains no spaces and no `${...}`, and everything after the `$` is
-  the name. Write `${HOME}/bin`, not `$HOME/bin` (which looks up a variable named
-  `HOME/bin`). A `$` anywhere else is kept as written.
+  value starts with `$` and contains no spaces, and everything after the `$` is the name.
+  Write `${HOME}/bin`, not `$HOME/bin` (which looks up a variable named `HOME/bin`). A `$`
+  anywhere else is kept as written.
 - Use single quotes for a value that must stay unexpanded, such as a command line whose
   `${...}` references are resolved later by whatever runs it.
 - A quoted value may be followed by whitespace and a `# comment`. Neither quote style

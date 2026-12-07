@@ -270,12 +270,14 @@ func loadEnvFile(filePath string) error {
 // localVars and then in the process environment; an unset variable expands to an
 // empty string. Substituted text is never expanded again, so a value holding a
 // literal reference (such as one loaded from a single-quoted value) stays literal
-// and a self-reference cannot loop forever. The bare $VAR form applies only when
-// the value contains no ${VAR} reference, starts with "$", and has no spaces; the
-// rest of the value is then taken as the variable name. A "$" anywhere else is kept.
+// and a self-reference cannot loop forever. The bare $VAR form applies when the
+// value, after ${VAR} expansion, starts with "$" and has no spaces, provided no
+// ${VAR} reference inserted any text; the rest of the value is then taken as the
+// variable name. So ${UNSET}$HOME expands HOME, while a $ that came from a
+// substituted value is kept. A "$" anywhere else is kept.
 func expandVariables(value string, localVars map[string]string) string {
 	// Handle ${VAR} format, resuming the scan after each substitution
-	substituted := false
+	inserted := false
 	for pos := 0; ; {
 		start := strings.Index(value[pos:], "${")
 		if start == -1 {
@@ -300,11 +302,11 @@ func expandVariables(value string, localVars map[string]string) string {
 
 		value = value[:start] + replacement + value[end+1:]
 		pos = start + len(replacement)
-		substituted = true
+		inserted = inserted || replacement != ""
 	}
 
-	// Handle $VAR format (simpler case), never on substituted text
-	if !substituted && strings.HasPrefix(value, "$") && !strings.Contains(value, " ") {
+	// Handle $VAR format (simpler case), only when the value holds no substituted text
+	if !inserted && strings.HasPrefix(value, "$") && !strings.Contains(value, " ") {
 		varName := value[1:]
 		if localValue, exists := localVars[varName]; exists {
 			return localValue

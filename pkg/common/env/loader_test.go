@@ -859,6 +859,28 @@ func TestExpandVariables(t *testing.T) {
 			expected:  "$TEST_PATH",
 		},
 		{
+			name:      "empty_substitution_then_bare_reference",
+			input:     "${TEST_MISSING}$TEST_PATH",
+			localVars: map[string]string{},
+			envVars:   map[string]string{"TEST_PATH": "/usr/bin"},
+			expected:  "/usr/bin",
+		},
+		{
+			name:      "bare_reference_then_empty_substitution",
+			input:     "$TEST_PATH${TEST_MISSING}",
+			localVars: map[string]string{},
+			envVars:   map[string]string{"TEST_PATH": "/usr/bin"},
+			expected:  "/usr/bin",
+		},
+		{
+			name:      "bare_reference_with_inserted_text_kept",
+			input:     "$TEST_PATH${TEST_DIR}",
+			localVars: map[string]string{"TEST_DIR": "sub"},
+			envVars:   map[string]string{"TEST_PATH": "/usr/bin"},
+			// The name would include substituted text, so the bare form does not apply
+			expected: "$TEST_PATHsub",
+		},
+		{
 			name:      "dollar_not_at_start_kept",
 			input:     "prefix$TEST_VAR",
 			localVars: map[string]string{"TEST_VAR": "value"},
@@ -1283,6 +1305,11 @@ func TestLoadEnvFileQuotingAndExpansion(t *testing.T) {
 			name:     "unquoted_unset_reference_is_empty",
 			content:  `LQ_VALUE=${LQ_UNSET}`,
 			expected: map[string]string{"LQ_VALUE": ""},
+		},
+		{
+			name:     "unquoted_unset_reference_then_bare_reference_expands",
+			content:  `LQ_VALUE=${LQ_UNSET}$LQ_REF`,
+			expected: map[string]string{"LQ_VALUE": "ref"},
 		},
 		{
 			name:     "empty_single_quotes",
