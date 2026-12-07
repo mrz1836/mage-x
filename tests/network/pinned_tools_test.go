@@ -94,22 +94,55 @@ func TestPinnedSquawkDownloadsVerifiesAndRuns(t *testing.T) {
 	assert.Contains(t, runTool(t, restored, "--version"), strings.TrimPrefix(spec.DefaultVersion, "v"))
 }
 
+// goEnvValue returns `go env name`.
+func goEnvValue(t *testing.T, name string) string {
+	t.Helper()
+	//nolint:gosec // G204: the test chooses every argument
+	out, err := exec.CommandContext(t.Context(), "go", "env", name).Output()
+	require.NoError(t, err)
+	return strings.TrimSpace(string(out))
+}
+
 // TestPinnedOasdiffInstallsWithGoInstall installs the pinned oasdiff with
-// `go install` into the user tool cache and runs it. It uses the real cache
-// and module cache, so later runs reuse the build.
+// `go install` and runs it.
 func TestPinnedOasdiffInstallsWithGoInstall(t *testing.T) {
 	requireNetworkTests(t)
 
 	spec := mage.OasdiffTool()
 	t.Setenv(spec.VersionEnv(), "")
 
-	bin, err := mage.EnsureGoTool(t.Context(), spec)
-	require.NoError(t, err)
-	assert.True(t, filepath.IsAbs(bin))
-	assert.Contains(t, filepath.ToSlash(bin), "/magex/gotools/github.com/oasdiff/oasdiff@"+spec.DefaultVersion+"/")
-	assert.Contains(t, runTool(t, bin, "--help"), "breaking")
+	t.Run("a fresh cache installs a host binary while the job cross-compiles", func(t *testing.T) {
+		// Keep the real module and build caches (the module cache is read-only
+		// and would break temp dir cleanup) while the tool cache starts empty.
+		for _, name := range []string{"GOMODCACHE", "GOCACHE", "GOPATH"} {
+			t.Setenv(name, goEnvValue(t, name))
+		}
+		cacheDir := isolateUserCacheDir(t)
+		foreignOS, foreignArch := "linux", "arm64"
+		if runtime.GOOS == "linux" {
+			foreignOS = "windows"
+		}
+		if runtime.GOARCH == "arm64" {
+			foreignArch = "amd64"
+		}
+		t.Setenv("GOOS", foreignOS)
+		t.Setenv("GOARCH", foreignArch)
 
-	again, err := mage.EnsureGoTool(t.Context(), spec)
-	require.NoError(t, err)
-	assert.Equal(t, bin, again)
+		bin, err := mage.EnsureGoTool(t.Context(), spec)
+		require.NoError(t, err)
+		assert.True(t, strings.HasPrefix(bin, filepath.Join(cacheDir, "magex", "gotools")+string(filepath.Separator)), bin)
+		assert.Contains(t, runTool(t, bin, "--help"), "breaking", "the binary runs on this machine")
+
+		again, err := mage.EnsureGoTool(t.Context(), spec)
+		require.NoError(t, err)
+		assert.Equal(t, bin, again)
+	})
+
+	t.Run("the user tool cache serves the verified binary", func(t *testing.T) {
+		bin, err := mage.EnsureGoTool(t.Context(), spec)
+		require.NoError(t, err)
+		assert.True(t, filepath.IsAbs(bin))
+		assert.Contains(t, filepath.ToSlash(bin), "/magex/gotools/github.com/oasdiff/oasdiff@"+spec.DefaultVersion+"/")
+		assert.Contains(t, runTool(t, bin, "--help"), "breaking")
+	})
 }
