@@ -547,6 +547,91 @@ func getOpenapiCommands() []CommandDef {
 	}
 }
 
+// postgresSettingsHelp lists the settings every postgres:* command reads.
+const postgresSettingsHelp = "Settings (environment variables, all optional; see docs/CONFIGURATION.md):\n" +
+	"  MAGE_X_POSTGRES_IMAGE, _DB, _USER, _PASSWORD, _PORT, _EXTENSIONS, _INIT_SQL,\n" +
+	"  _INITDB_ARGS, _URL_ENV (default DATABASE_URL), _HEALTH_RETRIES, _HEALTH_INTERVAL,\n" +
+	"  _HEALTH_TIMEOUT, and _CONTAINER.\n" +
+	"The password defaults to a fixed test credential, not a secret: the database is\n" +
+	"disposable and only listens on 127.0.0.1."
+
+func getPostgresCommands() []CommandDef {
+	return []CommandDef{
+		{
+			Method: "up",
+			Desc:   "Start a disposable PostgreSQL container for tests and print its URL",
+			LongDesc: "Start a PostgreSQL container for this repository (named magex-pg-<hash of the\n" +
+				"repository path>), published on 127.0.0.1 only, with a tmpfs on\n" +
+				"/var/lib/postgresql and on every VOLUME the image declares, so nothing is\n" +
+				"written to disk.\n\n" +
+				"Runs take turns through a lock file, so a second postgres:up waits until the\n" +
+				"first has finished setting the container up. A running container with the\n" +
+				"same settings is reused; a stopped, paused, half-created, or outdated one is\n" +
+				"recreated. postgres:up then waits until PostgreSQL is ready,\n" +
+				"creates the extensions, runs the init SQL files (new containers only), and\n" +
+				"exports the URL like postgres:setup. Progress goes to stderr; locally the only\n" +
+				"stdout line is export DATABASE_URL='...', so eval \"$(magex postgres:up)\" sets\n" +
+				"it in a POSIX shell (do not add -v, which prints a banner on stdout; on Windows\n" +
+				"use postgres:test).\n\n" +
+				postgresSettingsHelp,
+			Usage:    "magex postgres:up",
+			Examples: []string{"magex postgres:up", "eval \"$(magex postgres:up)\"", "MAGE_X_POSTGRES_PORT=55432 magex postgres:up"},
+		},
+		{
+			Method:   "down",
+			Desc:     "Remove the PostgreSQL container started by postgres:up",
+			LongDesc: "Remove this repository's postgres:up container. Succeeds when it is already gone.\nIt never removes MAGE_X_POSTGRES_CONTAINER or containers magex did not create.",
+			Usage:    "magex postgres:down",
+			Examples: []string{"magex postgres:down"},
+		},
+		{
+			Method: "setup",
+			Desc:   "Wait for PostgreSQL, create extensions, run init SQL, and export its URL",
+			LongDesc: "Prepare an already running PostgreSQL server, such as a GitHub Actions service\n" +
+				"container:\n" +
+				"  1. Wait until it is ready over TCP: docker exec <container> pg_isready, then a\n" +
+				"     probe of 127.0.0.1:<port> from this machine, when a container is known\n" +
+				"     (MAGE_X_POSTGRES_CONTAINER, else a matching postgres:up container); else\n" +
+				"     pg_isready on PATH; else a PostgreSQL SSLRequest probe of 127.0.0.1:<port>.\n" +
+				"  2. Create MAGE_X_POSTGRES_EXTENSIONS and run MAGE_X_POSTGRES_INIT_SQL with psql\n" +
+				"     (docker exec -i <container> psql, else psql on PATH). Init SQL files are\n" +
+				"     psql scripts trusted like the repository's code: meta-commands such as \\!\n" +
+				"     run programs wherever psql runs.\n" +
+				"  3. Export the URL under MAGE_X_POSTGRES_URL_ENV: appended to GITHUB_ENV in\n" +
+				"     GitHub Actions, printed as export NAME='url' elsewhere. It warns when an\n" +
+				"     env file magex loads at startup sets the same variable.\n\n" +
+				"In a workflow, set MAGE_X_POSTGRES_CONTAINER: ${{ job.services.postgres.id }}.\n\n" +
+				postgresSettingsHelp,
+			Usage:    "magex postgres:setup",
+			Examples: []string{"magex postgres:setup", "eval \"$(magex postgres:setup)\""},
+		},
+		{
+			Method: "test",
+			Desc:   "Run tests against a disposable PostgreSQL container, then remove it",
+			LongDesc: "Run postgres:up, then the magex test target with the database URL in its\n" +
+				"environment (listed in MAGE_X_ENV_PRESERVE, so the repository's env files\n" +
+				"cannot replace it), then remove the container if this run created it, also\n" +
+				"when the tests fail or are interrupted. A container it reused, e.g. from\n" +
+				"postgres:up, is left running. The exit status is 1 when the tests or the\n" +
+				"setup fail. Concurrent runs in one checkout share the container, and the\n" +
+				"one that created it removes it when done: use keep=true there, or separate\n" +
+				"checkouts.\n\n" +
+				"Parameters:\n" +
+				"  target=<test target>  test (default) or test:<name>, e.g. target=test:race\n" +
+				"  keep=true             leave the container running afterwards\n" +
+				"Any other argument is passed to the test target unchanged.\n\n" +
+				postgresSettingsHelp,
+			Usage: "magex postgres:test [target=test] [keep=true] [args for the test target...]",
+			Examples: []string{
+				"magex postgres:test",
+				"magex postgres:test target=test:race",
+				"magex postgres:test target=test:run name=TestStore pkg=./internal/store",
+				"magex postgres:test keep=true",
+			},
+		},
+	}
+}
+
 // ============================================================================
 // Method Bindings - Type-Safe Function References
 // ============================================================================
@@ -859,6 +944,15 @@ func openapiMethodBindings(o mage.Openapi) map[string]MethodBinding {
 	}
 }
 
+func postgresMethodBindings(p mage.Postgres) map[string]MethodBinding {
+	return map[string]MethodBinding{
+		"up":    {NoArgs: p.Up},
+		"down":  {NoArgs: p.Down},
+		"setup": {NoArgs: p.Setup},
+		"test":  {WithArgs: p.Test},
+	}
+}
+
 // ============================================================================
 // Registration Functions
 // ============================================================================
@@ -903,6 +997,7 @@ func RegisterAll(reg *registry.Registry) {
 	registerAWSCommands(reg)
 	registerSpeckitCommands(reg)
 	registerOpenapiCommands(reg)
+	registerPostgresCommands(reg)
 	registerTopLevelCommands(reg)
 }
 
@@ -1160,6 +1255,11 @@ func registerSpeckitCommands(reg *registry.Registry) {
 func registerOpenapiCommands(reg *registry.Registry) {
 	o := mage.Openapi{}
 	registerNamespaceCommands(reg, "openapi", "OpenAPI", getOpenapiCommands(), openapiMethodBindings(o))
+}
+
+func registerPostgresCommands(reg *registry.Registry) {
+	p := mage.Postgres{}
+	registerNamespaceCommands(reg, "postgres", "Database", getPostgresCommands(), postgresMethodBindings(p))
 }
 
 func registerTopLevelCommands(reg *registry.Registry) {

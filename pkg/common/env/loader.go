@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 )
 
 // Sentinel errors for env file operations
@@ -16,6 +18,108 @@ var (
 	ErrNotDirectory = errors.New("path is not a directory")
 	ErrNoEnvFiles   = errors.New("no .env files found in directory")
 )
+
+// EnvPreserve names the variable that lists, comma-separated, environment
+// variables the env files must not override. A listed variable that is
+// already set in the process environment when the process first loads env
+// files keeps its value through every later load; a listed variable that is
+// not set then is loaded as usual. The list itself is read only from the
+// process environment, never from an env file. Names compare
+// case-insensitively on Windows, like Windows environment variables.
+//
+// It lets a parent process hand its child a value that the child's own env
+// file loading must not replace, e.g. postgres:test passing the container's
+// DATABASE_URL to `magex test`, and lets users pin a setting for one command:
+// MAGE_X_ENV_PRESERVE=MAGE_X_POSTGRES_PORT MAGE_X_POSTGRES_PORT=55432 magex postgres:up
+const EnvPreserve = "MAGE_X_ENV_PRESERVE"
+
+// fileSources records which env file last set each variable in this process.
+// The loader changes the process environment, which is global, so the record
+// of what it changed is too.
+var fileSources = struct { //nolint:gochecknoglobals // mirrors the process-wide os.Setenv calls of the loader
+	sync.Mutex
+
+	files map[string]string
+}{files: make(map[string]string)}
+
+// LoadedFrom reports the env file that set name in this process, if any.
+//
+// Parameters:
+// - name: The environment variable name
+//
+// Returns:
+// - The path of the last env file that set name, and true; or "" and false
+// when no env file loaded by this process set it. Files load farthest
+// directory first, so the last one is the file whose value won.
+func LoadedFrom(name string) (string, bool) {
+	fileSources.Lock()
+	defer fileSources.Unlock()
+	path, ok := fileSources.files[name]
+	return path, ok
+}
+
+// recordFileSource notes that path set name.
+func recordFileSource(name, path string) {
+	fileSources.Lock()
+	defer fileSources.Unlock()
+	fileSources.files[name] = path
+}
+
+// preserveCapture holds the preserved variables captured at the first load
+// in this process. magex loads env files more than once (at startup and again
+// when it reads its configuration); capturing once keeps a listed variable
+// that an earlier load set from being treated as preserved by a later one.
+var preserveCapture = struct { //nolint:gochecknoglobals // the capture must span every load in the process
+	sync.Mutex
+
+	captured bool
+	names    map[string]bool
+}{}
+
+// preservedVariables returns the variables listed in MAGE_X_ENV_PRESERVE that
+// were set in the process environment when this process first loaded env
+// files, keyed by envKey.
+func preservedVariables() map[string]bool {
+	preserveCapture.Lock()
+	defer preserveCapture.Unlock()
+	if !preserveCapture.captured {
+		preserveCapture.names = capturePreserved(runtime.GOOS)
+		preserveCapture.captured = true
+	}
+	return preserveCapture.names
+}
+
+// capturePreserved reads MAGE_X_ENV_PRESERVE and keeps the listed variables
+// that are set now.
+func capturePreserved(goos string) map[string]bool {
+	preserved := make(map[string]bool)
+	for _, name := range strings.Split(os.Getenv(EnvPreserve), ",") {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		if _, set := os.LookupEnv(name); set {
+			preserved[envKey(goos, name)] = true
+		}
+	}
+	return preserved
+}
+
+// envKey normalizes a variable name for comparison: Windows treats names
+// case-insensitively, other systems do not.
+func envKey(goos, name string) string {
+	if goos == "windows" {
+		return strings.ToUpper(name)
+	}
+	return name
+}
+
+// skipFileKey reports whether an env file must not set key: the preserve
+// list itself and the preserved variables.
+func skipFileKey(goos string, preserved map[string]bool, key string) bool {
+	normalized := envKey(goos, key)
+	return normalized == envKey(goos, EnvPreserve) || preserved[normalized]
+}
 
 // LoadEnvFiles loads environment variables from .env files in order of priority.
 // For each basePath, it first tries modular .github/env/*.env files (preferred),
@@ -27,12 +131,16 @@ var (
 // a basePath, modular files load in lexicographic order and legacy files from
 // lowest to highest priority (see envFiles below). Callers passing a directory
 // hierarchy should list the farthest directory first so the nearest one wins, as
-// LoadStartupEnv does.
+// LoadStartupEnv does. Variables listed in MAGE_X_ENV_PRESERVE (see EnvPreserve)
+// that were set when the process first loaded env files are left alone in every
+// directory and file.
 //
 // A basePath whose modular files fail to load does not stop the others: every
 // basePath is processed, and the errors are returned together via errors.Join.
 // Missing legacy files are not errors.
 func LoadEnvFiles(basePaths ...string) error {
+	preserved := preservedVariables()
+
 	// Default search paths if none provided
 	if len(basePaths) == 0 {
 		cwd, err := os.Getwd()
@@ -59,7 +167,7 @@ func LoadEnvFiles(basePaths ...string) error {
 		if envDir := findEnvDir(basePath); envDir != "" {
 			// Keep going on error, so a broken directory cannot keep the others
 			// (including the nearest one, which loads last) from loading
-			if err := LoadEnvDir(envDir, isCI()); err != nil {
+			if err := loadEnvDir(envDir, isCI(), preserved); err != nil {
 				errs = append(errs, err)
 				continue
 			}
@@ -70,7 +178,7 @@ func LoadEnvFiles(basePaths ...string) error {
 		// Fall back to legacy flat-file loading
 		for _, envFile := range envFiles {
 			fullPath := filepath.Join(basePath, envFile)
-			if err := loadEnvFile(fullPath); err == nil {
+			if err := loadEnvFilePreserving(fullPath, preserved); err == nil {
 				loadedCount++
 			}
 		}
@@ -81,7 +189,14 @@ func LoadEnvFiles(basePaths ...string) error {
 
 // LoadEnvDir loads all *.env files from the given directory in lexicographic order.
 // When skipLocal is true, 99-local.env is skipped (intended for CI environments).
+// Variables listed in MAGE_X_ENV_PRESERVE (see EnvPreserve) that were set when
+// the process first loaded env files are left alone.
 func LoadEnvDir(dirPath string, skipLocal bool) error {
+	return loadEnvDir(dirPath, skipLocal, preservedVariables())
+}
+
+// loadEnvDir implements LoadEnvDir, leaving the preserved variables alone.
+func loadEnvDir(dirPath string, skipLocal bool, preserved map[string]bool) error {
 	info, err := os.Stat(dirPath)
 	if err != nil {
 		return fmt.Errorf("failed to access directory %s: %w", dirPath, err)
@@ -106,7 +221,7 @@ func LoadEnvDir(dirPath string, skipLocal bool) error {
 		if skipLocal && filepath.Base(file) == "99-local.env" {
 			continue
 		}
-		if err := loadEnvFile(file); err != nil {
+		if err := loadEnvFilePreserving(file, preserved); err != nil {
 			return fmt.Errorf("failed to load %s: %w", file, err)
 		}
 	}
@@ -202,6 +317,13 @@ func closingQuote(value string) int {
 
 // loadEnvFile loads a single env file, parsing variable expansions
 func loadEnvFile(filePath string) error {
+	return loadEnvFilePreserving(filePath, preservedVariables())
+}
+
+// loadEnvFilePreserving loads a single env file, parsing variable expansions.
+// It never sets EnvPreserve itself or a variable in preserved, and records
+// every variable it sets for LoadedFrom.
+func loadEnvFilePreserving(filePath string, preserved map[string]bool) error {
 	// #nosec G304 - filePath is constructed from known safe directories and env file names
 	file, err := os.Open(filePath)
 	if err != nil {
@@ -243,6 +365,13 @@ func loadEnvFile(filePath string) error {
 			continue
 		}
 
+		// The preserve list comes only from the process environment, and a
+		// preserved variable keeps its value; later expansions in this file
+		// then read the process value too.
+		if skipFileKey(runtime.GOOS, preserved, key) {
+			continue
+		}
+
 		// Process value: handle quotes and inline comments
 		value, expand := processValue(parts[1])
 
@@ -258,7 +387,9 @@ func loadEnvFile(filePath string) error {
 		if err := os.Setenv(key, value); err != nil {
 			// Continue on error but could log if needed
 			_ = err
+			continue
 		}
+		recordFileSource(key, filePath)
 	}
 
 	return scanner.Err()
