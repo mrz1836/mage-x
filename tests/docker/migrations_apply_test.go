@@ -28,15 +28,21 @@ const (
 	envMigrateRunner          = "MAGE_X_MIGRATE_RUNNER"
 	envMigrateRunnerContainer = "MAGE_X_MIGRATE_RUNNER_CONTAINER"
 	envMigrateRunnerLog       = "MAGE_X_MIGRATE_RUNNER_LOG"
+
+	// envMigrateRunnerNoop makes the runner exit successfully without doing
+	// anything, like a command that ignores DATABASE_URL.
+	envMigrateRunnerNoop = "MAGE_X_MIGRATE_RUNNER_NOOP"
 )
 
 // TestMigrateRunnerHelperProcess is a tiny migration tool: it applies the
 // pending db/migrations/*.sql files of its working directory, in name order,
 // to the database in DATABASE_URL, recording each in schema_migrations. It
 // runs psql inside the postgres:up container and appends one line per run to
-// the log file. It does nothing unless MAGE_X_MIGRATE_RUNNER=1.
+// the log file, including the base name of $PWD so the test can check that
+// PWD follows the working directory. It does nothing unless
+// MAGE_X_MIGRATE_RUNNER=1.
 func TestMigrateRunnerHelperProcess(t *testing.T) {
-	if os.Getenv(envMigrateRunner) != "1" {
+	if os.Getenv(envMigrateRunner) != "1" || os.Getenv(envMigrateRunnerNoop) == "1" {
 		return
 	}
 	dsn, err := url.Parse(os.Getenv("DATABASE_URL"))
@@ -68,7 +74,7 @@ func TestMigrateRunnerHelperProcess(t *testing.T) {
 
 	wd, err := os.Getwd()
 	require.NoError(t, err)
-	logLine := fmt.Sprintf("dir=%s db=%s applied=%s\n", filepath.Base(wd), db, strings.Join(ran, ","))
+	logLine := fmt.Sprintf("dir=%s pwd=%s db=%s applied=%s\n", filepath.Base(wd), filepath.Base(os.Getenv("PWD")), db, strings.Join(ran, ","))
 	logFile, err := os.OpenFile(os.Getenv(envMigrateRunnerLog), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600) //nolint:gosec // G304: test temp file
 	require.NoError(t, err)
 	_, err = logFile.WriteString(logLine)
@@ -105,13 +111,20 @@ func (r migrateRepo) git(t *testing.T, args ...string) string {
 }
 
 // dropLastCommit resets the repository to the previous commit. It runs from
-// t.Cleanup, where t.Context() is already canceled.
+// t.Cleanup.
 func (r migrateRepo) dropLastCommit(t *testing.T) {
 	t.Helper()
-	cmd := exec.CommandContext(context.Background(), "git", "reset", "-q", "--hard", "HEAD~1")
+	r.gitDetached(t, "reset", "-q", "--hard", "HEAD~1")
+}
+
+// gitDetached runs git like git, on a context that is not canceled, for use
+// in t.Cleanup, where t.Context() is already done.
+func (r migrateRepo) gitDetached(t *testing.T, args ...string) {
+	t.Helper()
+	cmd := exec.CommandContext(context.Background(), "git", args...) //nolint:gosec // G204: the test chooses every argument
 	cmd.Dir = r.dir
 	out, err := cmd.CombinedOutput()
-	require.NoErrorf(t, err, "git reset: %s", out)
+	require.NoErrorf(t, err, "git %s: %s", strings.Join(args, " "), out)
 }
 
 // commit writes the migrations and commits them.
@@ -194,15 +207,18 @@ func TestMigrationsApplyWithRealPostgres(t *testing.T) {
 	}
 	repoName := filepath.Base(cfg.RepoRoot)
 
-	t.Run("fresh and upgrade from v0.1.0 pass", func(t *testing.T) {
+	inRepo := "dir=" + repoName + "|pwd=" + repoName
+	inWorktree := "dir=tree|pwd=tree"
+
+	t.Run("fresh, upgrade from v0.1.0, and schema comparison pass", func(t *testing.T) {
 		require.NoError(t, os.WriteFile(runnerLog, nil, 0o600))
 		require.NoError(t, mage.Migrations{}.Apply())
 
 		assert.Equal(t, []string{
-			"dir=" + repoName + "|db=magex_migrate_fresh|applied=001_create_widgets.sql,002_add_color.sql",
-			"dir=tree|db=magex_migrate_upgrade|applied=001_create_widgets.sql",
-			"dir=" + repoName + "|db=magex_migrate_upgrade|applied=002_add_color.sql",
-		}, readLines(t, runnerLog), "the upgrade applies v0.1.0's migrations from a worktree, then HEAD's on top")
+			inRepo + "|db=magex_migrate_fresh|applied=001_create_widgets.sql,002_add_color.sql",
+			inWorktree + "|db=magex_migrate_upgrade|applied=001_create_widgets.sql",
+			inRepo + "|db=magex_migrate_upgrade|applied=002_add_color.sql",
+		}, readLines(t, runnerLog), "the upgrade applies v0.1.0's migrations from a worktree, with PWD there too, then HEAD's on top")
 		assert.Empty(t, scratchDatabases())
 		assert.Len(t, strings.Split(repo.git(t, "worktree", "list"), "\n"), 1, "the worktree is removed")
 
@@ -210,6 +226,7 @@ func TestMigrationsApplyWithRealPostgres(t *testing.T) {
 		require.NoError(t, readErr)
 		assert.Contains(t, string(data), "| fresh | passed |")
 		assert.Contains(t, string(data), "| upgrade from v0.1.0 | passed |")
+		assert.Contains(t, string(data), "| schema comparison | passed |")
 	})
 
 	t.Run("a broken migration fails the fresh phase", func(t *testing.T) {
@@ -219,12 +236,12 @@ func TestMigrationsApplyWithRealPostgres(t *testing.T) {
 
 		err := mage.Migrations{}.Apply()
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "migration check failed: fresh failed while running MAGE_X_MIGRATE_COMMAND")
+		assert.Equal(t, "migrations:apply: fresh failed while running MAGE_X_MIGRATE_COMMAND: exit status 1", err.Error())
 		assert.Empty(t, readLines(t, runnerLog), "the failing run logs nothing")
 		assert.Empty(t, scratchDatabases())
 	})
 
-	t.Run("editing a released migration fails only the upgrade", func(t *testing.T) {
+	t.Run("a released migration edited with a dependent migration fails the upgrade", func(t *testing.T) {
 		require.NoError(t, os.WriteFile(runnerLog, nil, 0o600))
 		repo.commit(t, "edit released migration", map[string]string{
 			"001_create_widgets.sql": "CREATE TABLE widgets (id bigint PRIMARY KEY, name text NOT NULL, size int);\n",
@@ -234,12 +251,53 @@ func TestMigrationsApplyWithRealPostgres(t *testing.T) {
 
 		err := mage.Migrations{}.Apply()
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "upgrade from v0.1.0 failed while applying HEAD's migrations on top of v0.1.0")
+		assert.Equal(t, "migrations:apply: upgrade from v0.1.0 failed while applying HEAD's migrations on top of v0.1.0: exit status 1", err.Error())
 		assert.Equal(t, []string{
-			"dir=" + repoName + "|db=magex_migrate_fresh|applied=001_create_widgets.sql,002_add_color.sql,003_index_size.sql",
-			"dir=tree|db=magex_migrate_upgrade|applied=001_create_widgets.sql",
+			inRepo + "|db=magex_migrate_fresh|applied=001_create_widgets.sql,002_add_color.sql,003_index_size.sql",
+			inWorktree + "|db=magex_migrate_upgrade|applied=001_create_widgets.sql",
 		}, readLines(t, runnerLog))
 		assert.Empty(t, scratchDatabases())
+	})
+
+	t.Run("a released migration edited on its own fails the schema comparison", func(t *testing.T) {
+		require.NoError(t, os.WriteFile(runnerLog, nil, 0o600))
+		repo.commit(t, "edit released migration", map[string]string{
+			"001_create_widgets.sql": "CREATE TABLE widgets (id bigint PRIMARY KEY, name text NOT NULL, size int);\n",
+		})
+		t.Cleanup(func() { repo.dropLastCommit(t) })
+
+		err := mage.Migrations{}.Apply()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "migrations:apply: schema comparison failed: fresh and upgraded schemas differ: a released migration was probably edited")
+		assert.Equal(t, []string{
+			inRepo + "|db=magex_migrate_fresh|applied=001_create_widgets.sql,002_add_color.sql",
+			inWorktree + "|db=magex_migrate_upgrade|applied=001_create_widgets.sql",
+			inRepo + "|db=magex_migrate_upgrade|applied=002_add_color.sql",
+		}, readLines(t, runnerLog), "the migrate tool skips the edited 001 on the upgraded database")
+		data, readErr := os.ReadFile(summary) //nolint:gosec // G304: test temp file
+		require.NoError(t, readErr)
+		assert.Contains(t, string(data), "\n-    size integer,\n", "the step summary shows the column only the fresh schema has")
+		assert.Empty(t, scratchDatabases())
+	})
+
+	t.Run("a command that ignores DATABASE_URL fails", func(t *testing.T) {
+		t.Setenv(envMigrateRunnerNoop, "1")
+
+		err := mage.Migrations{}.Apply()
+		require.Error(t, err)
+		assert.Equal(t, "migrations:apply: fresh failed while checking the scratch database: the migrate command created no tables in magex_migrate_fresh; "+
+			"MAGE_X_MIGRATE_COMMAND must apply the migrations to the database whose URL is in $DATABASE_URL", err.Error())
+		assert.Empty(t, scratchDatabases())
+	})
+
+	t.Run("a release tag on HEAD is not its own upgrade base", func(t *testing.T) {
+		require.NoError(t, os.WriteFile(runnerLog, nil, 0o600))
+		repo.git(t, "tag", "v0.2.0")
+		t.Cleanup(func() { repo.gitDetached(t, "tag", "--delete", "v0.2.0") })
+
+		require.NoError(t, mage.Migrations{}.Apply())
+		assert.Equal(t, inWorktree+"|db=magex_migrate_upgrade|applied=001_create_widgets.sql", readLines(t, runnerLog)[1],
+			"the upgrade starts from v0.1.0, below HEAD")
 	})
 
 	require.NoError(t, mage.Postgres{}.Down())

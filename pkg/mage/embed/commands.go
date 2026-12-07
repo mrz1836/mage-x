@@ -653,7 +653,8 @@ func getMigrationsCommands() []CommandDef {
 				"Settings (environment variables; see docs/CONFIGURATION.md):\n" +
 				"  MAGE_X_MIGRATION_PATHS, MAGE_X_MIGRATION_LINT_CHANGED_ONLY (default true),\n" +
 				"  MAGE_X_SQUAWK_CONFIG (default: squawk finds .squawk.toml), and\n" +
-				"  MAGE_X_SQUAWK_PG_VERSION (default: the MAGE_X_POSTGRES_IMAGE tag).",
+				"  MAGE_X_SQUAWK_PG_VERSION (default: pg_version in the squawk config, else the\n" +
+				"  tag of a postgres image in MAGE_X_POSTGRES_IMAGE).",
 			Usage: "magex migrations:lint [all=true]",
 			Examples: []string{
 				"magex migrations:lint",
@@ -663,23 +664,27 @@ func getMigrationsCommands() []CommandDef {
 		},
 		{
 			Method: "apply",
-			Desc:   "Apply migrations to scratch PostgreSQL databases, fresh and as an upgrade",
+			Desc:   "Apply migrations to scratch PostgreSQL databases, fresh and as an upgrade, and compare schemas",
 			LongDesc: "Check that the migrations apply, using MAGE_X_MIGRATE_COMMAND (required, e.g.\n" +
 				"go run ./cmd/migrate up). The command runs without a shell and receives the\n" +
 				"scratch database's URL in DATABASE_URL (MAGE_X_POSTGRES_URL_ENV).\n\n" +
-				"  fresh    recreate magex_migrate_fresh and run the command once\n" +
-				"  upgrade  recreate magex_migrate_upgrade, run the command from a temporary\n" +
-				"           worktree of the last release, then again at HEAD\n\n" +
+				"  fresh              recreate magex_migrate_fresh and run the command once\n" +
+				"  upgrade            recreate magex_migrate_upgrade, run the command from a\n" +
+				"                     temporary worktree of the last release, then again at HEAD\n" +
+				"  schema comparison  pg_dump both databases; their schemas must match, which\n" +
+				"                     catches edits to migrations that were already released\n" +
+				"Each phase also checks that the command created tables in its database.\n\n" +
 				"The upgrade starts from base=<ref>, else MAGE_X_MIGRATE_BASE_REF, else the\n" +
-				"latest vX.Y.Z tag reachable from the comparison base (or HEAD); without one it\n" +
-				"is skipped with a notice. Both scratch databases are dropped afterwards, also\n" +
-				"after a failure or interrupt. PostgreSQL must be running: magex postgres:up\n" +
-				"locally, or a service container in CI with magex postgres:setup.\n\n" +
+				"latest vX.Y.Z tag below HEAD reachable from the comparison base (or HEAD);\n" +
+				"without one it is skipped with a notice. Both scratch databases are dropped\n" +
+				"afterwards, also after a failure or interrupt. PostgreSQL must be running:\n" +
+				"magex postgres:up locally, or a service container in CI with magex postgres:setup.\n\n" +
 				"Parameters:\n" +
 				"  fresh-only=true  skip the upgrade check\n" +
 				"  base=<ref>       start the upgrade check from this branch, tag, or commit\n\n" +
 				"Settings: MAGE_X_MIGRATE_COMMAND, MAGE_X_MIGRATE_BASE_REF, MAGE_X_MIGRATE_TIMEOUT\n" +
-				"(default 10m per run), and the MAGE_X_POSTGRES_* connection settings.",
+				"(default 10m per run), MAGE_X_MIGRATE_SCHEMA_COMPARE (default true), and the\n" +
+				"MAGE_X_POSTGRES_* connection settings.",
 			Usage: "magex migrations:apply [fresh-only=true] [base=<ref>]",
 			Examples: []string{
 				"MAGE_X_MIGRATE_COMMAND='go run ./cmd/migrate up' magex migrations:apply",

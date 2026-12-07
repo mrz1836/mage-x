@@ -107,6 +107,14 @@ func lintWithOutput(t *testing.T, args ...string) (string, error) {
 	return string(out), lintErr
 }
 
+// writeSquawkConfig writes the repository's .squawk.toml for one subtest.
+func writeSquawkConfig(t *testing.T, repo lintRepo, content string) {
+	t.Helper()
+	path := filepath.Join(repo.dir, ".squawk.toml")
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+	t.Cleanup(func() { assert.NoError(t, os.Remove(path)) })
+}
+
 // requireSquawkPlatform skips the test where squawk publishes no binary.
 func requireSquawkPlatform(t *testing.T) {
 	t.Helper()
@@ -184,5 +192,42 @@ func TestMigrationsLintWithRealSquawk(t *testing.T) {
 		assert.Contains(t, out, "--config="+config)
 		assert.Contains(t, out, "--pg-version=17 (PostgreSQL version from MAGE_X_SQUAWK_PG_VERSION)")
 		assert.Contains(t, out, "squawk found no problems in 1 migration file(s)")
+	})
+
+	t.Run("excluded_paths covering every file is reported, not passed as clean", func(t *testing.T) {
+		writeSquawkConfig(t, repo, "excluded_paths = [\"db/migrations/002_index_and_type.sql\"]\n")
+
+		out, err := lintWithOutput(t)
+		require.NoError(t, err)
+		assert.Contains(t, out, "::notice::migrations:lint: squawk linted none of the 1 selected migration file(s): excluded_paths in the squawk config covers them all")
+		assert.NotContains(t, out, "no problems")
+	})
+
+	// The subtests below commit more migrations, so they run last and select
+	// their files with MAGE_X_MIGRATION_PATHS and all=true.
+	t.Run("pg_version in .squawk.toml wins over the image tag", func(t *testing.T) {
+		writeSquawkConfig(t, repo, "pg_version = \"10.0\"\n")
+		t.Setenv(mage.EnvMigrationPaths, "db/migrations/9*.sql")
+		repo.commit(t, map[string]string{"db/migrations/900_default.sql": "SET lock_timeout = '2s';\nSET statement_timeout = '5s';\n" +
+			"ALTER TABLE widgets ADD COLUMN IF NOT EXISTS created_at timestamptz DEFAULT now();\n"})
+
+		out, err := lintWithOutput(t, "all=true")
+		require.Error(t, err, "adding a column with a default rewrites the table before PostgreSQL 11")
+		assert.Contains(t, out, "(PostgreSQL version from pg_version in "+filepath.Join(repo.dir, ".squawk.toml")+")")
+		assert.NotContains(t, out, "--pg-version=")
+		assert.Contains(t, out, "[squawk/adding-field-with-default]")
+	})
+
+	t.Run("glob characters in file names lint the named file", func(t *testing.T) {
+		t.Setenv(mage.EnvMigrationPaths, "db/migrations/0003_*.sql")
+		repo.commit(t, map[string]string{
+			"db/migrations/0003_[x].sql": unsafeMigration,
+			"db/migrations/0003_x.sql":   safeMigration,
+		})
+
+		out, err := lintWithOutput(t, "all=true")
+		require.Error(t, err)
+		assert.Contains(t, out, "db/migrations/0003_[x].sql:2:1: error: [squawk/require-concurrent-index-creation]",
+			"without escaping, squawk would read 0003_[x].sql as a pattern and lint 0003_x.sql instead")
 	})
 }

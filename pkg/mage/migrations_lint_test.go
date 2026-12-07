@@ -16,8 +16,23 @@ import (
 // errLintTestFake is returned by fakes that simulate a failing dependency.
 var errLintTestFake = errors.New("fake failure")
 
-// lintTestRoot is the repository root the fake linter reports paths against.
-const lintTestRoot = "/repo"
+const (
+	// lintTestRoot is the repository root the fake linter reports paths against.
+	lintTestRoot = "/repo"
+
+	// lintTestFenceToken is the ::stop-commands:: token zeroReader produces.
+	lintTestFenceToken = "MAGEX_EOF_00000000000000000000000000000000" //nolint:gosec // G101: a fixed fence token for tests, not a credential
+)
+
+// zeroReader is an endless source of zero bytes, so fence tokens in tests
+// are predictable.
+type zeroReader struct{}
+
+// Read fills p with zeros.
+func (zeroReader) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
+}
 
 // lintTestEnv is a migrationsLinter wired to fakes, and what they recorded.
 type lintTestEnv struct {
@@ -26,7 +41,9 @@ type lintTestEnv struct {
 
 	// Inputs the fakes return.
 	matched    []string
+	sources    map[string]string
 	prefix     string
+	prefixErr  error
 	base       BaseRef
 	hasBase    bool
 	changes    []FileChange
@@ -52,6 +69,7 @@ func newLintTestEnv(t *testing.T) *lintTestEnv {
 	env := &lintTestEnv{
 		out:       &strings.Builder{},
 		matched:   []string{"db/migrations/001_init.sql", "db/migrations/002_add_index.sql"},
+		sources:   map[string]string{},
 		base:      BaseRef{Commit: strings.Repeat("a", 40), Ref: "origin/main", Source: BaseRefFromPullRequest},
 		hasBase:   true,
 		changes:   []FileChange{{Path: "db/migrations/002_add_index.sql", Status: ChangeAdded}},
@@ -59,7 +77,7 @@ func newLintTestEnv(t *testing.T) *lintTestEnv {
 	}
 	env.linter = &migrationsLinter{
 		root:       lintTestRoot,
-		pathPrefix: func(context.Context) (string, error) { return env.prefix, nil },
+		pathPrefix: func(context.Context) (string, error) { return env.prefix, env.prefixErr },
 		resolveBase: func(context.Context) (BaseRef, bool, error) {
 			env.baseResolved = true
 			return env.base, env.hasBase, nil
@@ -74,6 +92,12 @@ func newLintTestEnv(t *testing.T) *lintTestEnv {
 			assert.NotEmpty(t, patterns)
 			return env.matched, nil
 		},
+		readFile: func(rel string) ([]byte, error) {
+			if source, ok := env.sources[rel]; ok {
+				return []byte(source), nil
+			}
+			return []byte("SELECT 1;\n"), nil
+		},
 		ensureSquawk: func(context.Context) (string, error) {
 			return "/cache/magex/tools/squawk/v2.74.0/squawk", env.installErr
 		},
@@ -83,7 +107,7 @@ func newLintTestEnv(t *testing.T) *lintTestEnv {
 			assert.Equal(t, "/cache/magex/tools/squawk/v2.74.0/squawk", name)
 			return env.squawkRun, env.squawkErr
 		},
-		out: actionsOutput{out: env.out, getenv: os.Getenv},
+		out: actionsOutput{out: env.out, getenv: os.Getenv, random: zeroReader{}},
 	}
 	return env
 }
@@ -137,6 +161,12 @@ func squawkFiles(t *testing.T, args []string) []string {
 	return nil
 }
 
+// fenced returns text as fenceRepoText prints it in GitHub Actions with
+// zeroReader's token.
+func fenced(text string) string {
+	return "::stop-commands::" + lintTestFenceToken + "\n" + text + "::" + lintTestFenceToken + "::\n"
+}
+
 func TestMigrationsLintNoMatchingFilesIsConfigError(t *testing.T) {
 	env := newLintTestEnv(t)
 	env.matched = nil
@@ -179,6 +209,7 @@ func TestMigrationsLintChangedOnlyKeepsAddedAndModified(t *testing.T) {
 	assert.Contains(t, out, "Linting 2 migration file(s):\n  db/migrations/002_add_index.sql\n  db/migrations/003_alter.sql\n")
 	assert.NotContains(t, out, "001_init.sql")
 	assert.NotContains(t, out, "000_dropped.sql")
+	assert.NotContains(t, out, "::stop-commands::", "fences are only for GitHub Actions")
 }
 
 func TestMigrationsLintChangedOnlyDropsDeletedMigrations(t *testing.T) {
@@ -202,6 +233,15 @@ func TestMigrationsLintChangedOnlyMapsSubdirectoryPaths(t *testing.T) {
 
 	require.NoError(t, env.linter.lint(t.Context(), lintTestConfig(), migrationsLintOptions{}))
 	assert.Equal(t, []string{"db/migrations/002_add_index.sql"}, squawkFiles(t, env.squawkArgs))
+}
+
+func TestMigrationsLintChangedOnlyNeedsTheRepositoryPrefix(t *testing.T) {
+	env := newLintTestEnv(t)
+	env.prefixErr = errLintTestFake
+
+	err := env.linter.lint(t.Context(), lintTestConfig(), migrationsLintOptions{})
+	require.ErrorIs(t, err, errLintTestFake, "comparing against a base without the prefix would silently select nothing")
+	assert.Zero(t, env.squawkCalls)
 }
 
 func TestMigrationsLintWithoutBaseLintsEverything(t *testing.T) {
@@ -240,6 +280,14 @@ func TestMigrationsLintEverythingWithoutComparing(t *testing.T) {
 			assert.Contains(t, env.out.String(), tt.message)
 		})
 	}
+}
+
+func TestMigrationsLintOutsideGitStillLintsEverything(t *testing.T) {
+	env := newLintTestEnv(t)
+	env.prefixErr = errLintTestFake
+
+	require.NoError(t, env.linter.lint(t.Context(), lintTestConfig(), migrationsLintOptions{all: true}))
+	assert.Equal(t, env.matched, squawkFiles(t, env.squawkArgs))
 }
 
 func TestMigrationsLintNothingChangedPassesWithNotice(t *testing.T) {
@@ -294,10 +342,22 @@ func TestMigrationsLintRunsSquawkWithJSONConfigAndPGVersion(t *testing.T) {
 	require.NoError(t, env.linter.lint(t.Context(), cfg, migrationsLintOptions{}))
 	assert.Equal(t, lintTestRoot, env.squawkDir)
 	assert.Equal(t, []string{
-		"--reporter=json", "--config=/repo/config/.squawk.toml", "--pg-version=18.7", "--", "db/migrations/002_add_index.sql",
+		"--reporter=json", "--no-error-on-unmatched-pattern", "--config=/repo/config/.squawk.toml", "--pg-version=18.7",
+		"--", "db/migrations/002_add_index.sql",
 	}, env.squawkArgs)
 	assert.Contains(t, env.out.String(),
-		"migrations:lint: running squawk --reporter=json --config=/repo/config/.squawk.toml --pg-version=18.7 (PostgreSQL version from the MAGE_X_POSTGRES_IMAGE tag)\n")
+		"migrations:lint: running squawk --reporter=json --no-error-on-unmatched-pattern --config=/repo/config/.squawk.toml --pg-version=18.7 (PostgreSQL version from the MAGE_X_POSTGRES_IMAGE tag)\n")
+}
+
+func TestMigrationsLintPGVersionFromConfigPassesNoFlag(t *testing.T) {
+	env := newLintTestEnv(t)
+	cfg := lintTestConfig()
+	cfg.pgVersion = squawkPGVersion{source: "pg_version in /repo/.squawk.toml"}
+
+	require.NoError(t, env.linter.lint(t.Context(), cfg, migrationsLintOptions{}))
+	assert.Equal(t, []string{"--reporter=json", "--no-error-on-unmatched-pattern", "--", "db/migrations/002_add_index.sql"}, env.squawkArgs)
+	assert.Contains(t, env.out.String(),
+		"migrations:lint: running squawk --reporter=json --no-error-on-unmatched-pattern (PostgreSQL version from pg_version in /repo/.squawk.toml)\n")
 }
 
 func TestMigrationsLintOmitsUnsetFlagsAndPrintsWarnings(t *testing.T) {
@@ -307,10 +367,62 @@ func TestMigrationsLintOmitsUnsetFlagsAndPrintsWarnings(t *testing.T) {
 	cfg.warnings = []string{"MAGE_X_POSTGRES_IMAGE=postgres:latest has no PostgreSQL version in its tag"}
 
 	require.NoError(t, env.linter.lint(t.Context(), cfg, migrationsLintOptions{}))
-	assert.Equal(t, []string{"--reporter=json", "--", "db/migrations/002_add_index.sql"}, env.squawkArgs)
+	assert.Equal(t, []string{"--reporter=json", "--no-error-on-unmatched-pattern", "--", "db/migrations/002_add_index.sql"}, env.squawkArgs)
 	out := env.out.String()
 	assert.Contains(t, out, "warning: [migrations:lint] MAGE_X_POSTGRES_IMAGE=postgres:latest has no PostgreSQL version in its tag\n")
-	assert.Contains(t, out, "migrations:lint: running squawk --reporter=json\n")
+	assert.Contains(t, out, "migrations:lint: running squawk --reporter=json --no-error-on-unmatched-pattern\n")
+}
+
+func TestMigrationsLintEscapesGlobCharactersInPaths(t *testing.T) {
+	env := newLintTestEnv(t)
+	env.matched = []string{"db/migrations/0003_[x]_bracket.sql", "db/migrations/0004_what?*.sql"}
+
+	require.NoError(t, env.linter.lint(t.Context(), lintTestConfig(), migrationsLintOptions{all: true}))
+	assert.Equal(t, []string{"db/migrations/0003_[[]x[]]_bracket.sql", "db/migrations/0004_what[?][*].sql"}, squawkFiles(t, env.squawkArgs),
+		"squawk expands its path arguments as globs")
+	assert.Contains(t, env.out.String(), "  db/migrations/0003_[x]_bracket.sql\n", "the list shows the real names")
+}
+
+func TestSquawkPathPattern(t *testing.T) {
+	assert.Equal(t, "db/plain-name_1.sql", squawkPathPattern("db/plain-name_1.sql"))
+	assert.Equal(t, "db/[[]a[]][*][?]{b,c}!.sql", squawkPathPattern("db/[a]*?{b,c}!.sql"), "squawk treats braces and ! literally")
+}
+
+func TestMigrationsLintRejectsUnusableFiles(t *testing.T) {
+	tests := []struct {
+		name    string
+		file    string
+		source  string
+		wantErr string
+	}{
+		{name: "newline in name", file: "db/migrations/002\n::error::x.sql", wantErr: `"db/migrations/002\n::error::x.sql" contains control characters`},
+		{name: "shell metacharacter in name", file: "db/migrations/002;x.sql", wantErr: "contains characters magex does not pass to tools"},
+		{name: "not UTF-8", file: "db/migrations/002_latin1.sql", source: "SELECT 'caf\xe9';\n", wantErr: "db/migrations/002_latin1.sql is not valid UTF-8"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env := newLintTestEnv(t)
+			env.matched = []string{tt.file}
+			if tt.source != "" {
+				env.sources[tt.file] = tt.source
+			}
+
+			err := env.linter.lint(t.Context(), lintTestConfig(), migrationsLintOptions{all: true})
+			require.ErrorIs(t, err, errMigrationsFileInvalid)
+			assert.Contains(t, err.Error(), tt.wantErr)
+			assert.Zero(t, env.squawkCalls)
+			assert.NotContains(t, env.out.String(), "Linting")
+		})
+	}
+
+	t.Run("unreadable file", func(t *testing.T) {
+		env := newLintTestEnv(t)
+		env.linter.readFile = func(string) ([]byte, error) { return nil, errLintTestFake }
+
+		err := env.linter.lint(t.Context(), lintTestConfig(), migrationsLintOptions{all: true})
+		require.ErrorIs(t, err, errLintTestFake)
+		require.ErrorIs(t, err, errMigrationsFileInvalid)
+	})
 }
 
 func TestMigrationsLintSafeMigrationPasses(t *testing.T) {
@@ -319,10 +431,28 @@ func TestMigrationsLintSafeMigrationPasses(t *testing.T) {
 	env.squawkRun = capturedRun{stdout: squawkSample(t, "safe.json")}
 
 	require.NoError(t, env.linter.lint(t.Context(), lintTestConfig(), migrationsLintOptions{}))
+	assert.Contains(t, env.out.String(), fenced("Linting 1 migration file(s):\n  db/migrations/002_add_index.sql\n"))
 	assert.Contains(t, env.out.String(), "migrations:lint: squawk found no problems in 1 migration file(s)\n")
 	assert.NotContains(t, env.out.String(), "::error")
 	assert.Equal(t,
 		"### Migration lint (squawk)\n\nNo problems in 1 migration file(s) added or modified since aaaaaaaaaaaa (origin/main via pull_request).\n",
+		readSummary(t, summary))
+}
+
+func TestMigrationsLintReportsWhenTheConfigExcludesEveryFile(t *testing.T) {
+	env := newLintTestEnv(t)
+	summary := enableGitHubOutput(t)
+	env.squawkRun = capturedRun{
+		stdout: "[]\n",
+		stderr: `Failed to find files for provided patterns: ["db/migrations/002_add_index.sql"]` + "\n",
+	}
+
+	require.NoError(t, env.linter.lint(t.Context(), lintTestConfig(), migrationsLintOptions{}))
+	assert.Contains(t, env.out.String(),
+		"::notice::migrations:lint: squawk linted none of the 1 selected migration file(s): excluded_paths in the squawk config covers them all\n")
+	assert.NotContains(t, env.out.String(), "no problems")
+	assert.Equal(t,
+		"### Migration lint (squawk)\n\nSkipped: squawk linted none of the 1 selected migration file(s): excluded_paths in the squawk config covers them all.\n",
 		readSummary(t, summary))
 }
 
@@ -331,6 +461,7 @@ func TestMigrationsLintReportsViolationsAsAnnotations(t *testing.T) {
 	summary := enableGitHubOutput(t)
 	env.matched = []string{"db/migrations/002_unsafe.sql"}
 	env.changes = []FileChange{{Path: "db/migrations/002_unsafe.sql", Status: ChangeAdded}}
+	env.sources["db/migrations/002_unsafe.sql"] = squawkSample(t, "unsafe.sql")
 	env.squawkRun = capturedRun{stdout: squawkSample(t, "unsafe.json"), exitCode: 1}
 
 	err := env.linter.lint(t.Context(), lintTestConfig(), migrationsLintOptions{})
@@ -349,8 +480,12 @@ func TestMigrationsLintReportsViolationsAsAnnotations(t *testing.T) {
 		"%0Adocs: https://squawkhq.com/docs/changing-column-type\n")
 	assert.Equal(t, 7, strings.Count(out, "::error "))
 
-	// The readable list is printed in CI too.
-	assert.Contains(t, out, "db/migrations/002_unsafe.sql:2:1: error: [squawk/require-concurrent-index-creation] during normal index creation")
+	// The readable list is printed in CI too, fenced, before the annotations.
+	readable := "db/migrations/002_unsafe.sql:2:1: error: [squawk/require-concurrent-index-creation] during normal index creation"
+	assert.Contains(t, out, readable)
+	assert.Equal(t, 2, strings.Count(out, "::stop-commands::"+lintTestFenceToken+"\n"), "the file list and the violations are fenced")
+	assert.Less(t, strings.Index(out, readable), strings.LastIndex(out, "::"+lintTestFenceToken+"::"))
+	assert.Greater(t, strings.Index(out, "::error "), strings.LastIndex(out, "::"+lintTestFenceToken+"::"), "annotations come after the fence")
 	assert.Contains(t, out, "migrations:lint: squawk found 7 problem(s) in 1 migration file(s)\n")
 
 	table := readSummary(t, summary)
@@ -358,7 +493,19 @@ func TestMigrationsLintReportsViolationsAsAnnotations(t *testing.T) {
 	assert.Contains(t, table, "| File | Line | Rule | Message |\n| --- | --- | --- | --- |\n")
 	assert.Contains(t, table, "| db/migrations/002_unsafe.sql | 2 | require-concurrent-index-creation | "+
 		"during normal index creation, table updates are blocked, but reads are still allowed<br>help: use `concurrently` to avoid blocking writes |\n")
-	assert.Contains(t, table, "| db/migrations/002_unsafe.sql | 4 | changing-column-type | ")
+	assert.Contains(t, table, "| db/migrations/002_unsafe.sql | 4 | changing-column-type | changing a column type rewrites the table under an `access exclusive` lock"+
+		"<br>note: the lock blocks reads and writes while the table is rewritten, and the new type may break other clients reading from the table |\n",
+		"the summary carries squawk's note as well as its help")
+}
+
+func TestMigrationsLintFencesCraftedFileNames(t *testing.T) {
+	env := newLintTestEnv(t)
+	enableGitHubOutput(t)
+	env.matched = []string{"::error::owned.sql"}
+
+	require.NoError(t, env.linter.lint(t.Context(), lintTestConfig(), migrationsLintOptions{all: true}))
+	assert.Contains(t, env.out.String(), fenced("Linting 1 migration file(s):\n  ::error::owned.sql\n"),
+		"a file name that looks like a workflow command is printed only inside a ::stop-commands:: fence")
 }
 
 func TestMigrationsLintPrintsReadableViolationsLocally(t *testing.T) {
@@ -371,15 +518,43 @@ func TestMigrationsLintPrintsReadableViolationsLocally(t *testing.T) {
 	require.ErrorIs(t, err, errMigrationsViolations)
 
 	out := env.out.String()
-	assert.NotContains(t, out, "::error", "workflow commands are only for GitHub Actions")
+	assert.NotContains(t, out, "::", "workflow commands and fences are only for GitHub Actions")
 	assert.Contains(t, out, "db/migrations/005_broken.sql:1:14: error: [squawk/syntax-error] expected path name\n"+
 		"    docs: https://squawkhq.com/docs/syntax-error\n")
 	assert.Contains(t, out, "migrations:lint: squawk found 3 problem(s) in 1 migration file(s)\n")
 }
 
-func TestMigrationsLintAnnotationPathsIncludeSubdirectory(t *testing.T) {
+func TestMigrationsLintReportsCharacterColumns(t *testing.T) {
 	env := newLintTestEnv(t)
 	enableGitHubOutput(t)
+	env.matched = []string{"db/migrations/002_utf8.sql"}
+	env.changes = []FileChange{{Path: "db/migrations/002_utf8.sql", Status: ChangeAdded}}
+	// "é" is two bytes, so squawk's byte column 18 is character column 17.
+	env.sources["db/migrations/002_utf8.sql"] = "-- é\nSELECT 'héllo';  CREATE INDEX u_idx ON u (y);\n"
+	env.squawkRun = capturedRun{
+		stdout:   `[{"file":"db/migrations/002_utf8.sql","line":1,"column":18,"level":"Warning","message":"m","rule_name":"require-concurrent-index-creation"}]`,
+		exitCode: 1,
+	}
+
+	require.ErrorIs(t, env.linter.lint(t.Context(), lintTestConfig(), migrationsLintOptions{}), errMigrationsViolations)
+	assert.Contains(t, env.out.String(), "db/migrations/002_utf8.sql:2:18: error:")
+	assert.Contains(t, env.out.String(), "::error file=db/migrations/002_utf8.sql,line=2,col=18,")
+}
+
+func TestCharacterColumn(t *testing.T) {
+	source := []byte("ab\nhéllo world\r\nlast")
+	assert.Equal(t, 0, characterColumn(source, 0, 0))
+	assert.Equal(t, 6, characterColumn(source, 1, 7), "é is two bytes")
+	assert.Equal(t, 4, characterColumn(source, 2, 4))
+	assert.Equal(t, 99, characterColumn(source, 1, 99), "out of range is returned unchanged")
+	assert.Equal(t, 3, characterColumn(source, 7, 3), "a missing line is returned unchanged")
+	assert.Equal(t, 5, characterColumn(nil, 0, 5), "an unknown file is returned unchanged")
+	assert.Equal(t, -1, characterColumn(source, 0, -1))
+}
+
+func TestMigrationsLintAnnotationPathsIncludeSubdirectory(t *testing.T) {
+	env := newLintTestEnv(t)
+	summary := enableGitHubOutput(t)
 	env.prefix = "services/api/"
 	env.matched = []string{"db/migrations/002_unsafe.sql"}
 	env.changes = []FileChange{{Path: "services/api/db/migrations/002_unsafe.sql", Status: ChangeAdded}}
@@ -388,6 +563,19 @@ func TestMigrationsLintAnnotationPathsIncludeSubdirectory(t *testing.T) {
 	require.ErrorIs(t, env.linter.lint(t.Context(), lintTestConfig(), migrationsLintOptions{}), errMigrationsViolations)
 	assert.Contains(t, env.out.String(), "::error file=services/api/db/migrations/002_unsafe.sql,line=2,col=1,")
 	assert.Contains(t, env.out.String(), "\ndb/migrations/002_unsafe.sql:2:1: error:", "local paths stay relative to the working directory")
+	assert.Contains(t, readSummary(t, summary), "| services/api/db/migrations/002_unsafe.sql | 2 |", "the summary uses repository paths like the annotations")
+}
+
+func TestMigrationsLintSummaryIsCapped(t *testing.T) {
+	violations := make([]squawkViolation, maxLintSummaryRows+5)
+	for i := range violations {
+		violations[i] = squawkViolation{File: "db/m.sql", Line: i, RuleName: "prefer-robust-stmts", Message: "m"}
+	}
+
+	summary := migrationsLintSummary(migrationSelection{files: []string{"db/m.sql"}}, violations, "")
+	assert.Equal(t, maxLintSummaryRows, strings.Count(summary, "| db/m.sql |"))
+	assert.Contains(t, summary, "\n…and 5 more; see the job log for every problem.\n")
+	assert.Contains(t, summary, "205 problem(s) in 1 migration file(s).")
 }
 
 func TestMigrationsLintSquawkErrors(t *testing.T) {
@@ -434,10 +622,11 @@ func TestMigrationsLintSquawkErrors(t *testing.T) {
 func TestParseSquawkRun(t *testing.T) {
 	unsafe := squawkSample(t, "unsafe.json")
 	tests := []struct {
-		name      string
-		run       capturedRun
-		wantRules []string
-		wantErr   string
+		name        string
+		run         capturedRun
+		wantRules   []string
+		wantNothing bool
+		wantErr     string
 	}{
 		{name: "safe migration", run: capturedRun{stdout: squawkSample(t, "safe.json")}},
 		{
@@ -454,7 +643,12 @@ func TestParseSquawkRun(t *testing.T) {
 			wantRules: []string{"syntax-error", "syntax-error", "syntax-error"},
 		},
 		{
-			name:    "missing file",
+			name:        "every file excluded by the config",
+			run:         capturedRun{stdout: "[]\n", stderr: `Failed to find files for provided patterns: ["db/a.sql"]` + "\n"},
+			wantNothing: true,
+		},
+		{
+			name:    "missing file without the unmatched-pattern flag",
 			run:     capturedRun{stderr: `Failed to find files for provided patterns: ["db/migrations/nope.sql"]` + "\n", exitCode: 1},
 			wantErr: `squawk exited with status 1: Failed to find files for provided patterns`,
 		},
@@ -463,6 +657,11 @@ func TestParseSquawkRun(t *testing.T) {
 			run:     capturedRun{stderr: "error: invalid value 'abc' for '--pg-version <PG_VERSION>'\n", exitCode: 2},
 			wantErr: "squawk exited with status 2: error: invalid value 'abc'",
 		},
+		{
+			name:    "not UTF-8",
+			run:     capturedRun{stderr: "Error: stream did not contain valid UTF-8\n", exitCode: 1},
+			wantErr: "squawk exited with status 1: Error: stream did not contain valid UTF-8",
+		},
 		{name: "violations exit code with no violations", run: capturedRun{stdout: "[]", exitCode: 1}, wantErr: "squawk exited with status 1: []"},
 		{name: "violations with an unexpected exit code", run: capturedRun{stdout: unsafe, exitCode: 3}, wantErr: "squawk exited with status 3"},
 		{name: "success without JSON", run: capturedRun{stdout: "all good\n"}, wantErr: "unreadable JSON output"},
@@ -470,15 +669,16 @@ func TestParseSquawkRun(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			violations, err := parseSquawkRun(tt.run)
+			result, err := parseSquawkRun(tt.run)
 			if tt.wantErr != "" {
 				require.ErrorIs(t, err, errMigrationsSquawkFailed)
 				assert.Contains(t, err.Error(), tt.wantErr)
 				return
 			}
 			require.NoError(t, err)
-			rules := make([]string, 0, len(violations))
-			for _, v := range violations {
+			assert.Equal(t, tt.wantNothing, result.nothingLinted)
+			rules := make([]string, 0, len(result.violations))
+			for _, v := range result.violations {
 				rules = append(rules, v.RuleName)
 			}
 			if len(tt.wantRules) == 0 {
@@ -567,17 +767,12 @@ func TestGitPathPrefix(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestMigrationsLintOutsideGitStillLintsEverything(t *testing.T) {
-	env := newLintTestEnv(t)
-	env.linter.pathPrefix = func(context.Context) (string, error) { return "", errLintTestFake }
-
-	require.NoError(t, env.linter.lint(t.Context(), lintTestConfig(), migrationsLintOptions{all: true}))
-	assert.Equal(t, env.matched, squawkFiles(t, env.squawkArgs))
-}
-
 func TestNewMigrationsLinterWiresRealDependencies(t *testing.T) {
-	linter := newMigrationsLinter(lintTestRoot)
-	assert.Equal(t, lintTestRoot, linter.root)
+	root := t.TempDir()
+	pgWriteFile(t, root, "db/migrations/001.sql", "SELECT 1;\n")
+
+	linter := newMigrationsLinter(root)
+	assert.Equal(t, root, linter.root)
 	assert.NotNil(t, linter.pathPrefix)
 	assert.NotNil(t, linter.resolveBase)
 	assert.NotNil(t, linter.changedFiles)
@@ -585,4 +780,8 @@ func TestNewMigrationsLinterWiresRealDependencies(t *testing.T) {
 	assert.NotNil(t, linter.ensureSquawk)
 	assert.NotNil(t, linter.runTool)
 	assert.Equal(t, os.Stdout, linter.out.out)
+
+	data, err := linter.readFile("db/migrations/001.sql")
+	require.NoError(t, err)
+	assert.Equal(t, "SELECT 1;\n", string(data), "files are read relative to the root")
 }

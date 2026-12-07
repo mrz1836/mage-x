@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	osexec "os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -27,6 +28,17 @@ const (
 	// applyTestHelperEnv makes TestMigrationsApplyHelperProcess act as a
 	// migrate command for the real RunConfiguredCommand test.
 	applyTestHelperEnv = "MAGE_X_MIGRATE_TEST_HELPER"
+
+	// applyTestSchema is a schema dump both fake databases return by default.
+	applyTestSchema = "--\n-- PostgreSQL database dump\n--\n\n\\restrict KEY\nSET lock_timeout = 0;\n" +
+		"CREATE TABLE public.widgets (\n    id bigint NOT NULL\n);\n\n\\unrestrict KEY\n"
+)
+
+// Commits the fake resolveCommit returns.
+var (
+	applyTestHead   = strings.Repeat("h", 40)
+	applyTestParent = strings.Repeat("p", 40)
+	applyTestOther  = strings.Repeat("c", 40)
 )
 
 // applyTestEnv is a migrationsApplier wired to fakes, and what they recorded.
@@ -40,6 +52,8 @@ type applyTestEnv struct {
 	base    BaseRef
 	hasBase bool
 	tag     string
+	tables  map[string]int
+	schemas map[string]string
 
 	// failRun fails the run with this 1-based index; failDrop fails every
 	// drop after the first run.
@@ -49,7 +63,7 @@ type applyTestEnv struct {
 	failRemove   bool
 
 	// What the fakes saw, in order: "dial", "drop <db>", "create <db>",
-	// "worktree <ref>", and "run <dir> <db>".
+	// "worktree <ref>", "run <dir> <db>", "tables <db>", and "dump <db>".
 	calls    []string
 	commands []ConfiguredCommand
 	tagFrom  string
@@ -57,16 +71,19 @@ type applyTestEnv struct {
 }
 
 // newApplyTestEnv returns an applier whose server is reachable, whose latest
-// release tag is v0.1.0, and whose migrate command succeeds.
+// release tag below HEAD is v0.1.0, whose migrate command succeeds and
+// creates tables, and whose fresh and upgraded schemas match.
 func newApplyTestEnv(t *testing.T) *applyTestEnv {
 	t.Helper()
 	t.Setenv(envGitHubActions, "")
 	t.Setenv(envGitHubStepSummary, "")
 
 	env := &applyTestEnv{
-		out: &strings.Builder{},
-		cfg: migrateApplyConfig{command: "go run ./cmd/migrate up", timeout: 3 * time.Minute},
-		tag: "v0.1.0",
+		out:     &strings.Builder{},
+		cfg:     migrateApplyConfig{command: "go run ./cmd/migrate up", timeout: 3 * time.Minute, schemaCompare: true},
+		tag:     "v0.1.0",
+		tables:  map[string]int{MigrateFreshDatabase: 2, MigrateUpgradeDatabase: 2},
+		schemas: map[string]string{MigrateFreshDatabase: applyTestSchema, MigrateUpgradeDatabase: applyTestSchema},
 	}
 	pg := PostgresConfig{
 		Database: "test", User: "test", Password: "test", Port: 5432, URLEnv: DefaultPostgresURLEnv,
@@ -95,6 +112,14 @@ func newApplyTestEnv(t *testing.T) *applyTestEnv {
 			}
 			return nil
 		},
+		countTables: func(_ context.Context, _ PostgresConfig, db string) (int, error) {
+			env.calls = append(env.calls, "tables "+db)
+			return env.tables[db], nil
+		},
+		dumpSchema: func(_ context.Context, _ PostgresConfig, db string) (string, error) {
+			env.calls = append(env.calls, "dump "+db)
+			return env.schemas[db], nil
+		},
 		runCommand: func(_ context.Context, cmd ConfiguredCommand) error {
 			env.runs++
 			env.commands = append(env.commands, cmd)
@@ -108,7 +133,13 @@ func newApplyTestEnv(t *testing.T) *applyTestEnv {
 		pathPrefix:  func(context.Context) (string, error) { return env.prefix, nil },
 		resolveBase: func(context.Context) (BaseRef, bool, error) { return env.base, env.hasBase, nil },
 		resolveCommit: func(_ context.Context, ref string) (string, error) {
-			return strings.Repeat("c", 40), nil
+			switch ref {
+			case migrateHEAD:
+				return applyTestHead, nil
+			case migrateHEAD + "^":
+				return applyTestParent, nil
+			}
+			return applyTestOther, nil
 		},
 		latestTag: func(_ context.Context, ref string) (string, bool, error) {
 			env.tagFrom = ref
@@ -129,7 +160,7 @@ func newApplyTestEnv(t *testing.T) *applyTestEnv {
 			clock = clock.Add(1500 * time.Millisecond)
 			return clock
 		},
-		out:    actionsOutput{out: env.out, getenv: os.Getenv},
+		out:    actionsOutput{out: env.out, getenv: os.Getenv, random: zeroReader{}},
 		stderr: env.out,
 	}
 	return env
@@ -140,22 +171,27 @@ func (e *applyTestEnv) run(ctx context.Context) error {
 	return e.applier.apply(ctx, e.cfg)
 }
 
-func TestMigrationsApplyFreshAndUpgradeSucceed(t *testing.T) {
+// applyTestSuccessCalls are the calls of a run in which every phase passes.
+func applyTestSuccessCalls() []string {
+	return []string{
+		"dial",
+		"drop magex_migrate_fresh", "create magex_migrate_fresh",
+		"run /repo magex_migrate_fresh", "tables magex_migrate_fresh",
+		"drop magex_migrate_upgrade", "create magex_migrate_upgrade",
+		"worktree v0.1.0",
+		"run /tmp/magex-worktree-1/tree magex_migrate_upgrade",
+		"run /repo magex_migrate_upgrade", "tables magex_migrate_upgrade",
+		"dump magex_migrate_fresh", "dump magex_migrate_upgrade",
+		"drop magex_migrate_fresh", "drop magex_migrate_upgrade",
+	}
+}
+
+func TestMigrationsApplyFreshUpgradeAndSchemaSucceed(t *testing.T) {
 	env := newApplyTestEnv(t)
 	summary := enableGitHubOutput(t)
 
 	require.NoError(t, env.run(t.Context()))
-	assert.Equal(t, []string{
-		"dial",
-		"drop magex_migrate_fresh", "create magex_migrate_fresh",
-		"run /repo magex_migrate_fresh",
-		"drop magex_migrate_upgrade", "create magex_migrate_upgrade",
-		"worktree v0.1.0",
-		"run /tmp/magex-worktree-1/tree magex_migrate_upgrade",
-		"run /repo magex_migrate_upgrade",
-		"drop magex_migrate_fresh", "drop magex_migrate_upgrade",
-	}, env.calls)
-	assert.Equal(t, migrateHEAD, env.tagFrom, "without a base the tag is searched from HEAD")
+	assert.Equal(t, applyTestSuccessCalls(), env.calls)
 
 	out := env.out.String()
 	assert.Contains(t, out, "migrations:apply: upgrade check starts from v0.1.0, the latest release tag reachable from HEAD\n")
@@ -167,13 +203,16 @@ func TestMigrationsApplyFreshAndUpgradeSucceed(t *testing.T) {
 	assert.Contains(t, out, "migrations:apply: running `go run ./cmd/migrate up` at v0.1.0 in /tmp/magex-worktree-1/tree with DATABASE_URL set to database magex_migrate_upgrade\n")
 	assert.Contains(t, out, "migrations:apply: step 2/2: HEAD's migrations on top of v0.1.0\n")
 	assert.Contains(t, out, "migrations:apply: upgrade from v0.1.0 passed in 1.5s\n")
+	assert.Contains(t, out, "migrations:apply: === schema comparison: the fresh and upgraded schemas must match ===\n")
+	assert.Contains(t, out, "migrations:apply: schema comparison passed in 1.5s\n")
 	assert.Contains(t, out, "migrations:apply: Phase                Result    Duration\n"+
 		"migrations:apply: fresh                passed    1.5s\n"+
-		"migrations:apply: upgrade from v0.1.0  passed    1.5s\n")
+		"migrations:apply: upgrade from v0.1.0  passed    1.5s\n"+
+		"migrations:apply: schema comparison    passed    1.5s\n")
 	assert.Contains(t, out, "migrations:apply: dropped scratch database(s) magex_migrate_fresh, magex_migrate_upgrade\n")
 
 	assert.Equal(t, "### Migration apply\n\n| Phase | Result | Duration |\n| --- | --- | --- |\n"+
-		"| fresh | passed | 1.5s |\n| upgrade from v0.1.0 | passed | 1.5s |\n", readSummary(t, summary))
+		"| fresh | passed | 1.5s |\n| upgrade from v0.1.0 | passed | 1.5s |\n| schema comparison | passed | 1.5s |\n", readSummary(t, summary))
 }
 
 func TestMigrationsApplySetsDatabaseURLOnlyForTheCommand(t *testing.T) {
@@ -236,48 +275,102 @@ func TestMigrationsApplyFreshFailureStopsAndCleansUp(t *testing.T) {
 	err := env.run(t.Context())
 	require.ErrorIs(t, err, errMigratePhaseFailed)
 	require.ErrorIs(t, err, errApplyTestFake)
-	assert.Contains(t, err.Error(), "migrations:apply: migration check failed: fresh failed while running MAGE_X_MIGRATE_COMMAND: ")
+	assert.Equal(t, `migrations:apply: fresh failed while running MAGE_X_MIGRATE_COMMAND: MAGE_X_MIGRATE_COMMAND command "go" failed: fake failure`,
+		err.Error())
 	assert.Equal(t, []string{
 		"dial", "drop magex_migrate_fresh", "create magex_migrate_fresh", "run /repo magex_migrate_fresh",
 		"drop magex_migrate_fresh",
 	}, env.calls)
 
 	out := env.out.String()
-	assert.Contains(t, out, "migrations:apply: fresh failed after 1.5s while running MAGE_X_MIGRATE_COMMAND\n")
-	assert.Contains(t, out, "migrations:apply: upgrade  not run   -\n")
-	assert.Contains(t, readSummary(t, summary), "| fresh | failed: running MAGE_X_MIGRATE_COMMAND | 1.5s |\n| upgrade | not run: the fresh phase failed | - |\n")
+	assert.Contains(t, out, "migrations:apply: fresh failed while running MAGE_X_MIGRATE_COMMAND: ")
+	assert.Contains(t, out, "(after 1.5s)\n")
+	assert.Contains(t, out, "migrations:apply: upgrade            not run   -\n")
+	assert.Contains(t, out, "migrations:apply: schema comparison  not run   -\n")
+	assert.Contains(t, readSummary(t, summary), "| upgrade | not run: the fresh phase failed | - |\n| schema comparison | not run: an earlier phase failed | - |\n")
+}
+
+func TestMigrationsApplyFailureMessagesAreOneSentence(t *testing.T) {
+	env := newApplyTestEnv(t)
+	commandErr := fmt.Errorf("MAGE_X_MIGRATE_COMMAND command %q failed: %w", "go", exitError(t, 1))
+	env.applier.runCommand = func(context.Context, ConfiguredCommand) error { return commandErr }
+
+	err := env.run(t.Context())
+	require.ErrorIs(t, err, errMigratePhaseFailed)
+	assert.Equal(t, "migrations:apply: fresh failed while running MAGE_X_MIGRATE_COMMAND: exit status 1", err.Error())
+	var exitErr *osexec.ExitError
+	require.ErrorAs(t, err, &exitErr, "the command's error stays reachable")
+}
+
+// exitError returns a real *exec.ExitError with the given exit status.
+func exitError(t *testing.T, code int) error {
+	t.Helper()
+	isolateGitTestEnv(t)
+	cmd := osexec.CommandContext(t.Context(), "git", "rev-parse", "--verify", "--quiet", "no-such-ref-for-exit-status") //nolint:gosec // G204: fixed git command
+	cmd.Dir = t.TempDir()
+	err := cmd.Run()
+	var exitErr *osexec.ExitError
+	require.ErrorAs(t, err, &exitErr)
+	if exitErr.ExitCode() != code {
+		t.Skipf("git exited %d, not %d", exitErr.ExitCode(), code)
+	}
+	return err
+}
+
+func TestMigrateFailureReason(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{name: "timeout", err: fmt.Errorf("x: %w", context.DeadlineExceeded), want: "timed out after 2m0s (raise MAGE_X_MIGRATE_TIMEOUT)"},
+		{name: "canceled", err: fmt.Errorf("x: %w", context.Canceled), want: "canceled"},
+		{name: "missing executable", err: fmt.Errorf("x: %w", &osexec.Error{Name: "goo", Err: osexec.ErrNotFound}), want: "executable not found"},
+		{name: "other", err: errApplyTestFake, want: "fake failure"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, migrateFailureReason(tt.err, 2*time.Minute))
+		})
+	}
 }
 
 func TestMigrationsApplyUpgradeFailures(t *testing.T) {
 	tests := []struct {
 		name      string
 		setup     func(env *applyTestEnv)
-		wantStep  string
+		wantErr   string
 		wantCalls int
 	}{
 		{
 			name:      "old migrations fail",
 			setup:     func(env *applyTestEnv) { env.failRun = 2 },
-			wantStep:  "upgrade from v0.1.0 failed while applying the migrations of v0.1.0: ",
-			wantCalls: 8,
+			wantErr:   "migrations:apply: upgrade from v0.1.0 failed while applying the migrations of v0.1.0: ",
+			wantCalls: 9,
 		},
 		{
 			name:      "HEAD migrations fail on the old schema",
 			setup:     func(env *applyTestEnv) { env.failRun = 3 },
-			wantStep:  "upgrade from v0.1.0 failed while applying HEAD's migrations on top of v0.1.0: ",
-			wantCalls: 9,
+			wantErr:   "migrations:apply: upgrade from v0.1.0 failed while applying HEAD's migrations on top of v0.1.0: ",
+			wantCalls: 10,
 		},
 		{
 			name:      "checkout fails",
 			setup:     func(env *applyTestEnv) { env.failCheckout = true },
-			wantStep:  "upgrade from v0.1.0 failed while checking out v0.1.0: ",
-			wantCalls: 7,
+			wantErr:   "migrations:apply: upgrade from v0.1.0 failed while checking out v0.1.0: fake failure",
+			wantCalls: 8,
 		},
 		{
-			name:      "worktree removal fails",
+			name:      "worktree removal fails after both steps ran",
 			setup:     func(env *applyTestEnv) { env.failRemove = true },
-			wantStep:  "upgrade from v0.1.0 failed while removing the worktree of v0.1.0: ",
-			wantCalls: 8,
+			wantErr:   "migrations:apply: upgrade from v0.1.0 failed while removing the worktree of v0.1.0: fake failure",
+			wantCalls: 11,
+		},
+		{
+			name:      "upgrade creates no tables",
+			setup:     func(env *applyTestEnv) { env.tables[MigrateUpgradeDatabase] = 0 },
+			wantErr:   "migrations:apply: upgrade from v0.1.0 failed while checking the scratch database: ",
+			wantCalls: 11,
 		},
 	}
 	for _, tt := range tests {
@@ -287,12 +380,88 @@ func TestMigrationsApplyUpgradeFailures(t *testing.T) {
 
 			err := env.run(t.Context())
 			require.ErrorIs(t, err, errMigratePhaseFailed)
-			assert.Contains(t, err.Error(), tt.wantStep)
+			assert.Contains(t, err.Error(), tt.wantErr)
 			require.Len(t, env.calls, tt.wantCalls+2)
+			assert.Equal(t, applyTestSuccessCalls()[:tt.wantCalls], env.calls[:tt.wantCalls])
 			assert.Equal(t, []string{"drop magex_migrate_fresh", "drop magex_migrate_upgrade"}, env.calls[tt.wantCalls:],
 				"both scratch databases are dropped after a failure")
+			assert.NotContains(t, env.calls, "dump magex_migrate_fresh", "schemas are compared only after both phases pass")
 		})
 	}
+}
+
+func TestMigrationsApplyCommandThatIgnoresTheURLFails(t *testing.T) {
+	env := newApplyTestEnv(t)
+	env.tables[MigrateFreshDatabase] = 0
+
+	err := env.run(t.Context())
+	require.ErrorIs(t, err, errMigratePhaseFailed)
+	require.ErrorIs(t, err, errMigrateNoTables)
+	assert.Equal(t, "migrations:apply: fresh failed while checking the scratch database: the migrate command created no tables in magex_migrate_fresh; "+
+		"MAGE_X_MIGRATE_COMMAND must apply the migrations to the database whose URL is in $DATABASE_URL", err.Error())
+	assert.NotContains(t, env.calls, "worktree v0.1.0")
+}
+
+func TestMigrationsApplyDetectsEditedReleasedMigrations(t *testing.T) {
+	env := newApplyTestEnv(t)
+	summary := enableGitHubOutput(t)
+	env.schemas[MigrateFreshDatabase] = strings.Replace(applyTestSchema, "id bigint NOT NULL\n", "id bigint NOT NULL,\n    size integer\n", 1)
+
+	err := env.run(t.Context())
+	require.ErrorIs(t, err, errMigratePhaseFailed)
+	require.ErrorIs(t, err, errMigrateSchemaDiffers)
+	assert.Equal(t, "migrations:apply: schema comparison failed: fresh and upgraded schemas differ: a released migration was probably edited, "+
+		"which the upgrade does not apply (see the diff above)", err.Error())
+
+	diff := "--- magex_migrate_fresh\n+++ magex_migrate_upgrade\n@@ -1,4 +1,3 @@\n CREATE TABLE public.widgets (\n" +
+		"-    id bigint NOT NULL,\n-    size integer\n+    id bigint NOT NULL\n );\n"
+	out := env.out.String()
+	assert.Contains(t, out, fenced(diff), "the diff is printed inside a ::stop-commands:: fence")
+	assert.Contains(t, out, "migrations:apply: schema comparison    failed    1.5s\n")
+	assert.Contains(t, readSummary(t, summary), "| schema comparison | failed: fresh and upgraded schemas differ: a released migration was probably edited, "+
+		"which the upgrade does not apply (see the diff above) | 1.5s |\n\n<details><summary>Schema differences (fresh vs upgraded)</summary>\n\n```diff\n"+diff+"```\n\n</details>\n")
+	assert.Equal(t, "drop magex_migrate_upgrade", env.calls[len(env.calls)-1], "scratch databases are still dropped")
+}
+
+func TestMigrationsApplySchemaComparisonSkips(t *testing.T) {
+	t.Run("turned off", func(t *testing.T) {
+		env := newApplyTestEnv(t)
+		env.cfg.schemaCompare = false
+
+		require.NoError(t, env.run(t.Context()))
+		assert.NotContains(t, env.calls, "dump magex_migrate_fresh")
+		assert.Contains(t, env.out.String(), "migrations:apply: schema comparison    skipped   -\n")
+	})
+
+	t.Run("pg_dump unavailable", func(t *testing.T) {
+		env := newApplyTestEnv(t)
+		summary := enableGitHubOutput(t)
+		env.applier.dumpSchema = func(context.Context, PostgresConfig, string) (string, error) {
+			return "", fmt.Errorf("%w: no PostgreSQL container is known and pg_dump is not on PATH", errSchemaDumpUnavailable)
+		}
+
+		require.NoError(t, env.run(t.Context()))
+		assert.Contains(t, env.out.String(), "::notice::migrations:apply: skipping the schema comparison: pg_dump is not available: ")
+		assert.Contains(t, readSummary(t, summary), "| schema comparison | skipped: pg_dump is not available | - |\n")
+	})
+
+	t.Run("dump fails", func(t *testing.T) {
+		env := newApplyTestEnv(t)
+		env.applier.dumpSchema = func(context.Context, PostgresConfig, string) (string, error) { return "", errApplyTestFake }
+
+		err := env.run(t.Context())
+		require.ErrorIs(t, err, errApplyTestFake)
+		assert.Equal(t, "migrations:apply: schema comparison failed while dumping the schemas: fake failure", err.Error())
+	})
+
+	t.Run("no upgrade to compare", func(t *testing.T) {
+		env := newApplyTestEnv(t)
+		env.tag = ""
+
+		require.NoError(t, env.run(t.Context()))
+		assert.NotContains(t, env.calls, "dump magex_migrate_fresh")
+		assert.Contains(t, env.out.String(), "migrations:apply: schema comparison  skipped   -\n")
+	})
 }
 
 func TestMigrationsApplyWithoutReleaseTagSkipsUpgrade(t *testing.T) {
@@ -302,11 +471,60 @@ func TestMigrationsApplyWithoutReleaseTagSkipsUpgrade(t *testing.T) {
 
 	require.NoError(t, env.run(t.Context()))
 	assert.Equal(t, []string{
-		"dial", "drop magex_migrate_fresh", "create magex_migrate_fresh", "run /repo magex_migrate_fresh", "drop magex_migrate_fresh",
+		"dial", "drop magex_migrate_fresh", "create magex_migrate_fresh", "run /repo magex_migrate_fresh", "tables magex_migrate_fresh",
+		"drop magex_migrate_fresh",
 	}, env.calls)
 	assert.Contains(t, env.out.String(),
-		"::notice::migrations:apply: no release tag found; skipping upgrade check (no vX.Y.Z tag is reachable from HEAD; set MAGE_X_MIGRATE_BASE_REF to choose a starting point)\n")
+		"::notice::migrations:apply: no release tag found; skipping upgrade check (no vX.Y.Z tag below HEAD is reachable from HEAD; set MAGE_X_MIGRATE_BASE_REF to choose a starting point)\n")
 	assert.Contains(t, readSummary(t, summary), "| upgrade | skipped: no release tag found | - |\n")
+}
+
+func TestMigrationsApplyIgnoresTagsOnHEAD(t *testing.T) {
+	t.Run("without a base the search starts below HEAD", func(t *testing.T) {
+		env := newApplyTestEnv(t)
+
+		require.NoError(t, env.run(t.Context()))
+		assert.Equal(t, applyTestParent, env.tagFrom, "a tag on HEAD would apply HEAD's migrations twice")
+	})
+
+	t.Run("a base at HEAD starts below HEAD too", func(t *testing.T) {
+		env := newApplyTestEnv(t)
+		env.hasBase = true
+		env.base = BaseRef{Commit: applyTestHead, Ref: "origin/main", Source: BaseRefFromOriginHEAD}
+
+		require.NoError(t, env.run(t.Context()))
+		assert.Equal(t, applyTestParent, env.tagFrom)
+	})
+
+	t.Run("a root commit has no tag below it", func(t *testing.T) {
+		env := newApplyTestEnv(t)
+		resolve := env.applier.resolveCommit
+		env.applier.resolveCommit = func(ctx context.Context, ref string) (string, error) {
+			if ref == migrateHEAD+"^" {
+				return "", errApplyTestFake
+			}
+			return resolve(ctx, ref)
+		}
+		env.applier.latestTag = func(context.Context, string) (string, bool, error) {
+			require.Fail(t, "a root commit needs no tag search")
+			return "", false, nil
+		}
+
+		require.NoError(t, env.run(t.Context()))
+		assert.Contains(t, env.out.String(), "notice: migrations:apply: no release tag found; skipping upgrade check")
+	})
+
+	t.Run("an explicit starting point at HEAD is skipped", func(t *testing.T) {
+		env := newApplyTestEnv(t)
+		env.cfg.baseRef, env.cfg.baseRefSetting = "v0.2.0", EnvMigrateBaseRef
+		env.applier.resolveCommit = func(context.Context, string) (string, error) { return applyTestHead, nil }
+
+		require.NoError(t, env.run(t.Context()))
+		assert.NotContains(t, env.calls, "worktree v0.2.0")
+		assert.Contains(t, env.out.String(),
+			"notice: migrations:apply: MAGE_X_MIGRATE_BASE_REF=v0.2.0 is HEAD itself, so there is nothing to upgrade from; skipping upgrade check\n")
+		assert.Contains(t, env.out.String(), "migrations:apply: upgrade            skipped   -\n")
+	})
 }
 
 func TestMigrationsApplySearchesTagsFromTheComparisonBase(t *testing.T) {
@@ -337,7 +555,13 @@ func TestMigrationsApplyExplicitBaseRef(t *testing.T) {
 	t.Run("unknown ref fails before any database work", func(t *testing.T) {
 		env := newApplyTestEnv(t)
 		env.cfg.baseRef, env.cfg.baseRefSetting = "v9.9.9", "base"
-		env.applier.resolveCommit = func(context.Context, string) (string, error) { return "", errApplyTestFake }
+		resolve := env.applier.resolveCommit
+		env.applier.resolveCommit = func(ctx context.Context, ref string) (string, error) {
+			if ref == "v9.9.9" {
+				return "", errApplyTestFake
+			}
+			return resolve(ctx, ref)
+		}
 
 		err := env.run(t.Context())
 		require.ErrorIs(t, err, errMigrateBaseRefNotFound)
@@ -356,9 +580,10 @@ func TestMigrationsApplyFreshOnly(t *testing.T) {
 
 	require.NoError(t, env.run(t.Context()))
 	assert.Equal(t, []string{
-		"dial", "drop magex_migrate_fresh", "create magex_migrate_fresh", "run /repo magex_migrate_fresh", "drop magex_migrate_fresh",
+		"dial", "drop magex_migrate_fresh", "create magex_migrate_fresh", "run /repo magex_migrate_fresh", "tables magex_migrate_fresh",
+		"drop magex_migrate_fresh",
 	}, env.calls)
-	assert.Contains(t, env.out.String(), "migrations:apply: upgrade  skipped   -\n")
+	assert.Contains(t, env.out.String(), "migrations:apply: upgrade            skipped   -\n")
 }
 
 func TestMigrationsApplyRunsInTheSameSubdirectoryOfTheWorktree(t *testing.T) {
@@ -393,6 +618,7 @@ func TestMigrationsApplyCleansUpAfterCancellation(t *testing.T) {
 	err := env.run(ctx)
 	require.ErrorIs(t, err, context.Canceled)
 	require.ErrorIs(t, err, errMigratePhaseFailed)
+	assert.Equal(t, "migrations:apply: fresh failed while running MAGE_X_MIGRATE_COMMAND: canceled", err.Error())
 	assert.Equal(t, "drop magex_migrate_fresh", env.calls[len(env.calls)-1], "the scratch database is dropped on a live context")
 }
 
@@ -413,8 +639,17 @@ func TestMigrationsApplyDatabaseSetupFailure(t *testing.T) {
 
 	err := env.run(t.Context())
 	require.ErrorIs(t, err, errApplyTestFake)
-	assert.Contains(t, err.Error(), "fresh failed while preparing magex_migrate_fresh: ")
+	assert.Equal(t, "migrations:apply: fresh failed while preparing magex_migrate_fresh: fake failure", err.Error())
 	assert.Equal(t, "drop magex_migrate_fresh", env.calls[len(env.calls)-1])
+}
+
+func TestMigrationsApplyTableCountFailure(t *testing.T) {
+	env := newApplyTestEnv(t)
+	env.applier.countTables = func(context.Context, PostgresConfig, string) (int, error) { return 0, errApplyTestFake }
+
+	err := env.run(t.Context())
+	require.ErrorIs(t, err, errApplyTestFake)
+	assert.Equal(t, "migrations:apply: fresh failed while checking the scratch database: fake failure", err.Error())
 }
 
 func TestMigrationsApplyPlanErrors(t *testing.T) {
@@ -436,6 +671,13 @@ func TestMigrationsApplyPlanErrors(t *testing.T) {
 				a.pathPrefix = func(context.Context) (string, error) { return "", errApplyTestFake }
 			},
 			wantErr: "the upgrade check needs a git repository (fresh-only=true skips it)",
+		},
+		{
+			name: "no HEAD",
+			setup: func(a *migrationsApplier) {
+				a.resolveCommit = func(context.Context, string) (string, error) { return "", errApplyTestFake }
+			},
+			wantErr: "migrations:apply: resolve HEAD: fake failure",
 		},
 		{
 			name: "invalid comparison base",
@@ -471,6 +713,8 @@ func TestNewMigrationsApplierWiresRealDependencies(t *testing.T) {
 	assert.NotNil(t, applier.dial)
 	assert.NotNil(t, applier.createDB)
 	assert.NotNil(t, applier.dropDB)
+	assert.NotNil(t, applier.countTables)
+	assert.NotNil(t, applier.dumpSchema)
 	assert.NotNil(t, applier.runCommand)
 	assert.NotNil(t, applier.pathPrefix)
 	assert.NotNil(t, applier.resolveBase)

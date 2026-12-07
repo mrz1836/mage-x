@@ -16,7 +16,7 @@ func clearMigrationsEnv(t *testing.T) {
 	t.Helper()
 	for _, name := range []string{
 		EnvMigrationPaths, EnvMigrationLintChangedOnly, EnvSquawkConfig, EnvSquawkPGVersion,
-		EnvMigrateCommand, EnvMigrateBaseRef, EnvMigrateTimeout, EnvPostgresImage, EnvPostgresURLEnv,
+		EnvMigrateCommand, EnvMigrateBaseRef, EnvMigrateTimeout, EnvMigrateSchemaCompare, EnvPostgresImage, EnvPostgresURLEnv,
 	} {
 		t.Setenv(name, "")
 	}
@@ -182,37 +182,85 @@ func TestPostgresVersionFromImage(t *testing.T) {
 }
 
 func TestSquawkPGVersionSetting(t *testing.T) {
-	t.Run("explicit setting wins over the image", func(t *testing.T) {
+	t.Run("explicit setting wins over the config and the image", func(t *testing.T) {
 		clearMigrationsEnv(t)
+		root := t.TempDir()
+		pgWriteFile(t, root, squawkConfigFile, "pg_version = \"10.0\"\n")
 		t.Setenv(EnvSquawkPGVersion, "15.2")
 		t.Setenv(EnvPostgresImage, "postgres:18")
 
-		version, warning, err := squawkPGVersionSetting()
+		version, warning, err := squawkPGVersionSetting(root, "")
 		require.NoError(t, err)
 		assert.Equal(t, squawkPGVersion{value: "15.2", source: EnvSquawkPGVersion}, version)
 		assert.Empty(t, warning)
 	})
 
-	t.Run("derived from the image tag", func(t *testing.T) {
+	t.Run("pg_version in the discovered config wins over the image", func(t *testing.T) {
 		clearMigrationsEnv(t)
+		parent := t.TempDir()
+		pgWriteFile(t, parent, squawkConfigFile, "# squawk settings\npg_version = \"16\"\n")
+		root := filepath.Join(parent, "services", "api")
+		require.NoError(t, os.MkdirAll(root, 0o750))
+
+		version, warning, err := squawkPGVersionSetting(root, "")
+		require.NoError(t, err)
+		assert.Equal(t, squawkPGVersion{source: "pg_version in " + filepath.Join(parent, squawkConfigFile)}, version,
+			"no --pg-version, so squawk applies the config's value")
+		assert.Empty(t, warning)
+	})
+
+	t.Run("pg_version in the configured config wins over the image", func(t *testing.T) {
+		clearMigrationsEnv(t)
+		config := filepath.Join(t.TempDir(), "squawk.toml")
+		require.NoError(t, os.WriteFile(config, []byte("'pg_version' = '13'\n"), 0o600))
+
+		version, _, err := squawkPGVersionSetting(t.TempDir(), config)
+		require.NoError(t, err)
+		assert.Empty(t, version.value)
+		assert.Equal(t, "pg_version in "+config, version.source)
+	})
+
+	t.Run("a config without pg_version falls back to the image", func(t *testing.T) {
+		clearMigrationsEnv(t)
+		root := t.TempDir()
+		pgWriteFile(t, root, squawkConfigFile, "excluded_rules = [\"prefer-robust-stmts\"]\n[upload_to_github]\npg_version = \"10\"\n")
 		t.Setenv(EnvPostgresImage, "postgres:17.6-alpine")
 
-		version, warning, err := squawkPGVersionSetting()
+		version, warning, err := squawkPGVersionSetting(root, "")
 		require.NoError(t, err)
-		assert.Equal(t, "17.6", version.value)
+		assert.Equal(t, squawkPGVersion{value: "17.6", source: "the MAGE_X_POSTGRES_IMAGE tag"}, version)
 		assert.Empty(t, warning)
+	})
+
+	t.Run("an unreadable config is an error", func(t *testing.T) {
+		clearMigrationsEnv(t)
+		_, _, err := squawkPGVersionSetting(t.TempDir(), filepath.Join(t.TempDir(), "missing.toml"))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "read squawk config")
 	})
 
 	t.Run("unparseable tag warns and omits the version", func(t *testing.T) {
 		clearMigrationsEnv(t)
 		t.Setenv(EnvPostgresImage, "postgres:latest")
 
-		version, warning, err := squawkPGVersionSetting()
+		version, warning, err := squawkPGVersionSetting(t.TempDir(), "")
 		require.NoError(t, err)
 		assert.Empty(t, version.value)
 		assert.Contains(t, warning, "MAGE_X_POSTGRES_IMAGE=postgres:latest has no PostgreSQL version in its tag")
 		assert.Contains(t, warning, "linting without --pg-version")
 		assert.Contains(t, warning, EnvSquawkPGVersion)
+	})
+
+	t.Run("other images are not read as PostgreSQL versions", func(t *testing.T) {
+		for _, image := range []string{"citusdata/citus:12.1", "postgis/postgis:17-3.5", "timescale/timescaledb:2.17.2-pg17"} {
+			clearMigrationsEnv(t)
+			t.Setenv(EnvPostgresImage, image)
+
+			version, warning, err := squawkPGVersionSetting(t.TempDir(), "")
+			require.NoError(t, err)
+			assert.Empty(t, version.value, image)
+			assert.Contains(t, warning, image+" is not a postgres image", image)
+		}
 	})
 
 	t.Run("warning reaches the lint config", func(t *testing.T) {
@@ -227,6 +275,64 @@ func TestSquawkPGVersionSetting(t *testing.T) {
 	})
 }
 
+func TestIsPostgresImage(t *testing.T) {
+	for image, want := range map[string]bool{
+		DefaultPostgresImage:                  true,
+		"postgres":                            true,
+		"postgres:17.6-alpine":                true,
+		"library/postgres:16":                 true,
+		"docker.io/library/postgres:15":       true,
+		"ghcr.io/acme/postgres:17@sha256:abc": true,
+		"localhost:5000/postgres":             true,
+		"citusdata/citus:12.1":                false,
+		"postgis/postgis:17-3.5":              false,
+		"postgres-custom:17":                  false,
+		"postgres:5000/mirror:17":             false,
+	} {
+		assert.Equal(t, want, isPostgresImage(image), image)
+	}
+}
+
+func TestSquawkConfigSetsPGVersion(t *testing.T) {
+	tests := []struct {
+		name   string
+		config string
+		want   bool
+	}{
+		{name: "bare key", config: "pg_version = \"18\"\n", want: true},
+		{name: "indented with comment", config: "# lint for prod\n  pg_version=\"17.2\" # prod\n", want: true},
+		{name: "double-quoted key", config: "\"pg_version\" = \"16\"\n", want: true},
+		{name: "commented out", config: "# pg_version = \"16\"\n", want: false},
+		{name: "inside a table", config: "[upload_to_github]\npg_version = \"16\"\n", want: false},
+		{name: "similar key", config: "pg_version_hint = \"16\"\n", want: false},
+		{name: "empty", config: "", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), squawkConfigFile)
+			require.NoError(t, os.WriteFile(path, []byte(tt.config), 0o600))
+			got, err := squawkConfigSetsPGVersion(path)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestFindSquawkConfig(t *testing.T) {
+	parent := t.TempDir()
+	root := filepath.Join(parent, "repo", "module")
+	require.NoError(t, os.MkdirAll(root, 0o750))
+	require.NoError(t, os.MkdirAll(filepath.Join(parent, "repo", squawkConfigFile), 0o750), "a directory is not a config")
+
+	assert.Empty(t, findSquawkConfig(root))
+
+	pgWriteFile(t, parent, squawkConfigFile, "")
+	assert.Equal(t, filepath.Join(parent, squawkConfigFile), findSquawkConfig(root), "squawk looks in parent directories too")
+
+	pgWriteFile(t, root, squawkConfigFile, "")
+	assert.Equal(t, filepath.Join(root, squawkConfigFile), findSquawkConfig(root), "the nearest config wins")
+}
+
 func TestLoadMigrateApplyConfig(t *testing.T) {
 	t.Run("defaults", func(t *testing.T) {
 		clearMigrationsEnv(t)
@@ -239,6 +345,17 @@ func TestLoadMigrateApplyConfig(t *testing.T) {
 		assert.Equal(t, 10*time.Minute, cfg.timeout)
 		assert.Empty(t, cfg.baseRef)
 		assert.False(t, cfg.freshOnly)
+		assert.True(t, cfg.schemaCompare)
+	})
+
+	t.Run("schema comparison can be turned off", func(t *testing.T) {
+		clearMigrationsEnv(t)
+		t.Setenv(EnvMigrateCommand, "migrate up")
+		t.Setenv(EnvMigrateSchemaCompare, "false")
+
+		cfg, err := loadMigrateApplyConfig(migrationsApplyOptions{})
+		require.NoError(t, err)
+		assert.False(t, cfg.schemaCompare)
 	})
 
 	t.Run("missing command explains what to set", func(t *testing.T) {
@@ -299,6 +416,7 @@ func TestLoadMigrateApplyConfig(t *testing.T) {
 		{name: "unterminated quote", env: map[string]string{EnvMigrateCommand: `migrate "up`}, wantErr: "unterminated quote"},
 		{name: "zero timeout", env: map[string]string{EnvMigrateTimeout: "0"}, wantErr: "must be greater than zero"},
 		{name: "timeout not a duration", env: map[string]string{EnvMigrateTimeout: "soon"}, wantErr: EnvMigrateTimeout},
+		{name: "schema comparison not a boolean", env: map[string]string{EnvMigrateSchemaCompare: "sometimes"}, wantErr: EnvMigrateSchemaCompare},
 		{name: "base ref looks like an option", env: map[string]string{EnvMigrateBaseRef: "--all"}, wantErr: EnvMigrateBaseRef},
 		{name: "base parameter is a range", opts: migrationsApplyOptions{base: "v1..v2"}, wantErr: "base"},
 	}

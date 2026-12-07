@@ -25,6 +25,7 @@ const (
 	EnvMigrateCommand           = "MAGE_X_MIGRATE_COMMAND"
 	EnvMigrateBaseRef           = "MAGE_X_MIGRATE_BASE_REF"
 	EnvMigrateTimeout           = "MAGE_X_MIGRATE_TIMEOUT"
+	EnvMigrateSchemaCompare     = "MAGE_X_MIGRATE_SCHEMA_COMPARE"
 )
 
 // Migration defaults.
@@ -50,24 +51,41 @@ const (
 	// migrateBaseParam is the migrations:apply parameter that overrides
 	// MAGE_X_MIGRATE_BASE_REF.
 	migrateBaseParam = "base"
+
+	// squawkConfigFile is the config file squawk looks for from the working
+	// directory upwards.
+	squawkConfigFile = ".squawk.toml"
+
+	// postgresImageRepository is the repository name of PostgreSQL images
+	// whose tags are PostgreSQL versions.
+	postgresImageRepository = "postgres"
 )
 
 // Static errors for the migrations namespace.
 var (
 	errMigrationsArg          = errors.New("invalid argument")
 	errMigrationsNoFiles      = errors.New("no migration files found")
+	errMigrationsFileInvalid  = errors.New("migration file cannot be linted")
 	errMigrationsSquawkFailed = errors.New("squawk failed")
 	errMigrationsViolations   = errors.New("squawk found problems in the migrations")
 	errMigrateCommandMissing  = errors.New("no migrate command is configured")
 	errMigratePostgresDown    = errors.New("PostgreSQL is not reachable")
 	errMigratePhaseFailed     = errors.New("migration check failed")
 	errMigrateBaseRefNotFound = errors.New("the upgrade starting point does not name a commit")
+	errMigrateNoTables        = errors.New("the migrate command created no tables")
+	errMigrateSchemaDiffers   = errors.New("fresh and upgraded schemas differ")
+	errSchemaDumpUnavailable  = errors.New("pg_dump is not available")
+	errPostgresQueryOutput    = errors.New("unexpected psql output")
 )
 
 var (
 	// squawkPGVersionPattern matches what squawk's --pg-version accepts:
 	// MAJOR[.MINOR[.PATCH]].
 	squawkPGVersionPattern = regexp.MustCompile(`^[0-9]{1,3}(?:\.[0-9]{1,3}){0,2}$`)
+
+	// squawkPGVersionKeyPattern matches a TOML line that sets pg_version,
+	// with a bare or quoted key.
+	squawkPGVersionKeyPattern = regexp.MustCompile(`^(?:pg_version|"pg_version"|'pg_version')\s*=`)
 
 	// postgresTagVersionPattern matches an image tag that starts with a
 	// PostgreSQL version: 18, 18.7, 17.6-alpine, 16-bookworm.
@@ -272,7 +290,7 @@ func loadMigrationsLintConfig(root string) (migrationsLintConfig, error) {
 	collect(err)
 
 	var warning string
-	cfg.pgVersion, warning, err = squawkPGVersionSetting()
+	cfg.pgVersion, warning, err = squawkPGVersionSetting(root, cfg.squawkConfig)
 	collect(err)
 	if warning != "" {
 		cfg.warnings = append(cfg.warnings, warning)
@@ -310,11 +328,18 @@ func squawkConfigSetting(root string) (string, error) {
 	return path, nil
 }
 
-// squawkPGVersionSetting returns the version for squawk's --pg-version:
-// MAGE_X_SQUAWK_PG_VERSION when set (validated), else the version in the
-// MAGE_X_POSTGRES_IMAGE tag. When the tag has none it returns no version and a
-// warning, so squawk runs without the flag.
-func squawkPGVersionSetting() (squawkPGVersion, string, error) {
+// squawkPGVersionSetting picks the PostgreSQL version squawk lints for, in
+// this order:
+// - MAGE_X_SQUAWK_PG_VERSION when set (validated): passed as --pg-version
+// - pg_version in the effective squawk config (configPath, else the
+// .squawk.toml squawk finds from root upwards): no flag, so the config's
+// value applies
+// - the tag of MAGE_X_POSTGRES_IMAGE, only for a postgres image (repository
+// name postgres, such as postgres, library/postgres, or ghcr.io/org/postgres)
+//
+// When none applies it returns no version and a warning, so squawk runs
+// without the flag and applies its own default.
+func squawkPGVersionSetting(root, configPath string) (squawkPGVersion, string, error) {
 	if explicit := envSetting(EnvSquawkPGVersion, ""); explicit != "" {
 		if !squawkPGVersionPattern.MatchString(explicit) {
 			return squawkPGVersion{}, "", fmt.Errorf("%w: %s=%q must be a PostgreSQL version such as 18 or 17.6",
@@ -323,12 +348,75 @@ func squawkPGVersionSetting() (squawkPGVersion, string, error) {
 		return squawkPGVersion{value: explicit, source: EnvSquawkPGVersion}, "", nil
 	}
 
+	if configPath == "" {
+		configPath = findSquawkConfig(root)
+	}
+	if configPath != "" {
+		setsVersion, err := squawkConfigSetsPGVersion(configPath)
+		if err != nil {
+			return squawkPGVersion{}, "", err
+		}
+		if setsVersion {
+			return squawkPGVersion{source: "pg_version in " + configPath}, "", nil
+		}
+	}
+
 	image := envSetting(EnvPostgresImage, DefaultPostgresImage)
+	if !isPostgresImage(image) {
+		return squawkPGVersion{}, fmt.Sprintf("%s=%s is not a postgres image, so its tag does not tell the PostgreSQL version; linting without --pg-version (set %s, e.g. 18.7, or pg_version in .squawk.toml)",
+			EnvPostgresImage, image, EnvSquawkPGVersion), nil
+	}
 	if version, ok := postgresVersionFromImage(image); ok {
 		return squawkPGVersion{value: version, source: "the " + EnvPostgresImage + " tag"}, "", nil
 	}
-	return squawkPGVersion{}, fmt.Sprintf("%s=%s has no PostgreSQL version in its tag; linting without --pg-version (set %s, e.g. 18.7, to choose one)",
+	return squawkPGVersion{}, fmt.Sprintf("%s=%s has no PostgreSQL version in its tag; linting without --pg-version (set %s, e.g. 18.7, or pg_version in .squawk.toml)",
 		EnvPostgresImage, image, EnvSquawkPGVersion), nil
+}
+
+// findSquawkConfig returns the .squawk.toml squawk would use when run in
+// root: the first one in root or a parent directory, or "" when there is none.
+func findSquawkConfig(root string) string {
+	for dir := root; ; {
+		candidate := filepath.Join(dir, squawkConfigFile)
+		if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() {
+			return candidate
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return ""
+		}
+		dir = parent
+	}
+}
+
+// squawkConfigSetsPGVersion reports whether the squawk config at path sets
+// the top-level pg_version key. It scans the TOML lines before the first
+// table header, which is where squawk reads pg_version from.
+func squawkConfigSetsPGVersion(path string) (bool, error) {
+	data, err := os.ReadFile(path) //nolint:gosec // G304: the squawk config the user configured or squawk would read
+	if err != nil {
+		return false, fmt.Errorf("read squawk config %s: %w", path, err)
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "[") {
+			return false, nil
+		}
+		if squawkPGVersionKeyPattern.MatchString(trimmed) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// isPostgresImage reports whether an image reference names a postgres
+// repository: its last path element is postgres, as in postgres:18,
+// library/postgres, or ghcr.io/org/postgres:17. Other images, such as
+// citusdata/citus:12.1, version their tags differently.
+func isPostgresImage(image string) bool {
+	ref, _, _ := strings.Cut(image, "@")
+	repository, _, _ := strings.Cut(ref[strings.LastIndex(ref, "/")+1:], ":")
+	return repository == postgresImageRepository
 }
 
 // postgresVersionFromImage returns the MAJOR.MINOR version in the tag of an
@@ -336,6 +424,7 @@ func squawkPGVersionSetting() (squawkPGVersion, string, error) {
 // postgres:18, and 17.6 for postgres:17.6-alpine. It reports false for a
 // reference without a tag (digest-only, or the implied latest) and for tags
 // that do not start with a PostgreSQL version, such as latest or alpine.
+// Callers check isPostgresImage first.
 func postgresVersionFromImage(image string) (string, bool) {
 	ref, _, _ := strings.Cut(image, "@")
 	name := ref[strings.LastIndex(ref, "/")+1:]
@@ -375,6 +464,10 @@ type migrateApplyConfig struct {
 
 	// freshOnly skips the upgrade check.
 	freshOnly bool
+
+	// schemaCompare compares the fresh and upgraded schemas after both
+	// phases pass (MAGE_X_MIGRATE_SCHEMA_COMPARE).
+	schemaCompare bool
 }
 
 // loadMigrateApplyConfig reads and validates the migrations:apply settings and
@@ -406,6 +499,10 @@ func loadMigrateApplyConfig(opts migrationsApplyOptions) (migrateApplyConfig, er
 		errs = append(errs, fmt.Errorf("%w: %s must be greater than zero", errEnvValueInvalid, EnvMigrateTimeout))
 	}
 	cfg.timeout = timeout
+
+	if cfg.schemaCompare, err = EnvBool(EnvMigrateSchemaCompare, true); err != nil {
+		errs = append(errs, err)
+	}
 
 	if cfg.baseRef != "" {
 		if err = validateGitRef(cfg.baseRef); err != nil {
