@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -20,9 +21,11 @@ var (
 
 // EnvPreserve names the variable that lists, comma-separated, environment
 // variables the env files must not override. A listed variable that is
-// already set in the process environment when loading starts keeps its value;
-// a listed variable that is not set is loaded as usual. The list itself is
-// read only from the process environment, never from an env file.
+// already set in the process environment when the process first loads env
+// files keeps its value through every later load; a listed variable that is
+// not set then is loaded as usual. The list itself is read only from the
+// process environment, never from an env file. Names compare
+// case-insensitively on Windows, like Windows environment variables.
 //
 // It lets a parent process hand its child a value that the child's own env
 // file loading must not replace, e.g. postgres:test passing the container's
@@ -62,9 +65,33 @@ func recordFileSource(name, path string) {
 	fileSources.files[name] = path
 }
 
+// preserveCapture holds the preserved variables captured at the first load
+// in this process. magex loads env files more than once (at startup and again
+// when it reads its configuration); capturing once keeps a listed variable
+// that an earlier load set from being treated as preserved by a later one.
+var preserveCapture = struct { //nolint:gochecknoglobals // the capture must span every load in the process
+	sync.Mutex
+
+	captured bool
+	names    map[string]bool
+}{}
+
 // preservedVariables returns the variables listed in MAGE_X_ENV_PRESERVE that
-// are set in the process environment now, before any file is loaded.
+// were set in the process environment when this process first loaded env
+// files, keyed by envKey.
 func preservedVariables() map[string]bool {
+	preserveCapture.Lock()
+	defer preserveCapture.Unlock()
+	if !preserveCapture.captured {
+		preserveCapture.names = capturePreserved(runtime.GOOS)
+		preserveCapture.captured = true
+	}
+	return preserveCapture.names
+}
+
+// capturePreserved reads MAGE_X_ENV_PRESERVE and keeps the listed variables
+// that are set now.
+func capturePreserved(goos string) map[string]bool {
 	preserved := make(map[string]bool)
 	for _, name := range strings.Split(os.Getenv(EnvPreserve), ",") {
 		name = strings.TrimSpace(name)
@@ -72,10 +99,26 @@ func preservedVariables() map[string]bool {
 			continue
 		}
 		if _, set := os.LookupEnv(name); set {
-			preserved[name] = true
+			preserved[envKey(goos, name)] = true
 		}
 	}
 	return preserved
+}
+
+// envKey normalizes a variable name for comparison: Windows treats names
+// case-insensitively, other systems do not.
+func envKey(goos, name string) string {
+	if goos == "windows" {
+		return strings.ToUpper(name)
+	}
+	return name
+}
+
+// skipFileKey reports whether an env file must not set key: the preserve
+// list itself and the preserved variables.
+func skipFileKey(goos string, preserved map[string]bool, key string) bool {
+	normalized := envKey(goos, key)
+	return normalized == envKey(goos, EnvPreserve) || preserved[normalized]
 }
 
 // LoadEnvFiles loads environment variables from .env files in order of priority.
@@ -89,7 +132,8 @@ func preservedVariables() map[string]bool {
 // lowest to highest priority (see envFiles below). Callers passing a directory
 // hierarchy should list the farthest directory first so the nearest one wins, as
 // LoadStartupEnv does. Variables listed in MAGE_X_ENV_PRESERVE (see EnvPreserve)
-// that are set when it starts are left alone in every directory and file.
+// that were set when the process first loaded env files are left alone in every
+// directory and file.
 //
 // A basePath whose modular files fail to load does not stop the others: every
 // basePath is processed, and the errors are returned together via errors.Join.
@@ -145,8 +189,8 @@ func LoadEnvFiles(basePaths ...string) error {
 
 // LoadEnvDir loads all *.env files from the given directory in lexicographic order.
 // When skipLocal is true, 99-local.env is skipped (intended for CI environments).
-// Variables listed in MAGE_X_ENV_PRESERVE (see EnvPreserve) that are set when
-// it starts are left alone.
+// Variables listed in MAGE_X_ENV_PRESERVE (see EnvPreserve) that were set when
+// the process first loaded env files are left alone.
 func LoadEnvDir(dirPath string, skipLocal bool) error {
 	return loadEnvDir(dirPath, skipLocal, preservedVariables())
 }
@@ -324,7 +368,7 @@ func loadEnvFilePreserving(filePath string, preserved map[string]bool) error {
 		// The preserve list comes only from the process environment, and a
 		// preserved variable keeps its value; later expansions in this file
 		// then read the process value too.
-		if key == EnvPreserve || preserved[key] {
+		if skipFileKey(runtime.GOOS, preserved, key) {
 			continue
 		}
 

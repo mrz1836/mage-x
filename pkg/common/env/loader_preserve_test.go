@@ -16,6 +16,21 @@ func unsetForTest(t *testing.T, name string) {
 	require.NoError(t, os.Unsetenv(name))
 }
 
+// resetPreserveCapture makes the next load capture MAGE_X_ENV_PRESERVE anew,
+// as the first load of a process would, and does so again after the test.
+// Call it after setting up the environment.
+func resetPreserveCapture(t *testing.T) {
+	t.Helper()
+	reset := func() {
+		preserveCapture.Lock()
+		defer preserveCapture.Unlock()
+		preserveCapture.captured = false
+		preserveCapture.names = nil
+	}
+	reset()
+	t.Cleanup(reset)
+}
+
 func TestLoadEnvFilesPreservesListedVariables(t *testing.T) {
 	tmpDir := t.TempDir()
 	envFile := filepath.Join(tmpDir, ".env")
@@ -34,6 +49,7 @@ func TestLoadEnvFilesPreservesListedVariables(t *testing.T) {
 	unsetForTest(t, "PRESERVE_TEST_UNSET")
 	unsetForTest(t, "PRESERVE_TEST_LATE")
 	unsetForTest(t, "PRESERVE_TEST_EXPANDED")
+	resetPreserveCapture(t)
 
 	require.NoError(t, LoadEnvFiles(tmpDir))
 
@@ -61,6 +77,7 @@ func TestLoadEnvFilesPreserveListIsCapturedBeforeLoading(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(envDir, "10-second.env"), []byte("PRESERVE_TEST_ORDER=second\n"), 0o600))
 	t.Setenv(EnvPreserve, "PRESERVE_TEST_ORDER")
 	unsetForTest(t, "PRESERVE_TEST_ORDER")
+	resetPreserveCapture(t)
 
 	require.NoError(t, LoadEnvFiles(tmpDir))
 
@@ -71,11 +88,32 @@ func TestLoadEnvFilesPreserveListIsCapturedBeforeLoading(t *testing.T) {
 	assert.Equal(t, filepath.Join(envDir, "10-second.env"), path)
 }
 
+func TestLoadEnvFilesPreserveListIsCapturedOncePerProcess(t *testing.T) {
+	// magex loads env files at startup and again when it reads its
+	// configuration, possibly from other directories. A listed variable that
+	// the first load set must not count as preserved in the second.
+	first := t.TempDir()
+	second := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(first, ".env"), []byte("PRESERVE_TEST_TWICE=first\nPRESERVE_TEST_KEPT=first\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(second, ".env"), []byte("PRESERVE_TEST_TWICE=second\nPRESERVE_TEST_KEPT=second\n"), 0o600))
+	t.Setenv(EnvPreserve, "PRESERVE_TEST_TWICE,PRESERVE_TEST_KEPT")
+	unsetForTest(t, "PRESERVE_TEST_TWICE")
+	t.Setenv("PRESERVE_TEST_KEPT", "from-process")
+	resetPreserveCapture(t)
+
+	require.NoError(t, LoadEnvFiles(first))
+	require.NoError(t, LoadEnvFiles(second))
+
+	assert.Equal(t, "second", os.Getenv("PRESERVE_TEST_TWICE"), "unset at the first load, so later loads apply as usual")
+	assert.Equal(t, "from-process", os.Getenv("PRESERVE_TEST_KEPT"), "set at the first load, so kept by every load")
+}
+
 func TestLoadEnvDirPreservesListedVariables(t *testing.T) {
 	envDir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(envDir, "00-core.env"), []byte("PRESERVE_TEST_DIR=from-file\n"), 0o600))
 	t.Setenv(EnvPreserve, "PRESERVE_TEST_DIR")
 	t.Setenv("PRESERVE_TEST_DIR", "from-process")
+	resetPreserveCapture(t)
 
 	require.NoError(t, LoadEnvDir(envDir, false))
 
@@ -87,10 +125,27 @@ func TestLoadEnvFilesWithoutPreserveListOverridesProcessValues(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, ".env"), []byte("PRESERVE_TEST_DEFAULT=from-file\n"), 0o600))
 	unsetForTest(t, EnvPreserve)
 	t.Setenv("PRESERVE_TEST_DEFAULT", "from-process")
+	resetPreserveCapture(t)
 
 	require.NoError(t, LoadEnvFiles(tmpDir))
 
 	assert.Equal(t, "from-file", os.Getenv("PRESERVE_TEST_DEFAULT"), "the general precedence is unchanged")
 	_, ok := LoadedFrom("PRESERVE_TEST_NEVER_SET")
 	assert.False(t, ok)
+}
+
+func TestPreserveListMatchesNamesLikeTheOperatingSystem(t *testing.T) {
+	t.Setenv(EnvPreserve, "Database_Url")
+	t.Setenv("Database_Url", "from-process")
+
+	windows := capturePreserved("windows")
+	assert.True(t, skipFileKey("windows", windows, "DATABASE_URL"), "Windows names are case-insensitive")
+	assert.True(t, skipFileKey("windows", windows, "database_url"))
+	assert.True(t, skipFileKey("windows", windows, "mage_x_env_preserve"), "the list itself, in any case")
+
+	linux := capturePreserved("linux")
+	assert.True(t, skipFileKey("linux", linux, "Database_Url"))
+	assert.False(t, skipFileKey("linux", linux, "DATABASE_URL"), "other systems compare names exactly")
+	assert.True(t, skipFileKey("linux", linux, EnvPreserve))
+	assert.False(t, skipFileKey("linux", linux, "mage_x_env_preserve"))
 }
