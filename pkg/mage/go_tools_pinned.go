@@ -238,7 +238,7 @@ func (in *toolInstaller) installGoPackage(ctx context.Context, host goHostPlatfo
 	in.warnIfChecksumDBBypassed(ctx, pkg)
 
 	parent := filepath.Dir(dir)
-	if err = os.MkdirAll(parent, fileops.PermDir); err != nil {
+	if err = os.MkdirAll(parent, fileops.PermDir); err != nil { //nolint:gosec // G301: per-user tool cache directory that holds installed binaries, which must stay traversable
 		return fmt.Errorf("create %s: %w", parent, err)
 	}
 	stagingPrefix := "." + filepath.Base(dir) + ".install-"
@@ -270,7 +270,7 @@ func (in *toolInstaller) installGoPackage(ctx context.Context, host goHostPlatfo
 		return err
 	}
 
-	if err = os.MkdirAll(dir, fileops.PermDir); err != nil {
+	if err = os.MkdirAll(dir, fileops.PermDir); err != nil { //nolint:gosec // G301: per-user tool cache directory that holds installed binaries, which must stay traversable
 		return fmt.Errorf("create %s: %w", dir, err)
 	}
 	if err = os.Rename(built, binPath); err != nil {

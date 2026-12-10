@@ -547,7 +547,7 @@ func (in *toolInstaller) verifyCachedBinary(binPath, sum string) (bool, error) {
 	// A restored cache may drop the executable bit; restore it rather than
 	// failing later with a confusing permission error.
 	if info.Mode().Perm()&0o111 == 0 && in.goos != OSWindows {
-		if err := os.Chmod(binPath, fileops.PermFileExecutable); err != nil {
+		if err := os.Chmod(binPath, fileops.PermFileExecutable); err != nil { //nolint:gosec // G302: a cached tool binary must be executable
 			return false, fmt.Errorf("mark %s executable: %w", binPath, err)
 		}
 	}
@@ -563,7 +563,7 @@ func (in *toolInstaller) downloadVerified(ctx context.Context, rawURL, dest, sum
 	}
 
 	dir := filepath.Dir(dest)
-	if err = os.MkdirAll(dir, fileops.PermDir); err != nil {
+	if err = os.MkdirAll(dir, fileops.PermDir); err != nil { //nolint:gosec // G301: per-user tool cache directory that holds downloaded binaries, which must stay traversable
 		return fmt.Errorf("create %s: %w", dir, err)
 	}
 
@@ -597,7 +597,7 @@ func (in *toolInstaller) downloadVerified(ctx context.Context, rawURL, dest, sum
 		return fmt.Errorf("download %s: %w", rawURL, err)
 	}
 
-	if err = os.Chmod(tmpPath, fileops.PermFileExecutable); err != nil {
+	if err = os.Chmod(tmpPath, fileops.PermFileExecutable); err != nil { //nolint:gosec // G302: a downloaded tool binary must be executable once its checksum is verified
 		return fmt.Errorf("mark %s executable: %w", tmpPath, err)
 	}
 	if err = os.Rename(tmpPath, dest); err != nil {

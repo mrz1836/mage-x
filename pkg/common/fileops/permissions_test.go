@@ -249,7 +249,7 @@ func TestPermissionsIntegration(t *testing.T) {
 		tmpDir := t.TempDir()
 		testFile := tmpDir + "/public.txt"
 
-		err := os.WriteFile(testFile, []byte("public"), PermFile)
+		err := os.WriteFile(testFile, []byte("public"), PermFile) //nolint:gosec // G306: the test verifies that PermFile is world-readable
 		require.NoError(t, err)
 
 		info, err := os.Stat(testFile)

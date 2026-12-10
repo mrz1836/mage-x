@@ -387,7 +387,7 @@ func backupSpeckitConstitution(config *Config) (string, error) {
 	}
 
 	// Create backup directory if it doesn't exist
-	if err := os.MkdirAll(backupDir, fileops.PermDir); err != nil {
+	if err := os.MkdirAll(backupDir, fileops.PermDir); err != nil { //nolint:gosec // G301: project directory, readable like the rest of the repository
 		return "", fmt.Errorf("failed to create backup directory: %w", err)
 	}
 
@@ -404,7 +404,7 @@ func backupSpeckitConstitution(config *Config) (string, error) {
 	}
 
 	// Write backup
-	if err := os.WriteFile(backupPath, data, fileops.PermFile); err != nil { // #nosec G703 -- backupPath is constructed from validated config
+	if err := os.WriteFile(backupPath, data, fileops.PermFile); err != nil { // #nosec G306 G703 -- the backup is a repository file, readable like the constitution it copies; backupPath is constructed from validated config
 		return "", fmt.Errorf("%w: %w", errBackupFailed, err)
 	}
 
@@ -424,12 +424,12 @@ func restoreSpeckitConstitution(config *Config, backupPath string) error {
 
 	// Ensure the directory exists
 	constitutionDir := filepath.Dir(constitutionPath)
-	if err := os.MkdirAll(constitutionDir, fileops.PermDir); err != nil {
+	if err := os.MkdirAll(constitutionDir, fileops.PermDir); err != nil { //nolint:gosec // G301: project directory, readable like the rest of the repository
 		return fmt.Errorf("failed to create constitution directory: %w", err)
 	}
 
 	// Write to constitution path
-	if err := os.WriteFile(constitutionPath, data, fileops.PermFile); err != nil { // #nosec G703 -- constitutionPath is constructed from validated config
+	if err := os.WriteFile(constitutionPath, data, fileops.PermFile); err != nil { // #nosec G306 G703 -- the constitution is a repository file that stays readable; constitutionPath is constructed from validated config
 		return fmt.Errorf("failed to write constitution: %w", err)
 	}
 
@@ -551,7 +551,7 @@ func updateSpeckitVersionFile(config *Config, oldVersion, newVersion, backupPath
 
 	// Ensure the directory exists
 	versionDir := filepath.Dir(versionFile)
-	if err := os.MkdirAll(versionDir, fileops.PermDir); err != nil {
+	if err := os.MkdirAll(versionDir, fileops.PermDir); err != nil { //nolint:gosec // G301: project directory, readable like the rest of the repository
 		return fmt.Errorf("failed to create version file directory: %w", err)
 	}
 
@@ -563,7 +563,7 @@ previous_version=%s
 upgrade_method=automated
 `, newVersion, timestamp, backupPath, oldVersion)
 
-	if err := os.WriteFile(versionFile, []byte(content), fileops.PermFile); err != nil {
+	if err := os.WriteFile(versionFile, []byte(content), fileops.PermFile); err != nil { //nolint:gosec // G306: a repository file, readable like the other speckit files
 		return fmt.Errorf("failed to write version file: %w", err)
 	}
 
