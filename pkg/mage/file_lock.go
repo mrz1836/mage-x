@@ -42,7 +42,7 @@ type fileLock struct {
 // can say what it is waiting for. The holder's note is written into the file
 // after the lock is taken.
 func lockFile(ctx context.Context, path string, timeout time.Duration, onWait func(holder string)) (*fileLock, error) {
-	if err := os.MkdirAll(filepath.Dir(path), fileops.PermDir); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), fileops.PermDir); err != nil { //nolint:gosec // G301: per-user cache directory, created with the same mode as the other cache directories; the lock file inside is owner-only
 		return nil, fmt.Errorf("create lock directory for %s: %w", path, err)
 	}
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, fileops.PermFileSensitive) //nolint:gosec // G304: path is built by the caller from the cache directory and a validated name

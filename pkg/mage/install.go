@@ -531,7 +531,7 @@ if command -v golangci-lint >/dev/null 2>&1; then
 fi
 `
 
-	if err := os.WriteFile(preCommitPath, []byte(preCommitContent), fileops.PermFileExecutablePrivate); err != nil {
+	if err := os.WriteFile(preCommitPath, []byte(preCommitContent), fileops.PermFileExecutablePrivate); err != nil { //nolint:gosec // G306: a git hook must be executable; the mode is owner-only
 		return mageErrors.WrapError(err, "failed to write pre-commit hook")
 	}
 

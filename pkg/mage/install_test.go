@@ -128,7 +128,7 @@ func TestCheckExistingAlias(t *testing.T) {
 		aliasPath := filepath.Join(tmpDir, "myalias")
 
 		// Create the binary file
-		require.NoError(t, os.WriteFile(installPath, []byte("binary"), fileops.PermFileExecutable))
+		require.NoError(t, os.WriteFile(installPath, []byte("binary"), fileops.PermFileSensitive))
 
 		// Create symlink pointing to binary
 		require.NoError(t, os.Symlink(installPath, aliasPath))
@@ -144,8 +144,8 @@ func TestCheckExistingAlias(t *testing.T) {
 		aliasPath := filepath.Join(tmpDir, "myalias")
 
 		// Create both binary files
-		require.NoError(t, os.WriteFile(installPath, []byte("binary"), fileops.PermFileExecutable))
-		require.NoError(t, os.WriteFile(otherBinary, []byte("other"), fileops.PermFileExecutable))
+		require.NoError(t, os.WriteFile(installPath, []byte("binary"), fileops.PermFileSensitive))
+		require.NoError(t, os.WriteFile(otherBinary, []byte("other"), fileops.PermFileSensitive))
 
 		// Create symlink pointing to other binary
 		require.NoError(t, os.Symlink(otherBinary, aliasPath))
@@ -160,8 +160,8 @@ func TestCheckExistingAlias(t *testing.T) {
 		aliasPath := filepath.Join(tmpDir, "myalias")
 
 		// Create regular files
-		require.NoError(t, os.WriteFile(installPath, []byte("binary"), fileops.PermFileExecutable))
-		require.NoError(t, os.WriteFile(aliasPath, []byte("alias"), fileops.PermFileExecutable))
+		require.NoError(t, os.WriteFile(installPath, []byte("binary"), fileops.PermFileSensitive))
+		require.NoError(t, os.WriteFile(aliasPath, []byte("alias"), fileops.PermFileSensitive))
 
 		result := checkExistingAlias(aliasPath, installPath, "myalias")
 		assert.False(t, result)
@@ -172,7 +172,7 @@ func TestCheckExistingAlias(t *testing.T) {
 		installPath := filepath.Join(tmpDir, "myapp")
 		aliasPath := filepath.Join(tmpDir, "nonexistent")
 
-		require.NoError(t, os.WriteFile(installPath, []byte("binary"), fileops.PermFileExecutable))
+		require.NoError(t, os.WriteFile(installPath, []byte("binary"), fileops.PermFileSensitive))
 
 		result := checkExistingAlias(aliasPath, installPath, "myalias")
 		assert.False(t, result)
@@ -224,7 +224,7 @@ func TestCreateSymlinkAlias(t *testing.T) {
 		require.NoError(t, os.MkdirAll(binDir, fileops.PermDirSensitive))
 
 		installPath := filepath.Join(binDir, "myapp")
-		require.NoError(t, os.WriteFile(installPath, []byte("binary"), fileops.PermFileExecutable))
+		require.NoError(t, os.WriteFile(installPath, []byte("binary"), fileops.PermFileSensitive))
 
 		createSymlinkAlias(gopath, installPath, "myalias")
 
@@ -242,10 +242,10 @@ func TestCreateSymlinkAlias(t *testing.T) {
 		require.NoError(t, os.MkdirAll(binDir, fileops.PermDirSensitive))
 
 		installPath := filepath.Join(binDir, "myapp")
-		require.NoError(t, os.WriteFile(installPath, []byte("binary"), fileops.PermFileExecutable))
+		require.NoError(t, os.WriteFile(installPath, []byte("binary"), fileops.PermFileSensitive))
 
 		aliasPath := filepath.Join(binDir, "myalias")
-		require.NoError(t, os.WriteFile(aliasPath, []byte("existing"), fileops.PermFileExecutable))
+		require.NoError(t, os.WriteFile(aliasPath, []byte("existing"), fileops.PermFileSensitive))
 
 		// Should not overwrite existing file
 		createSymlinkAlias(gopath, installPath, "myalias")
@@ -434,7 +434,7 @@ func TestInstallCerts(t *testing.T) {
 		// Create existing certificates
 		certsDir := filepath.Join(h.tmpDir, "certs")
 		require.NoError(t, os.MkdirAll(certsDir, fileops.PermDirSensitive))
-		require.NoError(t, os.WriteFile(filepath.Join(certsDir, "server.crt"), []byte("cert"), fileops.PermFile))
+		require.NoError(t, os.WriteFile(filepath.Join(certsDir, "server.crt"), []byte("cert"), fileops.PermFileSensitive))
 		require.NoError(t, os.WriteFile(filepath.Join(certsDir, "server.key"), []byte("key"), fileops.PermFileSensitive))
 
 		oldDir, err := os.Getwd()

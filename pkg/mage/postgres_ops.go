@@ -377,7 +377,7 @@ func (p *postgresOps) setupFinished(name, id string) bool {
 // record cannot be written, the next postgres:up recreates the container
 // instead of reusing it, so a failure only costs time.
 func (p *postgresOps) markSetupFinished(name, id string) {
-	err := os.MkdirAll(p.stateDir, fileops.PermDir)
+	err := os.MkdirAll(p.stateDir, fileops.PermDir) //nolint:gosec // G301: per-user cache directory, created with the same mode as the other cache directories; the files inside are owner-only
 	if err == nil {
 		err = os.WriteFile(filepath.Join(p.stateDir, name+".ready"), []byte(id+"\n"), fileops.PermFileSensitive)
 	}

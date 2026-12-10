@@ -1551,7 +1551,7 @@ func TestWriteFileWithBackupWrappedErrors(t *testing.T) {
 		require.NoError(t, err)
 		defer func() {
 			// Restore permissions for cleanup
-			_ = os.Chmod(subDir, PermDir) //nolint:errcheck // Best effort cleanup
+			_ = os.Chmod(subDir, PermDir) //nolint:errcheck,gosec // Best effort cleanup; G302: restores directory access so TempDir can remove it
 		}()
 
 		// Attempt to write with backup - should fail due to permission denied

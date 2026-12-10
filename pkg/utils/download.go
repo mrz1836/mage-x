@@ -378,7 +378,7 @@ func DownloadScript(ctx context.Context, url, scriptArgs string, config *Downloa
 	}
 
 	// Make executable - scripts need execute permission
-	if err := os.Chmod(scriptPath, fileops.PermFileExecutable); err != nil { // #nosec G703 -- scriptPath is from temp dir download
+	if err := os.Chmod(scriptPath, fileops.PermFileExecutable); err != nil { // #nosec G302 G703 -- a downloaded script must be executable; scriptPath is from temp dir download
 		return fmt.Errorf("failed to make script executable: %w", err)
 	}
 
