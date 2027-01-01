@@ -398,6 +398,28 @@ func TestDiscoverBuildTagsFromCurrentDir(t *testing.T) {
 	})
 }
 
+// TestDiscoverBuildTagsThroughASymlink tests that the tags of a project entered
+// through a symlink are found: with none found, its tagged tests are left out of
+// a run that passes.
+func TestDiscoverBuildTagsThroughASymlink(t *testing.T) {
+	project, err := filepath.Abs("testdata")
+	require.NoError(t, err)
+	link := filepath.Join(t.TempDir(), "link")
+	if err = os.Symlink(project, link); err != nil {
+		t.Skipf("cannot create a symlink: %v", err)
+	}
+	t.Chdir(project)
+	want, err := DiscoverBuildTagsFromCurrentDir(nil)
+	require.NoError(t, err)
+	require.NotEmpty(t, want)
+
+	t.Chdir(link)
+	tags, err := DiscoverBuildTagsFromCurrentDir(nil)
+
+	require.NoError(t, err)
+	assert.Equal(t, want, tags)
+}
+
 func TestNewBuildTagsDiscovery(t *testing.T) {
 	t.Run("WithoutExclusions", func(t *testing.T) {
 		discovery := NewBuildTagsDiscovery("/some/path", nil)
