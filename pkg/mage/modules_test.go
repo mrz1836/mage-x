@@ -7,6 +7,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestFindAllModules(t *testing.T) {
@@ -111,6 +114,51 @@ func TestFindAllModules(t *testing.T) {
 	// Verify hidden directories (except .github) are excluded
 	if _, ok := moduleMap[".hidden/module"]; ok {
 		t.Error("Hidden directories (except .github) should be excluded")
+	}
+}
+
+// TestFindAllModulesWhateverTheRootIsCalled tests that the directory the search
+// starts in is searched like any other: one whose name would be skipped further
+// down, and one entered through a symlink, which a walk doesn't follow. Otherwise
+// test and lint find no module there, and pass without running anything.
+func TestFindAllModulesWhateverTheRootIsCalled(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		dir  string
+		link bool
+	}{
+		{name: "visible", dir: "project"},
+		{name: "hidden", dir: ".project"},
+		{name: "vendor", dir: "vendor"},
+		{name: "through a symlink", dir: "project", link: true},
+		{name: "hidden, through a symlink", dir: ".project", link: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			parent, err := filepath.EvalSymlinks(t.TempDir())
+			require.NoError(t, err)
+			root := filepath.Join(parent, tt.dir)
+			for dir, module := range map[string]string{
+				".": "example.com/main", "tools": "example.com/main/tools", ".cache/copy": "example.com/hidden", "vendor/dep": "example.com/dep",
+			} {
+				require.NoError(t, os.MkdirAll(filepath.Join(root, dir), 0o750))
+				require.NoError(t, os.WriteFile(filepath.Join(root, dir, "go.mod"), []byte("module "+module+"\n\ngo 1.24\n"), 0o600))
+			}
+			entered := root
+			if tt.link {
+				entered = filepath.Join(parent, "link")
+				if err = os.Symlink(root, entered); err != nil {
+					t.Skipf("cannot create a symlink: %v", err)
+				}
+			}
+			t.Chdir(entered)
+
+			modules, err := findAllModules()
+
+			require.NoError(t, err)
+			require.Len(t, modules, 2, "hidden and vendor directories below the root are still skipped")
+			assert.Equal(t, ModuleInfo{Path: root, Module: "example.com/main", Relative: ".", IsRoot: true, Name: "main"}, modules[0])
+			assert.Equal(t, ModuleInfo{Path: filepath.Join(root, "tools"), Module: "example.com/main/tools", Relative: "tools", Name: "tools"}, modules[1])
+		})
 	}
 }
 

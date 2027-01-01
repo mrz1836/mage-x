@@ -41,10 +41,11 @@ func (m *ModuleInfo) GetPath() string {
 	return m.Path
 }
 
-// findAllModules discovers all go.mod files in the project, excluding vendor directories
+// findAllModules discovers all go.mod files below the working directory, that
+// directory's own included, excluding vendor and hidden directories
 func findAllModules() ([]ModuleInfo, error) {
 	// Get the root directory
-	root, err := os.Getwd()
+	root, err := utils.WalkableWorkingDir()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get working directory: %w", err)
 	}
@@ -55,6 +56,12 @@ func findAllModules() ([]ModuleInfo, error) {
 	err = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return fmt.Errorf("failed to access path %s: %w", path, err)
+		}
+
+		// The root is never skipped, whatever it is called: a checkout may be in
+		// a directory whose name starts with a dot, or in one named vendor.
+		if path == root {
+			return nil
 		}
 
 		// Skip vendor directories

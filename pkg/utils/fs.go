@@ -18,6 +18,26 @@ func DirExists(path string) bool {
 	return ops.File.Exists(path) && ops.File.IsDir(path)
 }
 
+// WalkableWorkingDir returns the working directory as a root that filepath.Walk
+// and filepath.WalkDir go into. Neither follows a symlink it starts from, and
+// the working directory is one when the shell entered it through a symlink, so a
+// walk from it finds nothing and reports no error. Such a directory is returned
+// as the one it links to, and any other as it is.
+func WalkableWorkingDir() (string, error) {
+	dir, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return "", err
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		return dir, nil
+	}
+	return filepath.EvalSymlinks(dir)
+}
+
 // EnsureDir creates a directory if it doesn't exist
 func EnsureDir(path string) error {
 	return fileops.GetDefault().File.MkdirAll(path, fileops.PermDir)

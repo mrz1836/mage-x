@@ -208,7 +208,7 @@ func DiscoverBuildTags(rootPath string, excludeTags []string) ([]string, error) 
 
 // DiscoverBuildTagsFromCurrentDir discovers build tags from the current directory
 func DiscoverBuildTagsFromCurrentDir(excludeTags []string) ([]string, error) {
-	currentDir, err := os.Getwd()
+	currentDir, err := WalkableWorkingDir()
 	if err != nil {
 		return nil, err
 	}
