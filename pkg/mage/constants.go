@@ -194,6 +194,13 @@ const (
 	// This is primarily useful for cold-cache prebuilds of large dependency trees,
 	// which can exceed the default on constrained CI runners.
 	EnvBuildTimeout = "MAGE_X_BUILD_TIMEOUT"
+
+	// EnvTestRunTimeout is the environment variable that limits one whole
+	// `go test` command, every package it runs included. It overrides
+	// test.run_timeout in .mage.yaml and accepts any Go duration string; "0"
+	// removes the limit. It is not `go test`'s own -timeout, which
+	// MAGE_X_TEST_TIMEOUT sets and which limits each package's test binary.
+	EnvTestRunTimeout = "MAGE_X_TEST_RUN_TIMEOUT"
 )
 
 // Coverage modes

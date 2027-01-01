@@ -172,6 +172,23 @@ func TestTerminalReporter_WriteSummary_Failed(t *testing.T) {
 	}
 }
 
+// A command that failed with no failed test, as one stopped at its limit does,
+// is an error in the summary and never a pass.
+func TestTerminalReporter_WriteSummary_Error(t *testing.T) {
+	var buf bytes.Buffer
+	reporter := NewTerminalReporterWithWriter(&buf)
+
+	err := reporter.WriteSummary(&CIResult{Summary: CISummary{Status: TestStatusError, Total: 1, ExitCode: -1}})
+	if err != nil {
+		t.Errorf("WriteSummary() error = %v", err)
+	}
+
+	output := buf.String()
+	if !strings.Contains(output, "ERROR") || strings.Contains(output, "PASSED") {
+		t.Errorf("Expected ERROR status and no PASSED in output, got %q", output)
+	}
+}
+
 func TestTerminalReporter_WriteSummary_WithContext(t *testing.T) {
 	t.Parallel()
 

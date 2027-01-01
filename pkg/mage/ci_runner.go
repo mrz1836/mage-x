@@ -198,6 +198,12 @@ func (r *ciRunner) runTestWithCI(ctx context.Context, name string, args ...strin
 		args = newArgs
 	}
 
+	// test.run_timeout limits the command when it is set. Unset, a CI run has no
+	// limit here beyond the CI job's own.
+	limit, _ := configuredTestRunTimeout()
+	ctx, cancel := withCommandTimeout(ctx, limit)
+	defer cancel()
+
 	// Create command
 	// #nosec G204 G702 -- name comes from validated test runner configuration
 	cmd := exec.CommandContext(ctx, name, args...)
@@ -256,7 +262,7 @@ func (r *ciRunner) runTestWithCI(ctx context.Context, name string, args ...strin
 		r.handleCrash(stderrBuf.String())
 	}
 
-	return cmdErr
+	return wrapTimeoutError(cmdErr, ctx, CommandContext{Name: name, Timeout: limit})
 }
 
 // processOutput reads and parses test output, teeing to stdout for terminal display

@@ -191,7 +191,8 @@ Configure testing behavior:
 
 ```yaml
 test:
-  timeout: 600               # Test timeout in seconds
+  timeout: "10m"             # go test -timeout: limit for each package's test binary
+  run_timeout: "30m"         # Limit for one whole go test command ("0" = no limit)
   coverage: true             # Enable code coverage
   verbose: false             # Verbose test output
   race: false               # Enable race detector
@@ -492,7 +493,8 @@ export MAGE_X_INSTALL_DIR="$HOME/.local/bin"   # where `build:dev` installs (def
 
 ### Test Variables
 ```bash
-export MAGE_X_TEST_TIMEOUT="600"
+export MAGE_X_TEST_TIMEOUT="10m"       # `go test -timeout`: limit for each package's test binary (default 10m)
+export MAGE_X_TEST_RUN_TIMEOUT="30m"   # limit for one whole `go test` command, every package included (0 = no limit)
 export MAGE_X_TEST_COVERAGE="true"
 export MAGE_X_TEST_RACE="false"
 export MAGE_X_TEST_PARALLEL="4"
@@ -502,6 +504,20 @@ export MAGE_X_AUTO_DISCOVER_BUILD_TAGS_COMBINE="true"   # false = one test pass 
 export MAGE_X_TEST_EXCLUDE_MODULES="module1,module2"
 export MAGE_X_TEST_COVERPKG="./..."
 ```
+
+> **`MAGE_X_TEST_RUN_TIMEOUT`** (or `test.run_timeout` in `.mage.yaml`) limits one whole
+> `go test` command. magex runs one for each module and build tag pass, and each covers
+> every package of its module. It accepts any
+> [Go duration string](https://pkg.go.dev/time#ParseDuration); `0` means no limit, and an
+> invalid value fails the standard test commands before anything runs. When it is unset, the
+> limit is 10 minutes, or 5 minutes more than the command's own `-timeout` when that is
+> longer. In CI mode there is no limit when it is unset, only the CI job's own.
+>
+> `MAGE_X_TEST_TIMEOUT` is a different limit: `go test`'s own `-timeout`, which applies to
+> each package's test binary separately and ends a test that hangs with its stack. So a
+> large suite on a busy machine can pass 10 minutes with no package near its own limit:
+> raise `MAGE_X_TEST_RUN_TIMEOUT` for that, and leave `MAGE_X_TEST_TIMEOUT` as it is.
+> Fuzz runs work out their own limits from the fuzz time.
 
 > **`MAGE_X_TEST_COVERPKG`** (or `test.coverpkg` in `.mage.yaml`) sets the `-coverpkg`
 > flag for the coverage runs (`magex test:cover` and `magex test:coverrace`). It is a

@@ -112,6 +112,11 @@ func runWithStandardSetup(opts testRunnerOptions, args ...string) error {
 		return fmt.Errorf("failed to load configuration: %w", err)
 	}
 
+	// Reject an invalid run limit before anything runs
+	if _, _, err = testRunTimeout(config); err != nil {
+		return err
+	}
+
 	// Get CI-aware runner
 	runner := getTestRunner(ciParams, config)
 	defer generateCIReport(runner)
