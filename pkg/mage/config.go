@@ -93,6 +93,7 @@ type TestConfig struct {
 	IntegrationTimeout           string   `yaml:"integration_timeout"`
 	Parallel                     int      `yaml:"parallel"`
 	Race                         bool     `yaml:"race"`
+	RunTimeout                   string   `yaml:"run_timeout"` // Limit on one whole `go test` command, every package included (default: 10m, or 5m past a longer -timeout; "0" = no limit)
 	Short                        bool     `yaml:"short"`
 	Shuffle                      bool     `yaml:"shuffle"`
 	SkipFuzz                     bool     `yaml:"skip_fuzz"`
@@ -257,6 +258,7 @@ func cleanConfigValues(config *Config) {
 
 	// Clean Test config strings
 	config.Test.Timeout = env.CleanValue(config.Test.Timeout)
+	config.Test.RunTimeout = env.CleanValue(config.Test.RunTimeout)
 	config.Test.IntegrationTimeout = env.CleanValue(config.Test.IntegrationTimeout)
 	config.Test.IntegrationTag = env.CleanValue(config.Test.IntegrationTag)
 	config.Test.CoverMode = env.CleanValue(config.Test.CoverMode)
@@ -523,6 +525,11 @@ func applyEnvOverrides(c *Config) {
 	// Test timeout override
 	if v := env.MustGet("MAGE_X_TEST_TIMEOUT"); v != "" {
 		c.Test.Timeout = v
+	}
+
+	// Test run timeout override: the limit on one whole `go test` command
+	if v := env.MustGet(EnvTestRunTimeout); v != "" {
+		c.Test.RunTimeout = v
 	}
 
 	// Download config overrides

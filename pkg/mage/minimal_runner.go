@@ -16,7 +16,8 @@ import (
 
 // Static errors to satisfy err113 linter
 var (
-	errRunnerNil = errors.New("runner cannot be nil")
+	errRunnerNil             = errors.New("runner cannot be nil")
+	errTestRunTimeoutInvalid = errors.New("invalid test.run_timeout (" + EnvTestRunTimeout + ")")
 )
 
 // DefaultGoBuildTimeout is the fallback per-invocation timeout for `go build`
@@ -45,6 +46,88 @@ func goimportsTimeout() time.Duration {
 	}
 
 	return duration
+}
+
+// DefaultGoTestRunTimeout is the fallback limit for one whole `go test`
+// command when test.run_timeout (MAGE_X_TEST_RUN_TIMEOUT) is unset.
+const DefaultGoTestRunTimeout = 10 * time.Minute
+
+// goTestRunTimeoutBuffer is how much longer than its own -timeout a `go test`
+// command may run, so that go test reports a test that hangs, with its stack,
+// before the command is stopped.
+const goTestRunTimeoutBuffer = 5 * time.Minute
+
+// goTestTimeout returns the limit for one whole `go test` command, every
+// package it runs included: test.run_timeout when it is set, where zero means
+// no limit, and otherwise DefaultGoTestRunTimeout, or goTestRunTimeoutBuffer
+// past the command's own -timeout when that is longer. The standard test
+// commands reject an invalid setting before anything runs, so the fallback
+// only affects other callers.
+func goTestTimeout(args []string) time.Duration {
+	if limit, set := configuredTestRunTimeout(); set {
+		return limit
+	}
+	if own, ok := goTestTimeoutFlag(args); ok {
+		return max(DefaultGoTestRunTimeout, own+goTestRunTimeoutBuffer)
+	}
+	return DefaultGoTestRunTimeout
+}
+
+// configuredTestRunTimeout returns the configuration's test.run_timeout, and
+// whether it is set to a valid limit. Zero means no limit.
+func configuredTestRunTimeout() (limit time.Duration, set bool) {
+	cfg, err := GetConfig()
+	if err != nil || cfg == nil {
+		return 0, false
+	}
+	limit, set, err = testRunTimeout(cfg)
+	return limit, set && err == nil
+}
+
+// testRunTimeout returns cfg's test.run_timeout and whether it is set, or an
+// error when it is not a duration or is negative.
+func testRunTimeout(cfg *Config) (limit time.Duration, set bool, err error) {
+	raw := strings.TrimSpace(cfg.Test.RunTimeout)
+	if raw == "" {
+		return 0, false, nil
+	}
+	limit, err = time.ParseDuration(raw)
+	if err != nil {
+		return 0, false, fmt.Errorf("%w: %q is not a duration; use a Go duration such as 90s, 5m, or 1h30m, or 0 for no limit",
+			errTestRunTimeoutInvalid, raw)
+	}
+	if limit < 0 {
+		return 0, false, fmt.Errorf("%w: %q must not be negative", errTestRunTimeoutInvalid, raw)
+	}
+	return limit, true, nil
+}
+
+// goTestTimeoutFlag returns the duration of the last -timeout flag in args, a
+// `go test` command's, in any form go test accepts: one dash or two, with or
+// without the test. prefix, and the value joined by = or in the next argument.
+// Arguments after -args belong to the test binary and are not read.
+func goTestTimeoutFlag(args []string) (timeout time.Duration, ok bool) {
+	for i, arg := range args {
+		if arg == "-args" || arg == "--args" {
+			break
+		}
+		flag, dashed := strings.CutPrefix(arg, "-")
+		if !dashed {
+			continue
+		}
+		flag = strings.TrimPrefix(strings.TrimPrefix(flag, "-"), "test.")
+		name, value, joined := strings.Cut(flag, "=")
+		if name != "timeout" {
+			continue
+		}
+		if !joined && i+1 < len(args) {
+			value = args[i+1]
+		}
+		if parsed, err := time.ParseDuration(value); err == nil {
+			timeout, ok = parsed, true
+		}
+	}
+	return timeout, ok
 }
 
 // SecureCommandRunner provides a secure implementation of CommandRunner using pkg/exec
@@ -159,8 +242,10 @@ func (r *SecureCommandRunner) getCommandTimeout(name string, args []string) time
 		if len(args) > 0 {
 			switch args[0] {
 			case CmdGoTest:
-				// Allow 10 minutes for go test commands
-				return 10 * time.Minute
+				// One command runs every package of a module, so a large suite
+				// can need longer; MAGE_X_TEST_RUN_TIMEOUT sets the limit, 0
+				// removes it.
+				return goTestTimeout(args)
 			case CmdGoInstall, CmdGoGet, CmdGoMod:
 				// Allow 5 minutes for package operations
 				return 5 * time.Minute

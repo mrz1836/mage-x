@@ -107,8 +107,13 @@ func (r *terminalReporter) WriteSummary(result *CIResult) error {
 
 	// Status emoji and color
 	statusStr := colorGreen("✅ PASSED")
-	if result.Summary.Status == TestStatusFailed {
+	switch result.Summary.Status {
+	case TestStatusPassed:
+	case TestStatusFailed:
 		statusStr = colorRed("❌ FAILED")
+	case TestStatusError:
+		// The command failed with no failed test, e.g. it was stopped at its limit
+		statusStr = colorRed("❌ ERROR")
 	}
 
 	r.write("Status: %s\n", statusStr)
